@@ -239,6 +239,7 @@ const demoLocal = (): EngineLocalConfig => ({
   subagentEffort: null,
   inputPrediction: 'off',
   autoReviewModel: null,
+  autoReviewTarget: null,
   resetCreditAuto: null,
 })
 

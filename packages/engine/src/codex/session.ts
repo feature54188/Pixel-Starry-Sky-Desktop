@@ -59,6 +59,9 @@ import { pixelAutoWindow } from '../pixel/context-window'
 import type { CatalogExtras } from './model-catalog'
 import { codexGoal, goalUnsupported, sameGoal } from './goal'
 import { queueSettings } from '../queue'
+import { reviewOrAsk } from '../approval-review'
+
+export type CodexReviewPlan = { kind: 'native'; model: string | null } | { kind: 'external' }
 
 export interface CodexLaunchOptions {
   askQuestions: boolean
@@ -76,6 +79,16 @@ export interface CodexLaunchOptions {
   inputPrediction?: 'off' | 'cheap' | 'same'
   /** 平台 / 自定义接口对话自动审核用的模型（docs/ui/codex-auto-review-model.md）；不给用对话的模型 */
   autoReviewModel?: string | null
+  /**
+   * 设置了共用的自动审核目标（docs/ui/codex-auto-review-model.md）：自动审核档不用 Codex 自带的 auto_review
+   * （它用 Codex 自己的登录或会话线路），审批交给像素星空按目标调用审核模型
+   */
+  externalReview?: boolean
+  /**
+   * 按会话定的审核方式（共用审核目标设了才有）：native 仍用 Codex 自带的 auto_review，审核请求发给 model
+   * （经网关的会话由网关转发到所选线路或接口）；external 交给像素星空审核。不给时看 externalReview
+   */
+  reviewPlan?: (record: SessionRecord) => CodexReviewPlan | null
   /** 检测到的 Codex 版本；null 是读不到（替换的命令不一定报版本） */
   version?: string | null
   /** Codex 带着 Default 模式提问开关起不来时记在适配器上：之后新开的会话不用再失败一次（重新检测后清掉） */
@@ -348,6 +361,7 @@ export async function codexLaunchConfig(
     | 'subagentModel'
     | 'subagentEffort'
     | 'autoReviewModel'
+    | 'reviewPlan'
   >,
   askFlag: boolean,
 ): Promise<{
@@ -387,7 +401,9 @@ export async function codexLaunchConfig(
       config(`model_providers.${provider}.stream_max_retries`, 0)
     }
   }
-  if (!gatewayProvider && options.autoReviewModel) config('auto_review_model_override', options.autoReviewModel)
+  const plan = options.reviewPlan?.(record) ?? null
+  const reviewModel = plan?.kind === 'native' ? plan.model : options.autoReviewModel || null
+  if (!gatewayProvider && reviewModel) config('auto_review_model_override', reviewModel)
   Object.assign(environment, ctx.extensions?.env)
   if (ctx.extensions?.pathDirs.length) {
     const key = Object.keys(environment).find(k => k.toLowerCase() === 'path') ?? 'PATH'
@@ -424,7 +440,6 @@ export async function codexLaunchConfig(
     options.modelCatalog &&
     !(options.args ?? []).some(arg => arg.includes('model_catalog_json'))
   ) {
-    const reviewModel = options.autoReviewModel || null
     const extras: CatalogExtras = record.platform
       ? { ultrafast: platformUltrafastModel(model), images: autoImageInput(model, 'responses').images, reviewModel }
       : { reviewModel }
@@ -906,7 +921,13 @@ export class CodexSession implements EngineSession {
   }
   /** 线程会记住审查人，所以每次都明说：切回别的模式时不会留在自动审核 */
   private reviewer(): { approvalsReviewer: string } {
-    return { approvalsReviewer: this.settings.permissionMode === 'auto' ? 'auto_review' : this.ownReviewer }
+    if (this.settings.permissionMode !== 'auto') return { approvalsReviewer: this.ownReviewer }
+    return { approvalsReviewer: this.external() ? 'user' : 'auto_review' }
+  }
+  /** 审批交给像素星空的审核模型（而不是 Codex 自带的 auto_review） */
+  private external(): boolean {
+    const plan = this.options.reviewPlan?.(this.ctx.record())
+    return plan ? plan.kind === 'external' : !!this.options.externalReview
   }
   private warn(text: string): void {
     this.ctx.emit({
@@ -1898,6 +1919,21 @@ export class CodexSession implements EngineSession {
     // 问答和 MCP 输入仍交给用户填写。
     if (this.settings.permissionMode === 'full' && request.canAllowAll) {
       this.answer(key, { type: 'allow' })
+      return
+    }
+    // 外部审核：命令、文件和权限请求先给审核模型，问答和 MCP 表单仍由用户填写
+    if (
+      this.settings.permissionMode === 'auto' &&
+      this.external() &&
+      (request.kind === 'command' || request.kind === 'file_change' || method === 'item/permissions/requestApproval')
+    ) {
+      const pending = this.approvals.get(key)
+      reviewOrAsk(
+        this.ctx,
+        request,
+        () => this.approvals.get(key) === pending,
+        type => this.answer(key, { type }),
+      )
       return
     }
     this.ctx.emit({ type: 'approval_request', request })

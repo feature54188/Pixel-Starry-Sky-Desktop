@@ -4,9 +4,11 @@ import { randomUUID } from 'node:crypto'
 import { hostname, homedir } from 'node:os'
 import { spawn } from 'node:child_process'
 import { readFile, writeFile, mkdir, rename } from 'node:fs/promises'
-import type { EngineHost } from '@pixelsky/engine'
+import { ONE_SHOT_TIMEOUT, type EngineHost } from '@pixelsky/engine'
 import {
   isChatProject,
+  sourceKey,
+  viaGateway,
   type HostEvent,
   type ProjectRecord,
   type SessionRecord,
@@ -16,6 +18,7 @@ import type { CheckItem, MachineConnection, MachineInfo, MachineInput, MachineSt
 import type { WorkspaceRef, WorkspaceTarget } from '../../shared/types/workspace'
 import * as ipc from '../ipc/guard'
 import { platformCharges } from '../platform/billing'
+import { reviewRouteApproval, reviewTargetApproval } from '../ai/approval-review'
 import { checkProvider, validateQueuedInput } from '../platform/platform'
 import { MODEL_SETTINGS_ENV, compactWindows } from '../platform/compact-window'
 import type { AppContext } from '../app/context'
@@ -325,7 +328,7 @@ export class Machines {
       return {}
     }
   }
-  // SSH 和 WSL 共用：远端程序回调本机的两件事（环境变量、平台额度）
+  // SSH 和 WSL 共用桌面持有的线路凭据。
   private callback(id: string, state: RemoteState, link: RemoteLink): RpcHandler {
     return async (method, args) => {
       if (method === 'platform:environment') {
@@ -354,6 +357,39 @@ export class Machines {
       }
       if (method === 'platform:charges')
         return platformCharges(args[0] as Parameters<typeof platformCharges>[0], AbortSignal.timeout(30_000))
+      // 远程宿主的共用审核目标：设置在桌面，审核也在桌面调用（平台账号和接口密钥只在这里）
+      if (method === 'platform:reviewTarget') return this.host.engineConfig().codex.autoReviewTarget
+      if (method === 'platform:reviewWithTarget') {
+        const [prompt] = args
+        const target = this.host.engineConfig().codex.autoReviewTarget
+        if (typeof prompt !== 'string') throw new Error('REMOTE_INVALID_ARGUMENT')
+        if (!target) return { manualReason: '自动审核模型已被清除，请手动确认。' }
+        return reviewTargetApproval(
+          { engine: this.host, providers: this.providers() },
+          target,
+          prompt,
+          AbortSignal.timeout(ONE_SHOT_TIMEOUT),
+        )
+      }
+      if (method === 'platform:reviewApproval') {
+        const [sessionId, source, groupId, engine, model, prompt] = args
+        if (
+          typeof sessionId !== 'string' ||
+          typeof prompt !== 'string' ||
+          (model !== null && typeof model !== 'string')
+        )
+          throw new Error('REMOTE_INVALID_ARGUMENT')
+        const record = state.executions.get(remoteIds(sessionId, id, true, 'id'))
+        if (
+          !record ||
+          !viaGateway(record) ||
+          sourceKey(record) !== source ||
+          (record.platform?.groupId ?? null) !== groupId ||
+          record.engine !== engine
+        )
+          return { manualReason: '自动审核的会话线路已变更，请手动确认。' }
+        return reviewRouteApproval(this.providers(), record, model, prompt, AbortSignal.timeout(ONE_SHOT_TIMEOUT))
+      }
       throw new Error('REMOTE_CALLBACK_UNSUPPORTED')
     }
   }

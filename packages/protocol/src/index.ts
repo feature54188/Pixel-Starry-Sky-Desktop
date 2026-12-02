@@ -34,6 +34,7 @@ export type {
   EngineId,
   EngineInfo,
   EngineLocalConfig,
+  AutoReviewTarget,
   EngineModel,
   EngineStatus,
   PeekScope,
@@ -206,6 +207,7 @@ export type {
   DeliveryType,
 } from './artifacts'
 export { deliveryType } from './artifacts'
+export { mediaMime, MEDIA_CHUNK_BYTES, type MediaPreview } from './media'
 export type {
   UsageBucket,
   UsageDimension,
@@ -252,7 +254,13 @@ export {
 export type { CostState, TimeWindow } from './usage'
 export { EMPTY_FLAGS, emptySnapshot, reduce, settle } from './reduce'
 export { CUT_EDGE, CUT_OVER, cutItem, withBodies } from './itemCut'
-export { CONTEXT_WINDOW_MAX, CONTEXT_WINDOW_MIN, INPUT_PREDICTIONS, PEEK_SCOPES } from './types/engine'
+export {
+  AUTO_REVIEW_SOURCES,
+  CONTEXT_WINDOW_MAX,
+  CONTEXT_WINDOW_MIN,
+  INPUT_PREDICTIONS,
+  PEEK_SCOPES,
+} from './types/engine'
 export {
   AUTO_COMPACT_PCTS,
   EFFORTS,

@@ -2,6 +2,8 @@
 // 设置对象每次修改都整体替换；适配器的回调每次都读 this.file，拿到的总是最新值。
 import {
   AUTO_COMPACT_PCTS,
+  AUTO_REVIEW_SOURCES,
+  type AutoReviewTarget,
   CONTEXT_WINDOW_MAX,
   CONTEXT_WINDOW_MIN,
   codedError,
@@ -238,6 +240,8 @@ export class HostSettings {
       this.file.paths[engine] ?? null,
       this.file.env[engine] ?? {},
       this.launchOptions(engine),
+      // 换了共用审核目标：Codex 要在自带审核和外部审核之间切换
+      engine === 'codex' ? this.autoReviewTarget() : null,
       account ?? this.ctx.m.accounts.currentId(engine === 'dot' ? 'codex' : engine),
     ])
   }
@@ -257,6 +261,11 @@ export class HostSettings {
     return record.provider || record.platform || o.autoCompactPct || Object.keys(windows).length
       ? `|${record.model ?? ''}`
       : ''
+  }
+
+  /** 共用的自动审核目标（存在 Codex 那份设置里，和 autoReviewModel 一起）；设置文件可手改，读出来再过一遍 */
+  autoReviewTarget(): AutoReviewTarget | null {
+    return readReviewTarget(this.file.options.codex?.autoReviewTarget)
   }
 
   /** Codex 周限快到时自动用重置卡的规则（docs/ui/codex-reset-card.md）；设置文件可手改，读出来再过一遍 */
@@ -288,6 +297,7 @@ export class HostSettings {
       hidden: this.file.options[id]?.hidden === true && id !== this.file.defaults.engine,
       rememberChoices: this.remembersChoices(id),
       resetCreditAuto: id === 'codex' ? this.resetCreditAuto() : null,
+      autoReviewTarget: id === 'codex' ? this.autoReviewTarget() : null,
     })
     return Object.fromEntries(ENGINE_ORDER.map(id => [id, one(id)])) as EngineConfig
   }
@@ -405,6 +415,12 @@ export class HostSettings {
       if (m) options.autoReviewModel = m
       else delete options.autoReviewModel
       delete options.reviewModel
+    }
+    if (patch.autoReviewTarget !== undefined) {
+      const t = patch.autoReviewTarget === null ? null : readReviewTarget(patch.autoReviewTarget)
+      if (engine !== 'codex' || (patch.autoReviewTarget !== null && !t)) throw new Error('自动审核模型不对')
+      if (t) options.autoReviewTarget = t
+      else delete options.autoReviewTarget
     }
     if (patch.inputPrediction !== undefined) {
       if (!INPUT_PREDICTIONS.includes(patch.inputPrediction)) throw new Error('「输入预测」的值不对')
@@ -748,4 +764,21 @@ export interface SyncableEngineSettings {
     >
   }
   'desktop.engine.retries': number | null
+}
+
+const reviewText = (v: unknown, pattern: RegExp): string | null =>
+  typeof v === 'string' && v.length <= 200 && pattern.test(v) ? v : null
+
+/** 自动审核目标：来源要认得，模型名不含空白，线路是数字 id，接口 id 是短标识；平台和自定义接口必须有模型 */
+function readReviewTarget(raw: unknown): AutoReviewTarget | null {
+  if (!raw || typeof raw !== 'object') return null
+  const v = raw as Record<string, unknown>
+  if (!AUTO_REVIEW_SOURCES.includes(v.source as AutoReviewTarget['source'])) return null
+  const source = v.source as AutoReviewTarget['source']
+  const model = reviewText(v.model, /^\S+$/)
+  const groupId = source === 'platform' ? reviewText(v.groupId, /^\d{1,20}$/) : null
+  const providerId = source === 'custom' ? reviewText(v.providerId, /^[A-Za-z0-9_-]{1,64}$/) : null
+  if ((source === 'platform' || source === 'custom') && !model) return null
+  if (source === 'custom' && !providerId) return null
+  return { source, model, groupId, providerId }
 }

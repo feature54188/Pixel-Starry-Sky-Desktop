@@ -889,6 +889,7 @@ export class ClaudeSession implements EngineSession {
         approval,
         () => this.approvals.get(req.requestId) === pending,
         type => this.answer(req.requestId, { type }),
+        { ...approval, toolName, input },
       )
       return
     }

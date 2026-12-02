@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { Server } from 'node:http'
 import type { SessionRecord } from '@pixelsky/protocol'
 import { CLAUDE_COMPACT_MARKER, setLogSink, type CompactionRequestReport } from '@pixelsky/engine'
-import { BODY_LIMIT, eventEnd, platformGateway, reservationConflict } from './gateway'
+import { BODY_LIMIT, CODEX_REVIEW_MODEL, eventEnd, platformGateway, reservationConflict } from './gateway'
 import type { ResolvedProvider } from '../core/providers/store'
 import type { Fetch } from '../core/providers/upstream'
 let server: Server
@@ -249,6 +249,105 @@ describe('平台代理按引擎隔离 Responses 与 Messages', () => {
     })
     expect(response.status).toBe(200)
     expect(bodies).toEqual([{ model: 'gpt-6.2-mini', input: 'review' }])
+  })
+
+  it('设了共用审核目标：自定义接口会话的 auto_review 请求转发到平台线路，对话请求不受影响', async () => {
+    const platform: Array<{ path: string; group: string | null; body: unknown }> = []
+    const custom: unknown[] = []
+    server = platformGateway({
+      sessions: new Map([['s', { recordId: 's', secret: 'local-secret' }]]),
+      record: () => ({ id: 's', engine: 'codex', model: 'qwen-coder', provider: { id: 'p1' } }) as SessionRecord,
+      account: () => 'user',
+      provider: () =>
+        ({
+          id: 'p1',
+          name: 'Qwen',
+          protocol: 'responses',
+          baseUrl: 'https://example.invalid/v1',
+          apiKey: 'k',
+          auth: 'bearer',
+          headers: {},
+          models: [{ id: 'qwen-coder' }],
+          modelFallback: false,
+        }) as never,
+      upstream: async (_url, init) => {
+        custom.push(JSON.parse(String(init!.body)))
+        return new Response('event: response.completed\ndata: {}\n\n')
+      },
+      reviewRoute: async () => ({ kind: 'platform', groupId: '3', model: 'deepseek-v4' }),
+      routeModels: async () => ['deepseek-v4'],
+      fetch: async (path, init) => {
+        platform.push({
+          path,
+          group: new Headers(init.headers).get('X-PixelSky-Group'),
+          body: JSON.parse(String(init.body)),
+        })
+        return new Response('event: response.completed\ndata: {}\n\n')
+      },
+    })
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    const send = (model: string) =>
+      fetch('http://127.0.0.1:' + (server!.address() as { port: number }).port + '/v1/responses', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer local-secret' },
+        body: JSON.stringify({ model, input: 'x' }),
+      })
+    expect((await send(CODEX_REVIEW_MODEL)).status).toBe(200)
+    expect((await send('qwen-coder')).status).toBe(200)
+    expect(platform).toEqual([
+      { path: '/v1/platform/responses', group: '3', body: { model: 'deepseek-v4', input: 'x' } },
+    ])
+    expect(custom).toEqual([{ model: 'qwen-coder', input: 'x' }])
+  })
+
+  it('设了共用审核目标：平台会话的 auto_review 请求转发到自定义接口', async () => {
+    const platform: unknown[] = []
+    const custom: Array<{ url: string; body: unknown }> = []
+    server = platformGateway({
+      sessions: new Map([['s', { recordId: 's', secret: 'local-secret' }]]),
+      record: () =>
+        ({
+          id: 's',
+          engine: 'codex',
+          model: 'gpt-6.2-sol',
+          platform: { groupId: '7', account: 'user' },
+        }) as SessionRecord,
+      account: () => 'user',
+      provider: () =>
+        ({
+          id: 'p2',
+          name: 'Mine',
+          protocol: 'responses',
+          baseUrl: 'https://example.invalid/v1',
+          apiKey: 'k',
+          auth: 'bearer',
+          headers: {},
+          models: [{ id: 'my-reviewer' }],
+          modelFallback: false,
+        }) as never,
+      upstream: async (url, init) => {
+        custom.push({ url: String(url), body: JSON.parse(String(init!.body)) })
+        return new Response('event: response.completed\ndata: {}\n\n')
+      },
+      reviewRoute: () => ({ kind: 'custom', providerId: 'p2', model: 'my-reviewer' }),
+      fetch: async (_path, init) => {
+        platform.push(JSON.parse(String(init.body)))
+        return new Response('event: response.completed\ndata: {}\n\n')
+      },
+    })
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    const response = await fetch('http://127.0.0.1:' + (server.address() as { port: number }).port + '/v1/responses', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer local-secret' },
+      body: JSON.stringify({ model: CODEX_REVIEW_MODEL, input: 'x' }),
+    })
+    expect(response.status).toBe(200)
+    expect(custom).toEqual([
+      { url: 'https://example.invalid/v1/responses', body: { model: 'my-reviewer', input: 'x' } },
+    ])
+    expect(platform).toEqual([])
   })
 
   it('Messages 把 Claude Code 的身份头带给云端（Sub2api「仅限 Claude Code」分组靠它认终端）', async () => {

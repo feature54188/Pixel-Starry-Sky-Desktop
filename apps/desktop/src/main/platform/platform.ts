@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto'
-import { platformGateway, type GatewaySession } from './gateway'
+import { platformGateway, type CodexReviewRoute, type GatewaySession } from './gateway'
 import {
   engineProviderProtocols,
   groupEngines,
@@ -344,6 +344,8 @@ export async function initPlatform(
   /** 设置 › 模型通道里给云端模型填的窗口（像素星空那份）：子智能体单独走云端线路时用 */
   pixelPlatformWindows: () => Record<string, number> = () => ({}),
   codexReviewModel: () => string | null = () => null,
+  /** 共用审核目标：Codex 自带 auto_review 的请求按它转发 */
+  codexReviewRoute: (record: SessionRecord) => Promise<CodexReviewRoute | null> = async () => null,
 ): Promise<(record: SessionRecord) => NodeJS.ProcessEnv> {
   clearGatewaySettings(join(localRoot(), 'gateway'))
   // 重启后续接的会话要在界面读分组目录之前选协议：先用上次存的，登录后再读一次新的
@@ -426,6 +428,7 @@ export async function initPlatform(
     compaction,
     routeModels,
     reviewModel: record => (record.engine === 'codex' ? codexReviewModel() : null),
+    reviewRoute: codexReviewRoute,
     provider: id => providers?.resolve(id) ?? null,
     rewrite: async (body, models) => {
       const model = compactModel()

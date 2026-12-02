@@ -99,6 +99,8 @@ export interface EngineOptions {
   subagentEffort?: Effort
   /** Codex 平台 / 自定义接口对话自动审核用的模型（docs/ui/codex-auto-review-model.md）；只存指定了的 */
   autoReviewModel?: string
+  /** 所有引擎共用的自动审核目标（来源 + 模型）；只存指定了的 */
+  autoReviewTarget?: import('@pixelsky/protocol').AutoReviewTarget
   /** 迁移早期的自动审核设置 */
   reviewModel?: string
   /** Codex 输入预测；只存 cheap / same */

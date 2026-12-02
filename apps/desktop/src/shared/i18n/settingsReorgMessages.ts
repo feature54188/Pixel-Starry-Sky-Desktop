@@ -20,9 +20,11 @@ export const settingsReorgMessages = {
   'settingsEngines.shared': { zh: '所有引擎通用', en: 'All engines' },
   'settingsEngines.autoReviewModel': { zh: '自动审核模型', en: 'Automatic review model' },
   'settingsEngines.autoReviewModelHint': {
-    zh: '各引擎与应用内代码审查共用此设置。在「自动审核」模式下，选择「默认」时 Claude Code 使用会话线路的模型审核工具请求；Pi 和 Antigravity 交给你确认。本机 Claude 会话指定 GPT 审核模型时，使用本机 Codex 登录。',
-    en: 'Engines and in-app code reviews share this setting. In automatic review mode, Default uses the Claude session’s model route to review tools. Pi and Antigravity ask you. A GPT reviewer selected for a local Claude session uses the local Codex login.',
+    zh: '所有引擎的工具审批都交给这里选的模型：像素星空线路、自定义接口或本机授权都可以。走平台或自定义接口的 Codex 会话保留 Codex 自带的自动审核（更快），只把审核请求转给所选模型；Claude Code 和 Antigravity 的自带审核在官方服务端、不能换模型，由像素星空审核。平台和自定义接口不经本机登录。选「默认」时按会话线路审核。模型不可用或无法判断时转人工确认。',
+    en: 'Tool approvals from every engine go to the model chosen here: a PixelSky route, a custom API, or a local sign-in. Codex sessions on a platform route or custom API keep Codex’s built-in auto review (faster) and only send its review requests to the chosen model. Claude Code and Antigravity run their built-in review on the vendor’s servers, so PixelSky reviews for them. Platform and custom APIs never use the local login. With Default, reviews follow the session route. If the model fails or cannot decide, you confirm manually.',
   },
+  'settingsEngines.autoReviewAutoRoute': { zh: '自动选线路', en: 'Auto route' },
+  'settingsEngines.autoReviewUnavailable': { zh: '当前不可用', en: 'Unavailable' },
   'settingsEngines.autoReviewModelDefault': { zh: '默认', en: 'Default' },
   'settingsEngines.autoReviewKeywords': {
     zh: '自动审核 自动审批 审批模型 Claude Code Codex approval autoreview',

@@ -2,7 +2,8 @@ import { execFileSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { ClaudeAdapter } from '@pixelsky/engine'
 import { REMOTE_PROTOCOL, parseCodedError, type EngineInfo } from '@pixelsky/protocol'
 import { createRemoteRuntime, remotePixelReason, withRemotePixelReason } from './remote-runtime'
 
@@ -38,6 +39,109 @@ afterEach(async () => {
 const call = <T = any>(method: string, ...args: unknown[]): Promise<T> => runtime.call(method, args) as Promise<T>
 
 describe('remote runtime', () => {
+  it.each(['subscription', 'platform'] as const)('远程 Claude 自动审核通过 %s 线路回传工具决定', async route => {
+    await runtime.close()
+    const data = join(root, 'review')
+    const projectsDir = join(root, 'claude-projects')
+    const adapter = new ClaudeAdapter({
+      launcher: { command: process.execPath, args: [resolve('../../packages/engine/test/fakes/fake-claude.mjs')] },
+      projectsDir,
+      env: { ...process.env, FAKE_CLAUDE_PROJECTS: projectsDir },
+      sessionEnv: record => ({ PIXELSKY_GATEWAY_SETTINGS: join(data, 'gateway', record.id + '.json') }),
+    })
+    const rpc = vi.fn(async (method: string, _args?: unknown[], _timeout?: number) => {
+      if (method === 'platform:environment') return {}
+      if (method === 'platform:reviewTarget') return null
+      if (method === 'platform:reviewApproval') return '{"decision":"allow"}'
+      throw new Error(method)
+    })
+    runtime = await createRemoteRuntime(
+      {
+        call: (method, ...args) => rpc(method, ...args) as Promise<never>,
+        event: () => {},
+        handle: () => {},
+      },
+      data,
+      { adapters: { claude: adapter } },
+    )
+    const host = runtime.host
+    const local = vi
+      .spyOn(host, 'oneShot')
+      .mockResolvedValue({ text: '{"decision":"allow"}', usage: null, model: null })
+    const { id } = host.createSession({
+      projectId: host.addProject(project).id,
+      engine: 'claude',
+      permissionMode: 'auto',
+      model: 'claude-sonnet',
+      ...(route === 'platform' && { platform: { account: 'test@example.org', groupId: '25' } }),
+    })
+    await host.send(id, '写文件')
+    await vi.waitFor(() => expect(host.record(id)?.lastOutcome).toBe('completed'), { timeout: 8000 })
+    expect(host.open(id).pending).toEqual([])
+    expect(host.open(id).items).toContainEqual(expect.objectContaining({ kind: 'file_change', status: 'completed' }))
+    if (route === 'platform') {
+      expect(local).not.toHaveBeenCalled()
+      expect(rpc).toHaveBeenCalledWith(
+        'platform:reviewApproval',
+        [
+          id,
+          'platform:test@example.org',
+          '25',
+          'claude',
+          'claude-sonnet',
+          expect.stringContaining('"toolName":"Write"'),
+        ],
+        expect.any(Number),
+      )
+    } else {
+      expect(local).toHaveBeenCalledWith(
+        'claude',
+        expect.objectContaining({ model: 'claude-sonnet' }),
+        expect.any(AbortSignal),
+      )
+      expect(rpc.mock.calls.map(c => c[0]).filter(m => m !== 'platform:reviewTarget')).toEqual([])
+    }
+  })
+  it('桌面设了共用审核目标时，远程会话交给桌面按目标审核，不用远程本机登录', async () => {
+    await runtime.close()
+    const data = join(root, 'review-target')
+    const projectsDir = join(root, 'claude-projects-target')
+    const adapter = new ClaudeAdapter({
+      launcher: { command: process.execPath, args: [resolve('../../packages/engine/test/fakes/fake-claude.mjs')] },
+      projectsDir,
+      env: { ...process.env, FAKE_CLAUDE_PROJECTS: projectsDir },
+      sessionEnv: record => ({ PIXELSKY_GATEWAY_SETTINGS: join(data, 'gateway', record.id + '.json') }),
+    })
+    const rpc = vi.fn(async (method: string, _args?: unknown[], _timeout?: number) => {
+      if (method === 'platform:environment') return {}
+      if (method === 'platform:reviewTarget')
+        return { source: 'platform', model: 'deepseek-v4', groupId: null, providerId: null }
+      if (method === 'platform:reviewWithTarget') return '{"decision":"allow"}'
+      throw new Error(method)
+    })
+    runtime = await createRemoteRuntime(
+      { call: (method, ...args) => rpc(method, ...args) as Promise<never>, event: () => {}, handle: () => {} },
+      data,
+      { adapters: { claude: adapter } },
+    )
+    const host = runtime.host
+    const local = vi.spyOn(host, 'oneShot')
+    const { id } = host.createSession({
+      projectId: host.addProject(project).id,
+      engine: 'claude',
+      permissionMode: 'auto',
+      model: 'claude-sonnet',
+    })
+    await host.send(id, '写文件')
+    await vi.waitFor(() => expect(host.record(id)?.lastOutcome).toBe('completed'), { timeout: 8000 })
+    expect(host.open(id).pending).toEqual([])
+    expect(local).not.toHaveBeenCalled()
+    expect(rpc).toHaveBeenCalledWith(
+      'platform:reviewWithTarget',
+      [expect.stringContaining('"toolName":"Write"')],
+      expect.any(Number),
+    )
+  })
   it('answers the handshake and rejects unknown methods', async () => {
     const hello = await call('hello')
     expect(hello).toMatchObject({ protocol: REMOTE_PROTOCOL, node: process.versions.node })

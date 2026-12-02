@@ -23,6 +23,7 @@ import type { ChatSeed } from './chat-log'
 import type { NativeSessionList, ListOptions, LiveState, NativeRead, NewerTurns, ReadOptions } from './native/types'
 import type { AccountQuotaPatch, QuotaReading } from './quota'
 import type { OneShotReply, OneShotRequest } from './oneshot'
+import type { ApprovalReviewResult } from './approval-review'
 
 /** 要启动的程序：可执行文件 + 固定在前面的参数（例如用 node 跑 cli.js 时是 [cli.js]） */
 export interface Launcher {
@@ -55,7 +56,7 @@ export interface SessionContext {
   /** 当前的会话记录（cwd、设置、引擎会话 id 都从这里取最新值） */
   record(): SessionRecord
   /** 自动审核权限请求；返回 null 时交给用户处理。 */
-  reviewApproval?(request: ApprovalRequest): Promise<'allow' | 'deny' | null>
+  reviewApproval?(request: ApprovalRequest): Promise<ApprovalReviewResult>
   /**
    * 条目、审批、用量、一轮结束等事件。
    * 适配器不发 status / record 事件：运行状态和会话记录由 EngineHost 维护。

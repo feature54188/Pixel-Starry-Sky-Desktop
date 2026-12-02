@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { CodexAdapter, EngineHost } from '../src'
+import { CodexAdapter, EngineHost, type EngineHostOptions } from '../src'
 import { connectionKind } from '../src/retry'
 import {
   AUTO_REVIEW_TEXT,
@@ -72,6 +72,7 @@ function setup(
     effort?: Effort | null
     /** 追加的启动选项（版本、启动参数等） */
     launch?: Partial<CodexLaunchOptions>
+    reviewApproval?: EngineHostOptions['reviewApproval']
   } = {},
 ) {
   const log = join(root, 'rpc.jsonl'),
@@ -94,6 +95,7 @@ function setup(
     adapters: { codex: adapter },
     emit: e => events.push(e),
     idleMs,
+    reviewApproval: opts.reviewApproval,
   })
   const session = host.createSession({
     projectId: host.addProject(root).id,
@@ -426,6 +428,33 @@ describe('Codex app-server adapter', () => {
       await host!.send(session.id, '第二轮')
       await wait(() => host!.open(session.id).state === 'idle')
       expect(started(messages, 'turn/start').approvalsReviewer).toBe('user')
+    })
+
+    it('外部审核模型：Codex 不用自带审查，命令审批交给审核模型并按它的决定回复', async () => {
+      const reviewApproval = vi.fn().mockResolvedValue('allow')
+      const { session, messages, events } = setup(3000, {
+        permissionMode: 'auto',
+        launch: { externalReview: true },
+        reviewApproval,
+      })
+      await host!.send(session.id, '审批')
+      await wait(() => reviewApproval.mock.calls.length > 0)
+      await wait(() => messages().some(m => m.id === 'approve' && m.result))
+      expect(started(messages, 'turn/start').approvalsReviewer).toBe('user')
+      expect(reviewApproval).toHaveBeenCalledTimes(1)
+      expect(reviewApproval.mock.calls[0][1]).toMatchObject({ kind: 'command', command: 'echo test' })
+      expect(messages().find(m => m.id === 'approve' && m.result)?.result).toEqual({ decision: 'accept' })
+      expect(events.some(e => e.kind === 'session' && e.event.type === 'approval_request')).toBe(false)
+    })
+
+    it('外部审核模型无法判断时转给用户并说明原因', async () => {
+      const reviewApproval = vi.fn().mockResolvedValue({ manualReason: '自动审核超时，请手动确认。' })
+      const { session } = setup(3000, { permissionMode: 'auto', launch: { externalReview: true }, reviewApproval })
+      await host!.send(session.id, '审批')
+      await wait(() => host!.open(session.id).pending.length === 1)
+      expect(items(session.id).some(i => i.kind === 'notice' && i.text === '自动审核超时，请手动确认。')).toBe(true)
+      host!.answer(session.id, 'approve', { type: 'deny' })
+      await wait(() => host!.open(session.id).state === 'idle')
     })
 
     it('用户自己在 config.toml 配了审查人：别的模式不替他改掉', async () => {

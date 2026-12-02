@@ -14,6 +14,7 @@ import type {
   SessionSnapshot,
 } from '@pixelsky/protocol'
 import type { EngineAdapter, EngineSession } from '../adapter'
+import type { ApprovalReviewResult } from '../approval-review'
 import type { Store } from '../store'
 import type { UsageStore } from '../usage'
 import type { HostAccounts } from './accounts'
@@ -42,7 +43,12 @@ export interface EngineHostOptions {
     record: SessionRecord,
     request: ApprovalRequest,
     userRequest: string,
-  ) => Promise<'allow' | 'deny' | null>
+  ) => Promise<ApprovalReviewResult>
+  /**
+   * Codex 会话怎么审核（设了共用审核目标时）：native 用 Codex 自带的 auto_review，审核请求的模型换成 model
+   * （经网关的由网关转发到所选线路或接口）；external 交给 reviewApproval。null 是没设目标，照旧
+   */
+  codexReviewPlan?: (record: SessionRecord) => import('../codex/session').CodexReviewPlan | null
   /** 本机的系统代理（http://主机:端口）：补给引擎进程（env.ts systemProxyEnv）；远程机器上不传 */
   systemProxy?: (engine: EngineId) => string | null
   /** 本机的私有 Node.js：没装 Node.js 时一键安装 Codex / Claude Code 先装它（npm.ts）；远程机器上不传 */

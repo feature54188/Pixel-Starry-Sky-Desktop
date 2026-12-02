@@ -24,6 +24,17 @@ export function smallModelOf(p: Pick<ResolvedProvider, 'models' | 'smallModel'>)
   return p.smallModel && ids.includes(p.smallModel) ? p.smallModel : (ids[0] ?? null)
 }
 
+/** 自定义接口开启兜底时，把列表外的名字映射到可用模型。Claude 的 Haiku 后台请求用后台模型。 */
+export function providerFallbackModel(
+  provider: Pick<ResolvedProvider, 'modelFallback' | 'models' | 'smallModel'>,
+  requested: string | null,
+  current: string | null | undefined,
+): string | null {
+  if (!provider.modelFallback || !provider.models.length || provider.models.some(m => m.id === requested)) return null
+  if (requested && /haiku/i.test(requested)) return smallModelOf(provider)
+  return current && provider.models.some(m => m.id === current) ? current : provider.models[0].id
+}
+
 /**
  * 本机网关收到的路径换成接口地址：
  * - Anthropic 协议：接口地址不带 /v1（https://api.anthropic.com），Claude Code 发 /v1/messages，原样拼上；

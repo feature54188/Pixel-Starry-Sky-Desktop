@@ -820,7 +820,11 @@ describe('EngineHost + Claude（假引擎）', () => {
     expect(host.record(id)?.permissionMode).toBe('auto')
     expect(reviewApproval).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({ id, permissionMode: 'auto' }),
-      expect.objectContaining({ kind: 'file_change' }),
+      expect.objectContaining({
+        kind: 'file_change',
+        toolName: 'Write',
+        input: expect.objectContaining({ content: expect.any(String) }),
+      }),
       '写文件',
     )
     expect(host.open(id).items[1]).toMatchObject({
@@ -863,14 +867,20 @@ describe('EngineHost + Claude（假引擎）', () => {
       .fn<NonNullable<EngineHostOptions['reviewApproval']>>()
       .mockResolvedValueOnce(null)
       .mockRejectedValueOnce(new Error('模型不可用'))
+      .mockResolvedValueOnce({ manualReason: '自动审核超时，请手动确认。' })
     const host = makeHost(60_000, {}, undefined, false, { reviewApproval })
     const { record } = setup(host)
     await host.update(record.id, { permissionMode: 'auto' })
-    for (const turn of [1, 2]) {
+    for (const turn of [1, 2, 3]) {
       await host.send(record.id, '写文件')
       const request = await waitFor(() => host.open(record.id).pending[0])
       expect(reviewApproval).toHaveBeenCalledTimes(turn)
       expect(host.open(record.id).state).toBe('waiting')
+      expect(request.input).toBeUndefined()
+      if (turn === 3)
+        expect(host.open(record.id).items).toContainEqual(
+          expect.objectContaining({ kind: 'notice', text: '自动审核超时，请手动确认。' }),
+        )
       host.answer(record.id, request.requestId, { type: 'deny' })
       await waitFor(() => turnsDone(record.id) === turn)
     }

@@ -249,6 +249,42 @@ describe('本机引擎详情设置', () => {
     )
   })
 
+  it('共用审核目标按来源校验保存，换目标会换 Codex 进程，清空后回到跟随会话', async () => {
+    const host = makeHost()
+    expect(host.engineConfig().codex.autoReviewTarget).toBeNull()
+    const before = (
+      host as unknown as { m: { settings: { launchKey(e: string, a: string): string } } }
+    ).m.settings.launchKey('codex', 'a')
+    const target = { source: 'platform', model: 'deepseek-v4', groupId: '3', providerId: null } as const
+    await host.setEngineConfig('codex', { autoReviewTarget: target })
+    expect(host.engineConfig().codex.autoReviewTarget).toEqual(target)
+    expect(
+      (host as unknown as { m: { settings: { launchKey(e: string, a: string): string } } }).m.settings.launchKey(
+        'codex',
+        'a',
+      ),
+    ).not.toBe(before)
+    await host.setEngineConfig('codex', {
+      autoReviewTarget: { source: 'claude', model: null, groupId: '9', providerId: 'x' },
+    })
+    expect(host.engineConfig().codex.autoReviewTarget).toEqual({
+      source: 'claude',
+      model: null,
+      groupId: null,
+      providerId: null,
+    })
+    for (const bad of [
+      { source: 'custom', model: 'm', groupId: null, providerId: null },
+      { source: 'platform', model: null, groupId: null, providerId: null },
+      { source: 'web', model: 'm', groupId: null, providerId: null },
+    ])
+      await expect(host.setEngineConfig('codex', { autoReviewTarget: bad as never })).rejects.toThrow(
+        '自动审核模型不对',
+      )
+    await host.setEngineConfig('codex', { autoReviewTarget: null })
+    expect(host.engineConfig().codex.autoReviewTarget).toBeNull()
+  })
+
   it('「查看本机其他会话」：存 project / all，关闭时不存；每个引擎分开，值不对时报错', async () => {
     const host = makeHost()
     await host.setEngineConfig('codex', { peekSessions: 'project' })

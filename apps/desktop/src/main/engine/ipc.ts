@@ -57,7 +57,7 @@ import { initProjectImport } from './project-import-ipc'
 import { SystemProxy } from './systemProxy'
 import { createNodeRuntime } from './node-runtime'
 import { initSessionStatus } from '../session-status'
-import { reviewEngineApproval } from '../ai/approval-review'
+import { codexReviewPlan, codexReviewRoute, reviewEngineApproval } from '../ai/approval-review'
 
 export async function initEngine(ctx: AppContext): Promise<void> {
   ctx.providers = initProviders(ctx)
@@ -88,6 +88,7 @@ export async function initEngine(ctx: AppContext): Promise<void> {
     () => subagents.get(),
     () => ctx.engine?.engineConfig().pixel.contextWindows.platform ?? {},
     () => ctx.engine?.engineConfig().codex.autoReviewModel ?? null,
+    () => codexReviewRoute(ctx.engine?.engineConfig().codex.autoReviewTarget ?? null),
   )
   // 对话历史 MCP 服务：第一次有换过引擎的对话要派发消息时才启动
   const history = historyServer(ctx)
@@ -137,6 +138,10 @@ export async function initEngine(ctx: AppContext): Promise<void> {
     // 订阅额度都用完时改用平台：挑线路和模型（docs/ui/engine-accounts.md §5.2）
     platformRoute: ({ engine, model }) => platformFallbackRoute(engine, model),
     reviewApproval: (record, request, task) => reviewEngineApproval(ctx, record, request, task),
+    codexReviewPlan: record => {
+      const target = ctx.engine?.engineConfig().codex.autoReviewTarget
+      return target ? codexReviewPlan(target, record, ctx.providers) : null
+    },
     priceRef: (record, model) =>
       // 上下文超过 200K 的自定义模型在 Claude Code 里叫「模型名[1m]」（docs/ui/custom-api.md §10）
       record.provider

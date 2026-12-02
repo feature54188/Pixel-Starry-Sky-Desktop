@@ -56,6 +56,7 @@ export type {
   EngineDefaults,
   EngineInfo,
   EngineLocalConfig,
+  AutoReviewTarget,
   EngineModel,
   EngineStatus,
   EngineJob,

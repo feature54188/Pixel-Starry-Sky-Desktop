@@ -6,10 +6,14 @@ import { tr } from '../../../i18n/core'
 // 真实数据：配置在引擎 store（主进程改了会广播 engine_config）；演示模式只改内存。
 import { useEffect, useState } from 'react'
 import { CircleArrowUp, ChevronRight, CircleCheck, Download, Loader2 } from 'lucide-react'
-import type { EngineConfig, EngineConfigPatch, EngineId } from '@pixelsky/protocol'
+import type { AutoReviewTarget, EngineConfig, EngineConfigPatch, EngineId } from '@pixelsky/protocol'
 import { Button, EngineIcon, Select, cn } from '@/ui'
 import { bridge, isLive, useEngineState } from '@/features/engine'
 import { useEngineCatalog } from '@/features/engine/catalog'
+import { selfModelOptions } from '@/features/engine/labels'
+import { formatMultiplier, imageOnlyGroup, usePlatformCatalog } from '@/features/account/platform'
+import { useProviders } from '@/features/account/providers'
+import { channelShort } from '@/features/model-channels/channelLabels'
 import { GroupTitle, SectionTitle, SettingRow } from '../SettingRow'
 import { RequestRetrySettings } from '../models/RequestRetrySettings'
 import { EngineDetail } from './EngineDetail'
@@ -100,8 +104,9 @@ export function EnginesSection() {
       <GroupTitle>{tr('settingsEngines.shared')}</GroupTitle>
       {config && (
         <AutoReviewModelSetting
-          value={config.codex.autoReviewModel}
-          onSave={autoReviewModel => save('codex', { autoReviewModel })}
+          value={config.codex.autoReviewTarget}
+          legacy={config.codex.autoReviewModel}
+          onSave={autoReviewTarget => save('codex', { autoReviewTarget })}
         />
       )}
       {isLive && <SystemProxySettings />}
@@ -111,16 +116,87 @@ export function EnginesSection() {
   )
 }
 
+/** 审核目标和下拉选项的值互换：来源|线路或接口|模型 */
+const targetKey = (t: AutoReviewTarget): string =>
+  [t.source, t.source === 'platform' ? (t.groupId ?? '') : (t.providerId ?? ''), t.model ?? ''].join('|')
+function keyTarget(key: string): AutoReviewTarget | null {
+  const [source, where, ...rest] = key.split('|')
+  const model = rest.join('|') || null
+  if (source === 'platform') return { source, model, groupId: where || null, providerId: null }
+  if (source === 'custom') return { source, model, groupId: null, providerId: where || null }
+  if (source === 'claude' || source === 'codex' || source === 'antigravity')
+    return { source, model, groupId: null, providerId: null }
+  return null
+}
+
+/**
+ * 共用的自动审核模型（docs/ui/codex-auto-review-model.md）：可以选任意来源下的模型——像素星空线路、自定义接口、
+ * 本机 Claude / ChatGPT / Google 授权。选了之后所有引擎的审批都交给它，不看会话走哪条线路
+ */
 function AutoReviewModelSetting({
   value,
+  legacy,
   onSave,
 }: {
-  value: string | null
-  onSave: (model: string | null) => Promise<void>
+  value: AutoReviewTarget | null
+  legacy: string | null
+  onSave: (target: AutoReviewTarget | null) => Promise<void>
 }) {
-  const models = useEngineCatalog('codex')?.models ?? []
+  const platform = usePlatformCatalog()
+  const providers = useProviders().providers
+  const claudeModels = useEngineCatalog('claude')?.models
+  const codexModels = useEngineCatalog('codex')?.models
+  const agyModels = useEngineCatalog('antigravity')?.models
   const [error, setError] = useState<string | null>(null)
   const title = tr('settingsEngines.autoReviewModel')
+
+  const options: Array<{ value: string; label: string; hint?: string }> = [
+    { value: '', label: tr('settingsEngines.autoReviewModelDefault'), hint: legacy ?? undefined },
+  ]
+  // 像素星空：每个模型一行「自动选线路」（按倍率从低到高），再每条线路一行
+  const groups = platform.email ? platform.groups.filter(g => !imageOnlyGroup(g)) : []
+  const platformName = channelShort('platform')
+  const seen = new Set<string>()
+  for (const g of groups)
+    for (const model of g.models) {
+      if (!seen.has(model)) {
+        seen.add(model)
+        options.push({
+          value: targetKey({ source: 'platform', model, groupId: null, providerId: null }),
+          label: model,
+          hint: `${platformName} · ${tr('settingsEngines.autoReviewAutoRoute')}`,
+        })
+      }
+    }
+  for (const g of groups)
+    for (const model of g.models)
+      options.push({
+        value: targetKey({ source: 'platform', model, groupId: g.id, providerId: null }),
+        label: model,
+        hint: `${platformName} · ${g.name} ${formatMultiplier(g.rate_multiplier)}`,
+      })
+  for (const p of providers)
+    for (const m of p.models)
+      options.push({
+        value: targetKey({ source: 'custom', model: m.id, groupId: null, providerId: p.id }),
+        label: m.id,
+        hint: `${channelShort('custom')} · ${p.name}`,
+      })
+  const local: Array<[AutoReviewTarget['source'], 'claude' | 'chatgpt' | 'google', typeof codexModels]> = [
+    ['claude', 'claude', claudeModels],
+    ['codex', 'chatgpt', codexModels],
+    ['antigravity', 'google', agyModels],
+  ]
+  for (const [source, channel, models] of local)
+    for (const m of selfModelOptions(source as EngineId, models))
+      options.push({
+        value: targetKey({ source, model: m.value, groupId: null, providerId: null }),
+        label: m.label,
+        hint: channelShort(channel),
+      })
+  const current = value ? targetKey(value) : ''
+  if (current && !options.some(o => o.value === current))
+    options.push({ value: current, label: value?.model ?? current, hint: tr('settingsEngines.autoReviewUnavailable') })
 
   return (
     <SettingRow
@@ -131,16 +207,14 @@ function AutoReviewModelSetting({
       control={
         <Select
           label={title}
-          value={value ?? ''}
-          onChange={model => {
+          value={current}
+          mono
+          fitContent
+          onChange={key => {
             setError(null)
-            void onSave(model || null).catch((err: Error) => setError(err.message))
+            void onSave(key ? keyTarget(key) : null).catch((err: Error) => setError(err.message))
           }}
-          options={[
-            { value: '', label: tr('settingsEngines.autoReviewModelDefault') },
-            ...(value && !models.some(model => model.id === value) ? [{ value, label: value }] : []),
-            ...models.map(model => ({ value: model.id, label: model.label || model.id })),
-          ]}
+          options={options}
         />
       }
     />

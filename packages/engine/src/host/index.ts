@@ -169,6 +169,11 @@ export class EngineHost {
             subagentEffort: o.subagentEffort,
             inputPrediction: o.inputPrediction,
             autoReviewModel: o.autoReviewModel,
+            externalReview: !!settings.autoReviewTarget() && !!opts.reviewApproval,
+            reviewPlan: opts.codexReviewPlan
+              ? (record: import('@pixelsky/protocol').SessionRecord) =>
+                  settings.autoReviewTarget() ? (opts.codexReviewPlan?.(record) ?? null) : null
+              : undefined,
             steeringValidated: true,
           }
         },

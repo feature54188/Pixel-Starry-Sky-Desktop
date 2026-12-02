@@ -4,14 +4,17 @@ import { mkdir, writeFile } from 'node:fs/promises'
 import {
   REMOTE_PROTOCOL,
   codedError,
+  sourceKey,
   viaGateway,
+  type AutoReviewTarget,
   type EngineInfo,
   type HostEvent,
   type IPC_CONTRACT,
   type SessionRecord,
 } from '@pixelsky/protocol'
-import { EngineHost, type EngineHostOptions } from '@pixelsky/engine'
+import { EngineHost, ONE_SHOT_TIMEOUT, type EngineHostOptions } from '@pixelsky/engine'
 import { WorkspaceFiles } from '../core/workspace-files'
+import { reviewToolApproval } from '../core/ai/approval-review'
 import { resolveLocalWorkspace } from '../core/workspace/resolve'
 import { FILE_OPS } from '../core/workspace/ops'
 import { ENGINE_OPS, addProjectPath, usageCsv } from '../core/engine/ops'
@@ -94,7 +97,32 @@ export async function createRemoteRuntime(
     }
     environments.set(record.id, env)
   }
-  const host = new EngineHost({
+  const host: EngineHost = new EngineHost({
+    reviewApproval: (record, request, task) =>
+      reviewToolApproval(
+        host,
+        record,
+        request,
+        task,
+        (configured, prompt) =>
+          peer.call<string | { manualReason: string }>(
+            'platform:reviewApproval',
+            [
+              record.id,
+              sourceKey(record),
+              record.platform?.groupId ?? null,
+              record.engine,
+              configured || record.model || null,
+              prompt,
+            ],
+            ONE_SHOT_TIMEOUT,
+          ),
+        {
+          target: () => peer.call<AutoReviewTarget | null>('platform:reviewTarget', [], 10_000),
+          call: (_target, prompt) =>
+            peer.call<string | { manualReason: string }>('platform:reviewWithTarget', [prompt], ONE_SHOT_TIMEOUT),
+        },
+      ),
     ...extra,
     dataDir: join(dataDir, 'engine'),
     // 删对话时它的文件夹里有文件：远端没有回收站，和文件树一样移到数据目录的 trash/

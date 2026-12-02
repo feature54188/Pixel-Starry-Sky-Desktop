@@ -11,7 +11,7 @@ import {
   geminiPath,
   providerHeaders,
   redact,
-  smallModelOf,
+  providerFallbackModel,
   upstreamMessage,
   upstreamUrl,
   type Fetch,
@@ -79,6 +79,13 @@ const TERMINAL = {
   responses: /"type"\s*:\s*"(?:response\.(?:completed|incomplete|failed)|error)"|^event:\s*error\s*$/m,
   chat: /"finish_reason"\s*:\s*"|^data:\s*(?:\[DONE\]|\{\s*"error"\s*:)/m,
 } as const
+
+/** Codex 自带 auto_review 用的占位模型名：网关看到它就按共用审核目标转发 */
+export const CODEX_REVIEW_MODEL = 'pixelsky-auto-review'
+
+export type CodexReviewRoute =
+  | { kind: 'platform'; groupId: string; model: string }
+  | { kind: 'custom'; providerId: string; model: string }
 
 /**
  * 本机网关自己回的错误：类型按状态码（以前一律 authentication_error，502、413 这类也被界面认成要重新登录）。
@@ -177,6 +184,11 @@ export function platformGateway(options: {
   routeModels?: (groupId: string) => Promise<string[]>
   /** Codex 自动审核用的模型；null 跟随对话模型 */
   reviewModel?: (record: SessionRecord) => string | null
+  /**
+   * 设了共用审核目标时，Codex 自带 auto_review 的请求（模型是 CODEX_REVIEW_MODEL 或旧别名 codex-auto-review）
+   * 转发到哪：平台线路或 Responses 协议的自定义接口。null 照旧按会话线路
+   */
+  reviewRoute?: (record: SessionRecord) => CodexReviewRoute | null | Promise<CodexReviewRoute | null>
   /** 自定义 API：按 id 取接口配置（带真实 Key） */
   provider?: (id: string) => ResolvedProvider | null
   /** 直接发往自定义接口的 fetch（测试时替换） */
@@ -431,12 +443,8 @@ export function platformGateway(options: {
       let body = chat ? JSON.stringify(parsed) : raw
       const ids = p.models.map(m => m.id)
       const requested = typeof parsed.model === 'string' ? parsed.model : null
-      if (p.modelFallback && ids.length && (!requested || !ids.includes(requested))) {
-        // 后台小模型只用还在列表里的，保证兜底换成的一定是列表里有的模型
-        const small = requested && /haiku/i.test(requested) ? smallModelOf(p) : null
-        const current = record.model && ids.includes(record.model) ? record.model : ids[0]
-        body = JSON.stringify({ ...parsed, model: small ?? current })
-      }
+      const fallback = providerFallbackModel(p, requested, record.model)
+      if (fallback) body = JSON.stringify({ ...parsed, model: fallback })
       if (!responses && !chat && !countTokens && options.rewrite) body = await options.rewrite(body, async () => ids)
       if (pixel) body = withoutLongContextSuffix(body)
       tap = startTap(record, body, requested)
@@ -648,7 +656,7 @@ export function platformGateway(options: {
       const token = req.headers.authorization?.replace(/^Bearer /i, '') ?? req.headers['x-api-key']
       const session = [...options.sessions.values()].find(entry => entry.secret === token)
       const current = session ? await options.record(session.recordId) : null
-      const record = current && session?.target ? subagentRecord(current, session.target) : current
+      let record = current && session?.target ? subagentRecord(current, session.target) : current
       sessionId = record?.id ?? null
       let provider: ResolvedProvider | null = null
       if (record?.provider && !record.platform) {
@@ -729,6 +737,44 @@ export function platformGateway(options: {
       } catch {
         fail(400, 'Invalid JSON request')
         return
+      }
+      // Codex 自带 auto_review 的请求：设了共用审核目标时整条换到目标的线路或接口（不看会话走哪条）
+      const reviewRoute =
+        responses &&
+        record.engine === 'codex' &&
+        (parsed.model === CODEX_REVIEW_MODEL || parsed.model === 'codex-auto-review')
+          ? ((await options.reviewRoute?.(record)) ?? null)
+          : null
+      if (reviewRoute) {
+        parsed = { ...parsed, model: reviewRoute.model }
+        body = JSON.stringify(parsed)
+        if (reviewRoute.kind === 'custom') {
+          const p = options.provider?.(reviewRoute.providerId) ?? null
+          if (!p?.apiKey || p.protocol !== 'responses') {
+            fail(401, '自动审核用的自定义接口不可用，请在设置里重新选择审核模型')
+            return
+          }
+          provider = p
+          record = { ...record, platform: null, provider: { id: p.id }, model: reviewRoute.model }
+          balanceWhere = `自定义接口「${p.name}」`
+          redactDetail = text => redact(text, p)
+        } else {
+          const account = options.account()
+          if (!account) {
+            fail(401, '自动审核需要登录像素星空账号')
+            return
+          }
+          provider = null
+          record = {
+            ...record,
+            provider: null,
+            platform: { account, groupId: reviewRoute.groupId },
+            model: reviewRoute.model,
+          }
+          balanceWhere = '平台'
+          redactDetail = text => text
+        }
+        log.info('Codex 自动审核转发到所选审核模型', { ...trace(), kind: reviewRoute.kind, model: reviewRoute.model })
       }
       // 旧版 Codex 可能仍请求目录里的审核别名。转换后走正常的模型校验和回退。
       if (responses && record.engine === 'codex' && parsed.model === 'codex-auto-review') {

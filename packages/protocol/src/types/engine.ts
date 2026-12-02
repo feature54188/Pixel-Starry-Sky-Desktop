@@ -170,9 +170,29 @@ export interface EngineLocalConfig {
   subagentEffort: Effort | null
   inputPrediction: InputPrediction
   autoReviewModel: string | null
+  /** 所有引擎共用的自动审核目标；设置后审批请求都交给它，不再跟随会话线路。null 跟随会话 */
+  autoReviewTarget: AutoReviewTarget | null
   /** 周限快到时自动用重置卡（docs/ui/codex-reset-card.md）；只对 Codex 生效，null 关 */
   resetCreditAuto: import('../quota').ResetCreditAuto | null
 }
+
+/**
+ * 自动审核目标：platform 像素星空线路（groupId 为 null 时按倍率从低到高选有这个模型的线路）；custom 自定义接口；
+ * claude / codex / antigravity 本机授权（model 为 null 跟随引擎）
+ */
+export interface AutoReviewTarget {
+  source: 'platform' | 'custom' | 'claude' | 'codex' | 'antigravity'
+  model: string | null
+  groupId: string | null
+  providerId: string | null
+}
+export const AUTO_REVIEW_SOURCES: readonly AutoReviewTarget['source'][] = [
+  'platform',
+  'custom',
+  'claude',
+  'codex',
+  'antigravity',
+]
 
 /** Codex 输入预测（docs/ui/codex-input-prediction.md）：off 不预测（默认）；cheap 用便宜的模型；same 用会话的模型 */
 export type InputPrediction = 'off' | 'cheap' | 'same'
