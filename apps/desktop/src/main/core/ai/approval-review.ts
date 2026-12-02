@@ -6,10 +6,17 @@ export const REVIEW_SYSTEM = 'Review permissions conservatively. Do not perform 
 
 type ReviewReply = string | { manualReason: string }
 
-function maskReviewText(text: string): string {
-  // 先看整个 Base64 / Base64URL 串（包括末尾填充），再处理短串里连续的十六进制字符。
+/** 一段文字：整串超过 32 位按密钥打码（包括 Base64 末尾填充），否则只打码其中连续 9 位以上的十六进制 */
+const maskToken = (token: string): string =>
+  token.length > 32 ? '**mask**' : token.replace(/[0-9a-f]{9,}/gi, '**mask**')
+
+/** 文件路径（a/b/c.ts、/c/Users/...）：各段只有字母、数字、点、横线、下划线，不含 Base64 才有的 + */
+const PATH_LIKE = /^\/?(?:[A-Za-z0-9._-]+\/)+[A-Za-z0-9._-]*$/
+
+export function maskReviewText(text: string): string {
+  // 路径按段判断：整条路径常超过 32 位，整体打码后审核模型看不到要读哪个文件，只能拒绝。
   return text.replace(/[A-Za-z0-9+/_-]+={0,2}/g, token =>
-    token.length > 32 ? '**mask**' : token.replace(/[0-9a-f]{9,}/gi, '**mask**'),
+    PATH_LIKE.test(token) ? token.split('/').map(maskToken).join('/') : maskToken(token),
   )
 }
 
@@ -81,7 +88,9 @@ export async function reviewToolApproval(
     }
     signal.throwIfAborted()
     const fenced = /^```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```$/i.exec(text.trim())
-    const parsed = JSON.parse(fenced?.[1] ?? text) as { decision?: unknown } | null
+    // 回复里只有一个 JSON 对象但前后带了说明（或回复被截断在对象之后）时，取出那个对象
+    const embedded = fenced ? null : /\{[^{}]*"decision"\s*:\s*"(?:allow|deny)"[^{}]*\}/.exec(text)
+    const parsed = JSON.parse(fenced?.[1] ?? embedded?.[0] ?? text) as { decision?: unknown } | null
     if (parsed?.decision === 'allow' || parsed?.decision === 'deny') return parsed.decision
     return { manualReason: '自动审核模型没有返回有效决定，请手动确认。' }
   } catch (err) {

@@ -293,7 +293,11 @@ it('反重力自定义接口使用 Gemini 协议，截断的结果回退人工',
   const fetch = vi
     .fn()
     .mockResolvedValueOnce(Response.json({ candidates: [{ content: { parts }, finishReason: 'STOP' }] }))
-    .mockResolvedValueOnce(Response.json({ candidates: [{ content: { parts }, finishReason: 'MAX_TOKENS' }] }))
+    .mockResolvedValueOnce(
+      Response.json({
+        candidates: [{ content: { parts: [{ text: '{"decision":"al' }] }, finishReason: 'MAX_TOKENS' }],
+      }),
+    )
   vi.stubGlobal('fetch', fetch)
   expect(await reviewEngineApproval(ctx, session, request, 'Print hi')).toBe('allow')
   expect(fetch).toHaveBeenCalledWith(
@@ -412,5 +416,37 @@ it('Codex 尽量保留自带 auto_review：经网关的会话按目标转发，�
     kind: 'custom',
     providerId: 'p1',
     model: 'm',
+  })
+})
+
+it('文件路径按段打码：审核模型能看到要读写哪个文件，路径里像密钥的段仍打码', async () => {
+  const { maskReviewText } = await import('../core/ai/approval-review')
+  const read =
+    'R=/c/Users/me/Documents/deepseek-harness/default-workspace/pixel-platform-check; cd $R; ' +
+    'sed -n 262,300p apps/desktop/src/renderer/src/features/account/platform.ts'
+  expect(maskReviewText(read)).toBe(read)
+  const secretInPath = 'cat /tmp/' + 'Ab1'.repeat(12) + '/key.txt'
+  expect(maskReviewText(secretInPath)).toBe('cat /tmp/**mask**/key.txt')
+  expect(maskReviewText('git show 5511254f0f1e2d3c')).toBe('git show **mask**')
+  // Base64 里的 / 不当路径：+ 和 / 混在一起的长串整串打码
+  expect(maskReviewText('Zg+/'.repeat(8) + 'Z')).toBe('**mask**')
+})
+
+it('回复被截断但已经给出完整决定时照样采用，审核请求给推理模型留足输出', async () => {
+  const { ctx, session } = setup('claude', 'claude-opus-5-5')
+  session.platform = { account: 'owner@example.org', groupId: '25' }
+  vi.mocked(platformFetch).mockResolvedValue(
+    Response.json({
+      content: [{ type: 'text', text: '{"decision":"allow","reason":"read-only"} The command only reads' }],
+      stop_reason: 'max_tokens',
+    }),
+  )
+  expect(await reviewEngineApproval(ctx, session, request, '运行测试')).toBe('allow')
+  expect(JSON.parse(vi.mocked(platformFetch).mock.calls[0][1]!.body as string).max_tokens).toBe(1024)
+  vi.mocked(platformFetch).mockResolvedValue(
+    Response.json({ content: [{ type: 'text', text: '{"decision":"al' }], stop_reason: 'max_tokens' }),
+  )
+  expect(await reviewEngineApproval(ctx, session, request, '运行测试')).toEqual({
+    manualReason: '自动审核模型的回复被截断，请手动确认。',
   })
 })

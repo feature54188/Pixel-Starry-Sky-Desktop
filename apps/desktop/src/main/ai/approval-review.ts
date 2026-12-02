@@ -20,6 +20,12 @@ import type { CodexReviewPlan } from '@pixelsky/engine'
 import type { OneShotProtocol } from '../core/ai/oneshot'
 import { platformModelApi, platformModelSupportsEngine } from '../../shared/platform-models'
 
+/** 审核回复的上限：推理模型会先花一部分在思考上，300 不够用 */
+const REVIEW_MAX_TOKENS = 1024
+
+/** 截断的回复里已经有完整的 JSON 决定时照样用 */
+const hasDecision = (text: string): boolean => /\{[^{}]*"decision"\s*:\s*"(?:allow|deny)"[^{}]*\}/.test(text)
+
 export function reviewEngineApproval(
   ctx: AppContext,
   session: SessionRecord,
@@ -70,7 +76,9 @@ export async function reviewTargetApproval(
     const path = protocol === 'gemini' ? geminiPath(model, 'generateContent') : PROTOCOL_PATH[protocol]
     const response = await fetch(upstreamUrl(provider, path), {
       method: 'POST',
-      body: JSON.stringify(oneShotBody({ protocol, model, system: REVIEW_SYSTEM, prompt, maxTokens: 300 })),
+      body: JSON.stringify(
+        oneShotBody({ protocol, model, system: REVIEW_SYSTEM, prompt, maxTokens: REVIEW_MAX_TOKENS }),
+      ),
       signal,
       redirect: 'error',
       headers: providerHeaders(provider, headers),
@@ -102,7 +110,9 @@ export async function reviewTargetApproval(
       protocol === 'responses' ? '/v1/platform/responses' : '/v1/platform/messages',
       {
         method: 'POST',
-        body: JSON.stringify(oneShotBody({ protocol, model, system: REVIEW_SYSTEM, prompt, maxTokens: 300 })),
+        body: JSON.stringify(
+          oneShotBody({ protocol, model, system: REVIEW_SYSTEM, prompt, maxTokens: REVIEW_MAX_TOKENS }),
+        ),
         signal,
         headers: {
           ...headers,
@@ -122,7 +132,7 @@ export async function reviewTargetApproval(
 async function readReview(response: Response, protocol: OneShotProtocol): Promise<string | { manualReason: string }> {
   if (!response.ok) return { manualReason: `自动审核接口返回 HTTP ${response.status}，请手动确认。` }
   const reply = parseReply(protocol, await response.json())
-  if (reply.truncated) return { manualReason: '自动审核模型的回复被截断，请手动确认。' }
+  if (reply.truncated && !hasDecision(reply.text)) return { manualReason: '自动审核模型的回复被截断，请手动确认。' }
   return reply.text
 }
 
@@ -164,7 +174,9 @@ export async function reviewRouteApproval(
           platformPixelApi(route.groupId, model) === 'openai-responses'
         ? 'responses'
         : 'anthropic')
-  const body = JSON.stringify(oneShotBody({ protocol, model, system: REVIEW_SYSTEM, prompt, maxTokens: 300 }))
+  const body = JSON.stringify(
+    oneShotBody({ protocol, model, system: REVIEW_SYSTEM, prompt, maxTokens: REVIEW_MAX_TOKENS }),
+  )
   const headers = { 'content-type': 'application/json', accept: 'application/json' }
   let response: Response
   if (route) {
@@ -197,7 +209,7 @@ export async function reviewRouteApproval(
   } else return { manualReason: '自动审核的自定义接口或密钥不可用，请手动确认。' }
   if (!response.ok) return { manualReason: `自动审核接口返回 HTTP ${response.status}，请手动确认。` }
   const reply = parseReply(protocol, await response.json())
-  if (reply.truncated) return { manualReason: '自动审核模型的回复被截断，请手动确认。' }
+  if (reply.truncated && !hasDecision(reply.text)) return { manualReason: '自动审核模型的回复被截断，请手动确认。' }
   return reply.text
 }
 
