@@ -82,6 +82,7 @@ export interface GrepResult {
   truncated: boolean
 }
 export type FileDocument =
+  | (import('@pixelsky/protocol').MediaPreview & { path: string })
   | {
       kind: 'text'
       path: string

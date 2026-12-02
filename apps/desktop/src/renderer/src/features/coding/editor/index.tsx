@@ -6,6 +6,7 @@ import { tr } from '@/i18n/core'
 import { Button, cn } from '@/ui'
 import { FileEditor } from '@/features/editor/FileEditor'
 import { MarkdownPreview } from '@/features/editor/MarkdownPreview'
+import { SvgPreview } from '@/features/editor/ImagePreview'
 import { isDemo } from '@/data'
 import { fileLanguage } from '@/features/editor/code/languages'
 import {
@@ -255,7 +256,7 @@ function EditorGroup({
             head: tab.head,
             draft: tab.draft,
             text: tab.document?.kind === 'text',
-            markdown: fileLanguage(tab.path) === 'Markdown',
+            markdown: fileLanguage(tab.path) === 'Markdown' || /\.svg$/i.test(tab.path),
             turnBaseline,
             width,
             splitMinWidth: SPLIT_MIN_WIDTH,
@@ -333,7 +334,11 @@ function EditorGroup({
           {mirror && tab?.document?.kind === 'text' && (mode === 'code' || mode === 'preview') ? (
             mode === 'preview' ? (
               // 双击跳行交给成为当前之后的那个编辑器：按下鼠标时这组就已经成为当前
-              <MarkdownPreview text={tab.draft} onJump={() => {}} />
+              /\.svg$/i.test(tab.path) ? (
+                <SvgPreview id={tab.id} name={tab.name} text={tab.draft} />
+              ) : (
+                <MarkdownPreview text={tab.draft} onJump={() => {}} />
+              )
             ) : (
               <MirrorView tab={tab} />
             )

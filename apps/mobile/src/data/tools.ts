@@ -94,6 +94,7 @@ export interface DirectoryListing {
 }
 
 export type FileDocument =
+  | (import('@pixelsky/protocol').MediaPreview & { path: string })
   | { kind: 'text'; path: string; content: string; bytes: number; cut?: boolean }
   | { kind: 'image'; path: string; dataUrl: string; bytes: number }
   | { kind: 'unsupported'; path: string; reason: string; bytes: number }

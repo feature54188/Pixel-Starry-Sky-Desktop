@@ -302,6 +302,7 @@ const files: FilesBridge = {
   remove: (ref, path) => call('files:remove', ref, path),
   status: ref => call('files:status', ref),
   read: (ref, path) => call('files:read', ref, path),
+  mediaChunk: (ref, path, version, offset) => call('files:mediaChunk', ref, path, version, offset),
   headContent: (ref, path) => call('files:headContent', ref, path),
   save: (ref, path, text, version) => call('files:save', ref, path, text, version),
   stage: (ref, request) => call('files:stage', ref, request),
@@ -496,6 +497,7 @@ const artifacts: ArtifactsBridge = {
   list: input => call('engine:artifacts', input),
   change: input => call('engine:artifactChange', input),
   read: target => call('engine:artifactRead', target),
+  mediaChunk: (target, version, offset) => call('engine:artifactRead', target, version, offset),
   open: target => call('artifacts:open', target),
   reveal: target => call('artifacts:reveal', target),
 }

@@ -1,6 +1,7 @@
 // 产物面板（docs/ui/artifacts-panel.md）
 
 export type ArtifactPreview =
+  | import('@pixelsky/protocol').MediaPreview
   | { kind: 'text'; content: string; truncated: boolean; bytes: number; format: 'plain' | 'markdown' | 'html' }
   | { kind: 'image'; dataUrl: string; bytes: number }
   | { kind: 'pdf'; base64: string; bytes: number }

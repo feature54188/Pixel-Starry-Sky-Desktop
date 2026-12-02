@@ -12,10 +12,12 @@ import '../../data/tools.dart';
 import '../../i18n/i18n.dart';
 import '../../protocol/json.dart';
 import '../../ui/markdown.dart';
+import '../../ui/image_bytes.dart';
 import '../../ui/theme/tokens.dart';
 import '../../ui/theme/type.dart';
 import '../../ui/widgets.dart';
 import 'common.dart';
+import 'media_preview.dart';
 
 final _image = RegExp(
   r'\.(png|jpe?g|gif|webp|svg|bmp|ico|avif)$',
@@ -55,7 +57,7 @@ class _FilesScreenState extends State<FilesScreen> {
       MaterialPageRoute<void>(
         builder: (_) => directory
             ? FilesScreen(widget.tool, path: path)
-            : _FilePage(tool: widget.tool, path: path),
+            : FilePage(tool: widget.tool, path: path),
       ),
     );
   }
@@ -217,15 +219,15 @@ String codeFence(String content, String path) {
   return '$fence$lang\n$content\n$fence';
 }
 
-class _FilePage extends StatefulWidget {
-  const _FilePage({required this.tool, required this.path});
+class FilePage extends StatefulWidget {
+  const FilePage({super.key, required this.tool, required this.path});
   final ToolContext tool;
   final String path;
   @override
-  State<_FilePage> createState() => _FilePageState();
+  State<FilePage> createState() => _FilePageState();
 }
 
-class _FilePageState extends State<_FilePage> {
+class _FilePageState extends State<FilePage> {
   late final ToolData _file = ToolData(
     AppScope.read(context).connections,
     widget.tool.deviceId,
@@ -276,14 +278,45 @@ class _FilePageState extends State<_FilePage> {
           children: [
             if (doc == null)
               ToolLoading(error: _file.error)
-            else if (kind == 'image')
+            else if (kind == 'media')
+              MediaFilePreview(
+                key: ValueKey((
+                  widget.tool.deviceId,
+                  widget.tool.project.id,
+                  widget.path,
+                  doc['version'],
+                )),
+                path: widget.path,
+                bytes: bytes,
+                video: (str(doc['mime']) ?? '').startsWith('video/'),
+                readChunk: (offset) async => await callTool(
+                  AppScope.read(context).connections,
+                  widget.tool.deviceId,
+                  'files:mediaChunk',
+                  [
+                    {'projectId': widget.tool.project.id},
+                    widget.path,
+                    doc['version'],
+                    offset,
+                  ],
+                ) as String,
+              )
+            else if (kind == 'image' ||
+                (kind == 'text' &&
+                    doc['cut'] != true &&
+                    widget.path.toLowerCase().endsWith('.svg')))
               Column(
                 children: [
                   ClipRRect(
                     borderRadius: BorderRadius.circular(12),
-                    child: Image.memory(
-                      base64Decode((str(doc['dataUrl']) ?? '').split(',').last),
-                      errorBuilder: (_, _, _) => const SizedBox(),
+                    child: bytesImage(
+                      kind == 'image'
+                          ? base64Decode(
+                              (str(doc['dataUrl']) ?? '').split(',').last,
+                            )
+                          : utf8.encode(str(doc['content']) ?? ''),
+                      onError: () =>
+                          Text(L('无法解码这张图片', 'Cannot decode this image')),
                     ),
                   ),
                   const SizedBox(height: 8),

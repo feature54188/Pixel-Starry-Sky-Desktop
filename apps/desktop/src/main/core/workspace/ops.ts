@@ -16,6 +16,8 @@ export const FILE_OPS = {
   'files:search': (c, ref, name) => c.files.search(workspaceRef(ref), name as string),
   'files:status': (c, ref) => c.files.status(workspaceRef(ref)),
   'files:read': (c, ref, path) => c.files.read(workspaceRef(ref), path as string),
+  'files:mediaChunk': (c, ref, path, version, offset) =>
+    c.files.mediaChunk(workspaceRef(ref), path as string, version, offset),
   'files:headContent': (c, ref, path) => c.files.headContent(workspaceRef(ref), path as string),
   'files:save': (c, ref, path, text, version) =>
     c.files.save(workspaceRef(ref), path as string, text as string, version as string),

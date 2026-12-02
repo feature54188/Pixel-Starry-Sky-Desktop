@@ -4,12 +4,14 @@ import { open, realpath, stat } from 'node:fs/promises'
 import { extname } from 'node:path'
 import { deliveryType } from '@pixelsky/protocol'
 import type { ArtifactPreview } from '../../shared/types/artifacts'
+import { mediaInfo } from './media-file'
 
 export const ARTIFACT_TEXT_LIMIT = 512 * 1024
 export const ARTIFACT_IMAGE_LIMIT = 8 * 1024 * 1024
 export const ARTIFACT_PDF_LIMIT = 20 * 1024 * 1024
 const IMAGES: Record<string, string> = {
   '.png': 'image/png',
+  '.apng': 'image/apng',
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
   '.gif': 'image/gif',
@@ -85,6 +87,8 @@ export async function readArtifact(path: string): Promise<ArtifactPreview> {
   }
   const info = await stat(file)
   if (!info.isFile()) return { kind: 'missing' }
+  const media = await mediaInfo(file, info)
+  if (media) return media
   const ext = extname(file).toLowerCase(),
     bytes = info.size
   if (IMAGES[ext]) {

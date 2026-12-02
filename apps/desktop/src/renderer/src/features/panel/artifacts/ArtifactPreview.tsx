@@ -3,6 +3,7 @@ import { ArrowLeft, Copy, ExternalLink, FileCode2, FolderOpen } from 'lucide-rea
 import { IconButton, Segmented, Spinner } from '@/ui'
 import { Markdown } from '@/ui/markdown/Markdown'
 import { ZoomableImage } from '@/ui/ImageViewer'
+import { MediaPreview } from '@/ui/MediaPreview'
 import { useI18n } from '@/i18n/I18nProvider'
 import { tr, translateMessage } from '@/i18n/core'
 import type { ArtifactDelivery } from '@pixelsky/protocol'
@@ -133,6 +134,15 @@ export function ArtifactPreview({
           <Notice text={tr(preview.reason === 'tooLarge' ? 'artifacts.tooLarge' : 'artifacts.binary')} />
         ) : preview.kind === 'pdf' ? (
           <Notice text={tr('artifacts.pdf')} />
+        ) : preview.kind === 'media' ? (
+          <MediaPreview
+            key={item.absolute}
+            name={name}
+            media={preview}
+            loading={tr('projectTools.loading')}
+            playbackError={tr('files.mediaPlaybackError')}
+            readChunk={offset => window.pixelsky!.artifacts.mediaChunk(target, preview.version, offset)}
+          />
         ) : preview.kind === 'image' ? (
           <div className="flex justify-center p-3">
             <ZoomableImage

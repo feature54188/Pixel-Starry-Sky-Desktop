@@ -12,6 +12,7 @@ import '../../ui/theme/tokens.dart';
 import '../../ui/widgets.dart';
 import '../session/items.dart' show DiffView;
 import 'common.dart';
+import 'files_screen.dart';
 
 class ArtifactsScreen extends StatefulWidget {
   const ArtifactsScreen(this.tool, {super.key});
@@ -139,11 +140,25 @@ class _ArtifactsScreenState extends State<ArtifactsScreen> {
                             color: c.textFaint,
                           ),
                         ),
-                        onTap: () => _change(
-                          str(d['sessionId']) ?? '',
-                          str(d['itemId']) ?? '',
-                          str(d['path']) ?? '',
-                        ),
+                        onTap: () {
+                          final local = str(d['local']);
+                          if (d['exists'] == true &&
+                              local != null &&
+                              (d['type'] == 'image' || d['type'] == 'media')) {
+                            Navigator.of(context).push(
+                              MaterialPageRoute<void>(
+                                builder: (_) =>
+                                    FilePage(tool: widget.tool, path: local),
+                              ),
+                            );
+                          } else {
+                            _change(
+                              str(d['sessionId']) ?? '',
+                              str(d['itemId']) ?? '',
+                              str(d['path']) ?? '',
+                            );
+                          }
+                        },
                       ),
                   ],
                 ),

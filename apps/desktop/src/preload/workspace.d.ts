@@ -33,6 +33,7 @@ export interface FilesBridge {
   remove(ref: WorkspaceRef, path: string): Promise<void>
   status(ref: WorkspaceRef): Promise<Record<string, string>>
   read(ref: WorkspaceRef, path: string): Promise<FileDocument>
+  mediaChunk(ref: WorkspaceRef, path: string, version: string, offset: number): Promise<string>
   headContent(ref: WorkspaceRef, path: string): Promise<string | null>
   save(
     ref: WorkspaceRef,

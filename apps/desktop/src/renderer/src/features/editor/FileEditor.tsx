@@ -21,7 +21,8 @@ import { CodeEditor } from './code/CodeEditor'
 import { fileLanguage } from './code/languages'
 import { fileIndent } from './code/positions'
 import { MarkdownPreview } from './MarkdownPreview'
-import { ImagePreview } from './ImagePreview'
+import { ImagePreview, SvgPreview } from './ImagePreview'
+import { MediaPreview } from '@/ui/MediaPreview'
 import { ExternalFileButton } from './ExternalFileButton'
 import { FileBreadcrumbs } from './FileBreadcrumbs'
 import { isDemo } from '@/data'
@@ -72,7 +73,9 @@ export function FileEditor({
   const files = useFiles(),
     tab = files.tabs.find(t => t.id === id),
     // 不受控时预览开没开记在标签上（没设过时 Markdown 默认开）；打开时指名了行会被设成关（files/store openFile）
-    innerPreview = tab?.preview ?? (!!tab && fileLanguage(tab.path) === 'Markdown'),
+    svg = !!tab && /\.svg$/i.test(tab.path),
+    previewable = svg || (!!tab && fileLanguage(tab.path) === 'Markdown'),
+    innerPreview = tab?.preview ?? previewable,
     controlled = controlledPreview !== undefined,
     preview = controlled ? controlledPreview : innerPreview
   useEffect(() => {
@@ -121,12 +124,16 @@ export function FileEditor({
       >
         <FileBreadcrumbs tab={tab}>{crumbExtra}</FileBreadcrumbs>
         <div className="ml-auto flex max-w-full shrink-0 flex-wrap items-center gap-1">
-          {!controlled && fileLanguage(tab.path) === 'Markdown' && (
+          {!controlled && previewable && (
             <IconButton
               icon={Eye}
               size={28}
               iconSize={15}
-              label={preview ? tr('editor.FileEditor.backToMarkdownEditor') : tr('editor.FileEditor.previewMarkdown')}
+              label={
+                svg
+                  ? tr(preview ? 'artifacts.source' : 'artifacts.rendered')
+                  : tr(preview ? 'editor.FileEditor.backToMarkdownEditor' : 'editor.FileEditor.previewMarkdown')
+              }
               active={preview}
               onClick={() => {
                 updateFile(id, { preview: !preview })
@@ -261,7 +268,8 @@ export function FileEditor({
               <div className={preview ? 'hidden' : 'flex min-h-0 flex-1'} inert={preview}>
                 <CodeEditor tab={tab} active={active && !preview} wordWrap={wordWrap} extensions={extensions} />
               </div>
-              {preview && (
+              {preview && svg && <SvgPreview id={id} name={tab.name} text={tab.draft} />}
+              {preview && !svg && (
                 <MarkdownPreview
                   text={tab.draft}
                   onJump={line => {
@@ -290,6 +298,15 @@ export function FileEditor({
             </>
           ) : doc?.kind === 'image' ? (
             <ImagePreview key={id} id={id} name={tab.name} src={doc.dataUrl} bytes={doc.bytes} />
+          ) : doc?.kind === 'media' ? (
+            <MediaPreview
+              key={id}
+              name={tab.name}
+              media={doc}
+              loading={tr('projectTools.loading')}
+              playbackError={tr('files.mediaPlaybackError')}
+              readChunk={offset => window.pixelsky!.files.mediaChunk(tab.ref, tab.path, doc.version, offset)}
+            />
           ) : (
             <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center text-ui text-fg-muted">
               <FileText size={24} />

@@ -726,6 +726,7 @@ export const IPC_CONTRACT = {
   'files:import': { kind: 'invoke', route: 'hostOnly', trust: 'sender' },
   'files:list': { kind: 'invoke', route: 'selected', ids: [0], remote: 'files:list', trust: 'sender' },
   'files:read': { kind: 'invoke', route: 'selected', ids: [0], remote: 'files:read', trust: 'sender' },
+  'files:mediaChunk': { kind: 'invoke', route: 'selected', ids: [0], remote: 'files:mediaChunk', trust: 'sender' },
   'files:remove': { kind: 'invoke', route: 'selected', ids: [0], remote: 'files:remove', trust: 'sender' },
   'files:rename': { kind: 'invoke', route: 'selected', ids: [0], remote: 'files:rename', trust: 'sender' },
   'files:reveal': { kind: 'invoke', route: 'selected', picker: true, trust: 'sender' },

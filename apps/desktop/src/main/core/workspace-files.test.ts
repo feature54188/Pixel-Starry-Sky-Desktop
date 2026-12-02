@@ -4,6 +4,8 @@ import { join, resolve } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { WorkspaceFiles, workspacePath, workspaceRef, TEXT_LIMIT, READ_LIMIT } from './workspace-files'
 import { editorArgs, Editors } from './editors'
+import { MEDIA_CHUNK_BYTES } from '@pixelsky/protocol'
+import { readArtifact } from './artifact-files'
 
 let folder: string, root: string, service: WorkspaceFiles
 const ref = { projectId: 'project' }
@@ -23,6 +25,33 @@ afterEach(async () => {
 })
 
 describe('项目文件', () => {
+  it('文件与产物预览识别音视频，分块保留内容并检测文件变化', async () => {
+    const path = '录音.WAV'
+    const file = join(root, path)
+    const bytes = Buffer.alloc(MEDIA_CHUNK_BYTES + 11, 127)
+    bytes.write('RIFF')
+    bytes.write('WAVE', 8)
+    await writeFile(file, bytes)
+    const doc = await service.read(ref, path)
+    if (doc.kind !== 'media') throw new Error('expected media')
+    expect(await readArtifact(file)).toEqual({
+      kind: 'media',
+      mime: 'audio/wav',
+      bytes: bytes.length,
+      version: doc.version,
+    })
+    const first = await service.mediaChunk(ref, path, doc.version, 0)
+    const tail = await service.mediaChunk(ref, path, doc.version, MEDIA_CHUNK_BYTES)
+    expect(Buffer.concat([Buffer.from(first, 'base64'), Buffer.from(tail, 'base64')]).equals(bytes)).toBe(true)
+    await expect(service.mediaChunk(ref, path, doc.version, -1)).rejects.toThrow()
+    await expect(service.mediaChunk(ref, '../outside.wav', doc.version, 0)).rejects.toThrow()
+    await writeFile(file, bytes.subarray(0, 32))
+    await expect(service.mediaChunk(ref, path, doc.version, 0)).rejects.toThrow('文件已更改')
+    await writeFile(join(root, 'movie.MP4'), Buffer.from([0, 0, 0, 20, 102, 116, 121, 112]))
+    expect(await service.read(ref, 'movie.MP4')).toMatchObject({ kind: 'media', mime: 'video/mp4' })
+    await writeFile(join(root, 'movie.MP4'), 'version https://git-lfs.github.com/spec/v1\noid sha256:test\nsize 500\n')
+    expect(await service.read(ref, 'movie.MP4')).toMatchObject({ kind: 'text' })
+  })
   it('目录与名称筛选使用真实路径，忽略 .git，目录优先排序', async () => {
     await mkdir(join(root, '.git'))
     await mkdir(join(root, 'src'))

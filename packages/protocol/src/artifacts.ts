@@ -71,11 +71,11 @@ export interface ArtifactResponse {
 const TYPES: Record<string, DeliveryType> = {}
 for (const [type, exts] of Object.entries({
   document: 'md markdown txt pdf doc docx ppt pptx odt odp rtf epub',
-  image: 'png jpg jpeg gif webp svg avif bmp ico',
+  image: 'png apng jpg jpeg gif webp svg avif bmp ico',
   table: 'csv tsv xls xlsx ods',
   web: 'html htm',
   archive: 'zip 7z tar gz tgz rar bz2 xz',
-  media: 'mp3 mp4 wav webm ogg m4a mov',
+  media: 'mp3 mp4 wav webm ogg m4a mov flac aac oga opus weba m4v ogv',
 } as Record<DeliveryType, string>))
   for (const ext of exts.split(' ')) TYPES[ext] = type as DeliveryType
 

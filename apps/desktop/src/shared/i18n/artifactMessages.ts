@@ -1,5 +1,9 @@
 // 产物面板（docs/ui/artifacts-panel.md）
 export const artifactMessages = {
+  'files.mediaPlaybackError': {
+    zh: '无法播放这个文件，请检查媒体编码或文件是否完整。',
+    en: 'Cannot play this file. Check the codec and file integrity.',
+  },
   'artifacts.title': { zh: '产物', en: 'Artifacts' },
   'artifacts.window': { zh: '最近 {days} 天', en: 'Last {days} days' },
   'artifacts.tab.changes': { zh: '变更', en: 'Changes' },

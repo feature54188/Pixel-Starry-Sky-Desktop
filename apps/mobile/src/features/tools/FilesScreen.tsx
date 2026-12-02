@@ -2,7 +2,8 @@
 // 目录页：大标题是文件夹名（根目录是项目名），下面一行可点的路径；分组列表里文件夹在前（强调色图标 + 箭头），文件在后（浅色图标 + 等宽名）。
 // 路径都相对项目目录，越界由电脑按项目目录校验（和电脑上的文件面板同一套）。
 import { ChevronRight, File, FileImage, Folder, FolderOpen } from 'lucide-react'
-import { fileSize, useToolData, type DirectoryListing, type FileDocument } from '@/data/tools'
+import { callTool, fileSize, useToolData, type DirectoryListing, type FileDocument } from '@/data/tools'
+import { MediaPreview } from '../../../../desktop/src/renderer/src/ui/MediaPreview'
 import { L } from '@/i18n'
 import { Banner, Empty, Row, Section } from '@/ui'
 import { CopyButton, FileText, langOf } from '@/ui/code'
@@ -12,7 +13,11 @@ import { Loading, splitPath, ToolFrame, type ToolProps } from './common'
 export function FilesScreen(props: ToolProps) {
   const sub = props.sub ?? 'd:'
   const path = sub.slice(2)
-  return sub.startsWith('f:') ? <FilePage tool={props} path={path} /> : <DirectoryPage tool={props} path={path} />
+  return sub.startsWith('f:') ? (
+    <FilePage key={path} tool={props} path={path} />
+  ) : (
+    <DirectoryPage tool={props} path={path} />
+  )
 }
 
 const IMAGE = /\.(png|jpe?g|gif|webp|svg|bmp|ico|avif)$/i
@@ -96,7 +101,7 @@ function DirectoryPage({ tool, path }: { tool: ToolProps; path: string }) {
   )
 }
 
-function FilePage({ tool, path }: { tool: ToolProps; path: string }) {
+export function FilePage({ tool, path }: { tool: ToolProps; path: string }) {
   const file = useToolData<FileDocument>(tool.deviceId, 'files:read', [{ projectId: tool.project.id }, path])
   const doc = file.data
   const { name, dir } = splitPath(path)
@@ -111,9 +116,36 @@ function FilePage({ tool, path }: { tool: ToolProps; path: string }) {
     >
       {!doc ? (
         <Loading error={file.error} />
-      ) : doc.kind === 'image' ? (
+      ) : doc.kind === 'media' ? (
+        <MediaPreview
+          key={tool.deviceId + ':' + tool.project.id + ':' + path}
+          name={name}
+          media={doc}
+          loading={L('正在读取', 'Loading')}
+          playbackError={L(
+            '无法播放这个文件，请检查媒体编码或文件是否完整。',
+            'Cannot play this file. Check the codec and file integrity.',
+          )}
+          readChunk={offset =>
+            callTool<string>(
+              tool.deviceId,
+              'files:mediaChunk',
+              { projectId: tool.project.id },
+              path,
+              doc.version,
+              offset,
+            )
+          }
+        />
+      ) : doc.kind === 'image' || (doc.kind === 'text' && !doc.cut && /\.svg$/i.test(path)) ? (
         <div className="flex flex-col items-center gap-2 p-4">
-          <img src={doc.dataUrl} alt={name} className="max-w-full rounded-lg border border-line-subtle bg-subtle" />
+          <img
+            src={
+              doc.kind === 'image' ? doc.dataUrl : 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(doc.content)
+            }
+            alt={name}
+            className="max-w-full rounded-lg border border-line-subtle bg-subtle"
+          />
           <span className="text-label text-fg-faint">{fileSize(doc.bytes)}</span>
         </div>
       ) : doc.kind === 'unsupported' ? (

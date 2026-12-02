@@ -17,6 +17,7 @@ import { grepWorkspace } from './workspace-grep'
 import { IGNORED_STATUS } from '../../shared/types/workspace'
 import { IMAGE_LIMIT, imageMime, sniffImage } from '../../shared/imageFiles'
 import { isLfsPointer } from './lfs'
+import { mediaInfo, readMediaChunk } from './media-file'
 import type {
   DirectoryListing,
   FileDocument,
@@ -700,6 +701,8 @@ export class WorkspaceFiles {
     const file = await workspacePath(at.root, at.rel, 'file')
     const info = await stat(file)
     const image = imageMime(file)
+    const media = await mediaInfo(file, info)
+    if (media) return { ...media, path }
     try {
       const bytes = await boundedRead(file, image ? IMAGE_LIMIT : READ_LIMIT)
       // 格式按内容认；扩展名是图片、内容不是（LFS 指针、改了扩展名的文本）时按普通文件显示
@@ -710,6 +713,11 @@ export class WorkspaceFiles {
     } catch (e) {
       return { kind: 'unsupported', path, reason: (e as Error).message, bytes: info.size }
     }
+  }
+
+  async mediaChunk(ref: WorkspaceRef, path: string, version: unknown, offset: unknown): Promise<string> {
+    const at = locateFolder(this.target(ref), path)
+    return readMediaChunk(await workspacePath(at.root, at.rel, 'file'), version, offset)
   }
 
   /** HEAD 路径使用仓库前缀，避免子目录项目读错文件；未跟踪与非 Git 项目返回 null。 */

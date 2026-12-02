@@ -400,6 +400,7 @@ export const PHONE_TOOLS: Readonly<Record<string, PhoneTool>> = {
   // 第三个参数 false：目录不存在照常报错；第四个 true：文件带大小（旧电脑不认，手机就不显示）
   'files:list': { access: 'view', args: a => [workspaceArg(a[0]), relativePath(a[1]), false, true] },
   'files:read': { access: 'view', args: a => [workspaceArg(a[0]), relativePath(a[1])] },
+  'files:mediaChunk': { access: 'view', args: a => [workspaceArg(a[0]), relativePath(a[1]), asString(a[2]), a[3]] },
   // stats：每个文件带增删行数（旧电脑不认，手机就不显示）
   'projectTools:gitStatus': { access: 'view', args: a => [workspaceArg(a[0]), { stats: true }] },
   'projectTools:gitDiff': {

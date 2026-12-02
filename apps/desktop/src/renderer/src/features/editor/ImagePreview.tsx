@@ -198,6 +198,17 @@ export function ImagePreview({ id, src, name, bytes }: { id: string; src: string
   )
 }
 
+export function SvgPreview({ id, name, text }: { id: string; name: string; text: string }) {
+  return (
+    <ImagePreview
+      id={id}
+      name={name}
+      bytes={new Blob([text]).size}
+      src={'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(text)}
+    />
+  )
+}
+
 /** 方框里斜着一半：背景 */
 function BackgroundIcon() {
   return (

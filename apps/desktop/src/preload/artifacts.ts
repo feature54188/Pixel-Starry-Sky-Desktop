@@ -14,6 +14,7 @@ export interface ArtifactsBridge {
   /** 一条改文件记录（看差异用） */
   change(input: { sessionId: string; itemId: string }): Promise<Extract<Item, { kind: 'file_change' }> | null>
   read(target: ArtifactTarget): Promise<ArtifactPreview>
+  mediaChunk(target: ArtifactTarget, version: string, offset: number): Promise<string>
   /** 用系统默认应用打开（只限本机、只限文档类文件） */
   open(target: ArtifactTarget): Promise<void>
   reveal(target: ArtifactTarget): Promise<void>

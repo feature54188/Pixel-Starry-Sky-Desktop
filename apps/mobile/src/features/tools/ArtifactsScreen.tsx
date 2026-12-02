@@ -9,6 +9,7 @@ import { fileSize, useToolData } from '@/data/tools'
 import { L } from '@/i18n'
 import { Banner, DiffView, Empty, Section, Segmented, cn } from '@/ui'
 import { Loading, PathRow, ToolFrame, type ToolProps } from './common'
+import { FilePage } from './FilesScreen'
 
 type Days = '1' | '7' | '30'
 
@@ -32,10 +33,12 @@ interface ChangeTarget {
   sessionId: string
   itemId: string
   path: string
+  previewPath?: string
 }
 
 export function ArtifactsScreen(props: ToolProps) {
   const target = props.sub ? (JSON.parse(props.sub) as ChangeTarget) : null
+  if (target?.previewPath) return <FilePage key={target.previewPath} tool={props} path={target.previewPath} />
   return target ? <ChangePage tool={props} target={target} /> : <ListPage tool={props} />
 }
 
@@ -80,7 +83,13 @@ function ListPage({ tool }: { tool: ToolProps }) {
                   first={i === 0}
                   onClick={() =>
                     tool.onSub(
-                      JSON.stringify({ sessionId: d.sessionId, itemId: d.itemId, path: d.path } satisfies ChangeTarget),
+                      JSON.stringify({
+                        sessionId: d.sessionId,
+                        itemId: d.itemId,
+                        path: d.path,
+                        previewPath:
+                          d.exists && (d.type === 'image' || d.type === 'media') ? (d.local ?? undefined) : undefined,
+                      } satisfies ChangeTarget),
                     )
                   }
                   badge={

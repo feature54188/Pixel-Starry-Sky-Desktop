@@ -342,6 +342,15 @@ export async function checkFile(id: string): Promise<void> {
     const next = await window.pixelsky!.files.read(tab.ref, tab.path),
       now = state.tabs.find(t => t.id === id)
     if (
+      now?.document?.kind === 'media' &&
+      !now.loading &&
+      !now.saving &&
+      (next.kind !== 'media' || next.version !== now.document.version)
+    ) {
+      void loadFile(id)
+      return
+    }
+    if (
       !now ||
       now.loading ||
       now.saving ||

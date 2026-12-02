@@ -34,6 +34,8 @@ import { branchStatus, branchSummary, createBranch, mergeBranch, prepareBranch }
 import type { SearchRegistry } from '../search-registry'
 import { workspaceRef } from '../workspace-files'
 import { readArtifact } from '../artifact-files'
+import { readMediaChunk } from '../media-file'
+import { realpath } from 'node:fs/promises'
 import { itemDetail, sessionTail, tailOptions } from './tail'
 import { imageOf, itemWithoutImageData } from './desktop-images'
 
@@ -182,9 +184,10 @@ export const ENGINE_OPS = {
     const v = artifactRef(input)
     return c.host.artifactItem(v.sessionId, str(v.itemId, 'itemId'))
   },
-  'engine:artifactRead': async (c, input) => {
+  'engine:artifactRead': async (c, input, version, offset) => {
     const v = artifactRef(input)
     if (!(await c.host.recordedPath(v.sessionId, v.path))) throw new Error('只能打开 AI 改动记录里的文件')
+    if (version !== undefined) return readMediaChunk(await realpath(v.path), version, offset)
     return readArtifact(v.path)
   },
   'engine:defaults': c => c.host.defaults(),
