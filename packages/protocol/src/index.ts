@@ -1,5 +1,30 @@
 export { SUBAGENT_EFFORTS, subagentEffort, parseSubagentOverrides, type SubagentOverride } from './subagents'
 export {
+  ADVISOR_DIFFICULTIES,
+  MAX_ADVISOR_EXTRA_MODELS,
+  parseSubagentAdvisor,
+  type AdvisorDifficulty,
+  type SubagentAdvisor,
+} from './subagentAdvisor'
+export {
+  MAX_MODEL_DETAILS,
+  MODEL_DETAIL_CHANNELS,
+  MODEL_DETAIL_MAX_TEXT,
+  MODEL_PRICE_CURRENCIES,
+  currentCloudModelPrice,
+  modelDetailKey,
+  parseModelDetailPatch,
+  type CloudModelReference,
+  type ModelDetail,
+  type ModelDetailChannel,
+  type ModelDetailPatch,
+  type ModelDetailTarget,
+  type ModelMetadataSettings,
+  type ModelTokenPrice,
+} from './modelDetails'
+export { GPT56_SOL_PROMO_END, openAiApiReference, publicApiPriceReference } from './modelEvidence'
+export { getModelPosition, getModelRoleGuide, getModelVendorGuide, type ModelPosition } from './modelRoleGuide'
+export {
   pixelSpeedCapability,
   pixelSpeedOf,
   pixelSpeedTier,
@@ -498,5 +523,5 @@ export type {
   QuotaStatus,
   QuotaWindow,
 } from './quota'
-export { QUOTA_WINDOW_MINS, quotaWindowId } from './quota'
+export { QUOTA_WINDOW_MINS, quotaWindowId, quotaWindowObservedAt } from './quota'
 export { supportsChatGptDot } from './dot'

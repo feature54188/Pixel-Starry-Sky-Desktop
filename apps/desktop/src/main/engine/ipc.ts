@@ -38,6 +38,7 @@ import { Extensions } from '../extensions/ipc'
 import { historyEnabled, historyServer } from './history-mcp'
 import { threadsServer } from './threads-mcp'
 import { bundledPixelCli } from './pixel-cli'
+import { bundledAgnesDispatch } from './agnes-bundle'
 import { registerQuotaIpc } from './quota-ipc'
 import { spawnTui } from './tui-spawn'
 import { initTerminalIpc, localTerminals } from '../terminal/ipc'
@@ -125,6 +126,7 @@ export async function initEngine(ctx: AppContext): Promise<void> {
     trash: path => shell.trashItem(path),
     checkpoints: true,
     pixelCli: bundledPixelCli(),
+    agnesDispatchBundle: bundledAgnesDispatch(),
     // 有 SSH 机器时由它合并本机与远端的项目 / 会话再广播
     emit: (e: HostEvent) => {
       logHostEvent(e, id => ctx.engine?.record(id) ?? null)
@@ -158,9 +160,30 @@ export async function initEngine(ctx: AppContext): Promise<void> {
   // 闲置多久关引擎进程（docs/engine-idle-release.md）：只管本机，值的校验在宿主里
   ipc.handle('engine:idleRelease', () => h.idleRelease())
   ipc.handle('engine:setIdleRelease', (_event, minutes: unknown) => h.setIdleRelease(minutes))
+  // 按通道模型明细与联网公开目录参考（docs/ui/agnes-model-guide-plan.md）
+  ipc.handle('modelMetadata:get', () => h.modelMetadata())
+  ipc.handle('modelMetadata:setDetail', (_event, patch: unknown) => h.setModelDetail(patch))
+  ipc.handle('modelMetadata:setCloudCatalog', (_event, enabled: unknown) => h.setCloudModelCatalog(enabled))
+  ipc.handle('modelDisplay:references', (_event, values: unknown, force: unknown) => {
+    const ids = Array.isArray(values)
+      ? [
+          ...new Set(
+            values
+              .slice(0, 2048)
+              .filter((id): id is string => typeof id === 'string' && id.length <= 300 && id.length > 0),
+          ),
+        ]
+      : []
+    return h.modelDisplayReferences(ids, force === true)
+  })
   registerQuotaIpc(h)
   watchSleep(h)
   backfillAfterSignIn(h)
+  // 旧版截短的会话标题等启动忙完再补（docs/ui/session-title.md §2）
+  setTimeout(
+    () => void h.fixTitles().catch((e: unknown) => logger('engine').warn('补旧标题失败', { error: String(e) })),
+    5_000,
+  ).unref()
   // 引擎有新版本时设置 › 本机引擎提示「更新」（docs/ui/engine-update.md）
   scheduleEngineUpdateChecks(() => h.checkEngineUpdates())
   // 侧栏对话的状态图标：工作文件夹还在不在、对话关联的 PR（docs/ui/sidebar-status-icons.md）
@@ -220,6 +243,10 @@ export async function initEngine(ctx: AppContext): Promise<void> {
     copyPath: async (projectId, copyId) => ctx.projectTools?.copyPath(projectId, copyId),
     projectTools: () => ctx.projectTools ?? undefined,
   }
+  ipc.handle('engine:handoffCodexToMobile', (_e, sessionId) => {
+    if (typeof sessionId !== 'string' || !sessionId || machineOf(sessionId) !== 'local') return 'unsupported'
+    return h.handoffCodexToMobile(sessionId)
+  })
   // 会话 ⇄ 终端（TUI）（docs/ui/tui-toggle.md §4.1）：只本机，不经 Machines.invoke
   ipc.handle('engine:tuiCheck', (_e, sessionId) => {
     if (typeof sessionId !== 'string' || !sessionId) throw new Error('会话不正确')

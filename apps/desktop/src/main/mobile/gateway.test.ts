@@ -838,6 +838,27 @@ describe('MobileGateway calls', () => {
               lead: 'a1',
             },
             { id: 'team1', name: '团队', topic: null, scope: 'team', memberIds: [], unread: 0, createdAt: 1 },
+            // 团队频道的「我的协作」（docs/ui/channels-unify.md §7.2）：挂着的团队频道还在的不单独列，不在了的照常列
+            {
+              id: 'side1',
+              name: '团队',
+              topic: null,
+              scope: 'local',
+              sideOf: 'team1',
+              memberIds: [],
+              unread: 0,
+              createdAt: 1,
+            },
+            {
+              id: 'side2',
+              name: '旧的',
+              topic: null,
+              scope: 'local',
+              sideOf: 'gone',
+              memberIds: [],
+              unread: 0,
+              createdAt: 1,
+            },
           ],
           members: [
             { id: 'me', kind: 'human', name: '我', you: true },
@@ -888,7 +909,8 @@ describe('MobileGateway calls', () => {
     t.devices[0].access = 'view'
     const list = (await p.call('channels')) as { channels: { id: string; last: unknown }[]; members: object[] }
     // 团队频道也列出来（§16.2）；这里它的一页取不到（离线），最后一条就不写
-    expect(list.channels.map(c => c.id)).toEqual(['c1', 'team1'])
+    expect(list.channels.map(c => c.id)).toEqual(['c1', 'team1', 'side2'])
+    await expect(p.call('channelMessages', 'side1')).rejects.toThrow('MOBILE_NOT_FOUND')
     expect(list.channels[0].last).toEqual({ authorId: 'me', text: '拆分登录页' })
     expect(list.channels[0]).toMatchObject({
       roster: [{ name: '开发', clones: [{ id: 'a1', name: 'Codex', role: '修复', lead: true }] }],
@@ -1854,6 +1876,42 @@ describe('MobileGateway session settings', () => {
     sources.platform = null
     sources.platformError = '平台线路读取失败'
     await expect(phone.call('engine:createSession', { projectId: 'proj' })).rejects.toThrow(sources.platformError)
+    expect(mutations()).toHaveLength(1)
+  })
+
+  it('手机能新建 oh-my-pi 的会话、读它的模型目录；权限照手机的规矩，没有完全放行', async () => {
+    const { t, mutations } = settingsSetup()
+    const p = await paired(t)
+    await p.call('engine:createSession', {
+      projectId: 'proj',
+      engine: 'omp',
+      permissionMode: 'plan',
+      planReturn: 'edits',
+      effort: 'max',
+      thinkingSummaries: false,
+      fast: true,
+    })
+    expect(mutations()).toEqual([
+      [
+        'engine:createSession',
+        [
+          {
+            projectId: 'proj',
+            engine: 'omp',
+            permissionMode: 'plan',
+            planReturn: 'edits',
+            effort: 'max',
+            thinkingSummaries: false,
+            fast: true,
+          },
+        ],
+      ],
+    ])
+    expect(sanitize('engine:catalog', ['omp'])).toEqual(['omp'])
+    for (const bad of [{ permissionMode: 'full' }, { effort: 'ultra' }, { model: 'x' }])
+      await expect(p.call('engine:createSession', { projectId: 'proj', engine: 'omp', ...bad })).rejects.toThrow(
+        'MOBILE_BAD_ARGUMENT',
+      )
     expect(mutations()).toHaveLength(1)
   })
 

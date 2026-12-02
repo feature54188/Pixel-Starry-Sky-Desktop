@@ -53,10 +53,13 @@ describe('MobileStore', () => {
       antigravity: self,
       dot: self,
     }
+    // 旧版本存的记录没有 oh-my-pi：照样读出来，缺的按自己的账号
+    store.setSessionChoices(choices)
+    expect(store.sessionChoices).toMatchObject({ ...choices, omp: self })
     store.setSessionChoices({ ...choices, codex: { ...choices.codex, apiKey: 'secret' } })
     expect(() => store.setSessionChoices({ ...choices, codex: { kind: 'unknown' } })).toThrow('MOBILE_BAD_ARGUMENT')
     expect(await readFile(join(dir, 'devices.json'), 'utf8')).not.toContain('secret')
-    expect(new MobileStore(dir, cipher(), defaults).sessionChoices).toEqual(choices)
+    expect(new MobileStore(dir, cipher(), defaults).sessionChoices).toEqual({ ...choices, omp: self })
   })
 
   it('forgets paired phones when the desktop key had to be replaced', async () => {

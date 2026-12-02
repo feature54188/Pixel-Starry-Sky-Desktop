@@ -26,6 +26,7 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs'
+import { open } from 'node:fs/promises'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { setImmediate as nextTurn } from 'node:timers/promises'
@@ -73,6 +74,10 @@ export interface EngineSettingsFile {
   engineDefaults: Partial<Record<EngineId, SessionDefaults>>
   /** 各引擎的对话 / 上下文 / 菜单选项 */
   options: Partial<Record<EngineId, EngineOptions>>
+  /** 按通道保存的模型说明与参考价（顶层跨引擎独立存储；docs/ui/agnes-model-guide-plan.md §4.1） */
+  modelDetails?: Record<string, import('@pixelsky/protocol').ModelDetail>
+  /** 是否允许联网拉取 Models.dev / OpenRouter 公开模型说明与参考价（默认 true） */
+  cloudModelCatalog?: boolean
 }
 
 /** 设置 › 本机引擎 › 详情里的引擎级选项；没写的项用默认值 */
@@ -97,6 +102,8 @@ export interface EngineOptions {
   /** Codex 子智能体的模型和推理强度（docs/ui/codex-subagent-model.md）；只存指定了的 */
   subagentModel?: string
   subagentEffort?: Effort
+  subagentFollowAdvisor?: true
+  subagentAdvisor?: import('@pixelsky/protocol').SubagentAdvisor
   /** Codex 平台 / 自定义接口对话自动审核用的模型（docs/ui/codex-auto-review-model.md）；只存指定了的 */
   autoReviewModel?: string
   /** 迁移早期的自动审核设置 */
@@ -276,6 +283,10 @@ export class Store {
       compactModels: { ...(data?.compactModels ?? {}) },
       engineDefaults: { ...(data?.engineDefaults ?? {}) },
       options: { ...(data?.options ?? {}) },
+      ...(data?.modelDetails && typeof data.modelDetails === 'object' && !Array.isArray(data.modelDetails)
+        ? { modelDetails: { ...data.modelDetails } }
+        : {}),
+      ...(typeof data?.cloudModelCatalog === 'boolean' ? { cloudModelCatalog: data.cloudModelCatalog } : {}),
     }
   }
 
@@ -612,6 +623,35 @@ export class Store {
       // 读到一半出错（文件被删）：用已经读到的
     }
     return [...byId.values()]
+  }
+
+  /** 对话开头几条用户消息的文字（补旧标题用）：只读前 256 KB，最后一行没读全时（带着图片）只取文字 */
+  async firstUserTexts(sessionId: string): Promise<string[]> {
+    const out: string[] = []
+    let head: string
+    try {
+      const file = await open(join(this.sessionDir(sessionId), ITEMS), 'r')
+      try {
+        const { buffer, bytesRead } = await file.read(Buffer.alloc(256 * 1024), 0, 256 * 1024, 0)
+        head = buffer.toString('utf8', 0, bytesRead)
+      } finally {
+        await file.close()
+      }
+    } catch {
+      return out
+    }
+    for (const line of head.split('\n')) {
+      if (!line.includes('"kind":"user"')) continue
+      try {
+        const item = JSON.parse(line) as Item
+        if (item.kind === 'user' && typeof item.text === 'string') out.push(item.text)
+      } catch {
+        // 没读全的最后一行：文字写在图片前面
+        const text = /^\{"kind":"user","id":"[^"]*","text":("(?:[^"\\]|\\.)*")/.exec(line)?.[1]
+        if (text) out.push(JSON.parse(text) as string)
+      }
+    }
+    return out
   }
 
   /** items.jsonl 的字节数，没有这个文件为 0（不读条目） */

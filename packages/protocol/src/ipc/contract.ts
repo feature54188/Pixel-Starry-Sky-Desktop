@@ -105,6 +105,9 @@ export const IPC_CONTRACT = {
   'channels:changed': { kind: 'push', route: 'push', trust: 'none' },
   'channels:create': { kind: 'invoke', route: 'local', trust: 'sender' },
   'channels:delete': { kind: 'invoke', route: 'local', trust: 'sender' },
+  'channels:share': { kind: 'invoke', route: 'local', trust: 'sender' },
+  'channels:unshare': { kind: 'invoke', route: 'local', trust: 'sender' },
+  'channels:side': { kind: 'invoke', route: 'local', trust: 'sender' },
   'channels:deleteMember': { kind: 'invoke', route: 'local', trust: 'sender' },
   'channels:joinSession': { kind: 'invoke', route: 'local', trust: 'sender' },
   'channels:leaveSession': { kind: 'invoke', route: 'local', trust: 'sender' },
@@ -224,6 +227,10 @@ export const IPC_CONTRACT = {
     trust: 'sender',
   },
   'engine:config': { kind: 'invoke', route: 'selected', ids: [0], remote: 'engine:config', trust: 'sender' },
+  'modelMetadata:get': { kind: 'invoke', route: 'local', trust: 'sender' },
+  'modelMetadata:setDetail': { kind: 'invoke', route: 'local', trust: 'sender' },
+  'modelMetadata:setCloudCatalog': { kind: 'invoke', route: 'local', trust: 'sender' },
+  'modelDisplay:references': { kind: 'invoke', route: 'local', trust: 'sender' },
   'engine:context': { kind: 'invoke', route: 'resource', ids: [0], remote: 'engine:context', trust: 'sender' },
   'engine:createSession': {
     kind: 'invoke',
@@ -496,6 +503,7 @@ export const IPC_CONTRACT = {
     trust: 'sender',
   },
   // 会话 ⇄ 终端（TUI）切换（docs/ui/tui-toggle.md §4.1）：只做本机，不进远端
+  'engine:handoffCodexToMobile': { kind: 'invoke', route: 'local', trust: 'sender' },
   'engine:tuiCheck': { kind: 'invoke', route: 'local', trust: 'sender' },
   'engine:tuiOpen': { kind: 'invoke', route: 'local', trust: 'window' },
   'engine:tuiClose': { kind: 'invoke', route: 'local', trust: 'window' },
@@ -559,6 +567,7 @@ export const IPC_CONTRACT = {
   'engine:mcp': { kind: 'invoke', route: 'resource', ids: [0], remote: 'engine:mcp', trust: 'sender' },
   'engine:stopTask': { kind: 'invoke', route: 'resource', ids: [0, 1], remote: 'engine:stopTask', trust: 'sender' },
   'engine:goal': { kind: 'invoke', route: 'resource', ids: [0], remote: 'engine:goal', trust: 'sender' },
+  'engine:exportHtml': { kind: 'invoke', route: 'resource', ids: [0], remote: 'engine:exportHtml', trust: 'sender' },
   'engine:subagentTranscript': {
     kind: 'invoke',
     route: 'resource',
@@ -1314,6 +1323,8 @@ export const IPC_CONTRACT = {
   'dotChat:snapshot': { kind: 'invoke', route: 'local', trust: 'window' },
   'dotChat:send': { kind: 'invoke', route: 'local', trust: 'window' },
   'dotChat:read': { kind: 'invoke', route: 'local', trust: 'window' },
+  'dotChat:readReceipt': { kind: 'invoke', route: 'local', trust: 'window' },
+  'dotChat:previewSelectedImage': { kind: 'invoke', route: 'local', trust: 'window' },
   'dotChat:pickFiles': { kind: 'invoke', route: 'local', trust: 'window' },
   // 拖进来、粘贴的文件；未读变化（docs/ui/dot-optimize.md §7）
   'dotChat:addFiles': { kind: 'invoke', route: 'local', trust: 'window' },

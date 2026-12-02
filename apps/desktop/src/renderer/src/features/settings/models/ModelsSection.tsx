@@ -25,6 +25,7 @@ import { openAccountsPage, useAccountsPage } from '@/features/model-channels/acc
 import { KeyChip, KeyLegend, KeyModeRow } from './PlatformKeyMode'
 import { useKeyMode } from '@/features/account/keyMode'
 import { CustomModelWindows } from './CustomModelWindows'
+import { ModelDetailsSection } from './ModelDetailsSection'
 import { setContextWindow, useContextWindows } from './contextWindows'
 import {
   mergedModels,
@@ -135,14 +136,18 @@ export function ModelsSection() {
               )}
             </div>
           ) : (
-            <div className="overflow-hidden rounded-lg border border-line">
+            <div className="overflow-hidden rounded-xl bg-surface shadow-sm">
               {platform.groups.map(g => {
                 const problem = groupProblem(g, account.account?.balance ?? null)
                 return (
                   <div
                     key={g.id}
-                    className="flex items-center gap-3 border-t border-line-subtle px-4 py-2.5 first:border-t-0"
+                    className="relative flex items-center gap-3 px-5 py-3 first:[&>.route-row-divider]:hidden"
                   >
+                    <span
+                      aria-hidden
+                      className="route-row-divider pointer-events-none absolute top-0 right-5 left-5 h-px bg-line-subtle/55"
+                    />
                     <span className="min-w-0 flex-1">
                       <span className="block truncate text-ui text-fg">{g.name}</span>
                       <span className={cn('block text-meta', problem ? 'text-danger' : 'truncate text-fg-muted')}>
@@ -185,6 +190,9 @@ export function ModelsSection() {
 
       {/* 自定义 API 的模型也能在这里填窗口（docs/ui/context-settings-branch-switch.md §2.3.1） */}
       <CustomModelWindows />
+
+      {/* 联网公开目录开关与按通道模型明细编辑（docs/ui/agnes-model-guide-plan.md §4） */}
+      <ModelDetailsSection />
     </section>
   )
 }

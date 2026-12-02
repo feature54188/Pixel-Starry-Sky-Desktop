@@ -4,6 +4,7 @@
 // 进入频道时按页读消息，发消息、建频道、加成员都走 window.pixelsky.channels。
 import { useSyncExternalStore } from 'react'
 import { tr } from '../../i18n/core'
+import { listedChannels } from './teamModel'
 import { channelMembers, channelMessages, channels, channelTeams, isDemo } from '@/data'
 import type { Channel, ChannelMember, ChannelMessage, ChannelTask, ChannelTextMessage } from '@/data/types'
 import type {
@@ -96,8 +97,10 @@ export interface ChannelsState {
   imagePending: NonNullable<ChannelsSnapshot['imagePending']>
   /** 演示模式标为已处理的：频道 id → key → sig（正式模式记在主进程） */
   demoMarks: Record<string, Record<string, string>>
-  /** 频道页正在看「需要你」（代替时间线） */
+  /** 频道页正在看「需要你」或「正在做」（代替时间线）；看的是哪个记在 overview */
   needsOpen: boolean
+  /** docs/ui/channels-unify.md §2：needs 需要你，doing 正在做 */
+  overview: 'needs' | 'doing'
   /** 要时间线跳到并高亮的消息（置顶列表、提醒点进来）；时间线处理完清掉 */
   focus: { channelId: string; messageId: string } | null
 }
@@ -129,6 +132,7 @@ let state: ChannelsState = {
   imagePending: [],
   demoMarks: {},
   needsOpen: false,
+  overview: 'needs',
   focus: null,
 }
 const listeners = new Set<() => void>()
@@ -168,7 +172,9 @@ export function useSessionBindings(sessionId: string): NonNullable<ChannelsSnaps
 
 /** 当前频道：选中的不存在时退回第一个 */
 export function selectedChannel(s: ChannelsState): Channel | null {
-  return s.channels.find(c => c.id === s.selectedId) ?? s.channels.find(c => !c.archivedAt) ?? s.channels[0] ?? null
+  // 没选过时落在列表里的第一个：挂在团队频道下面的「我的协作」不算
+  const listed = listedChannels(s.channels)
+  return s.channels.find(c => c.id === s.selectedId) ?? listed.find(c => !c.archivedAt) ?? listed[0] ?? null
 }
 
 export const selfMember = (s: ChannelsState): ChannelMember | null =>
@@ -365,9 +371,10 @@ export const channelActions = {
     }
     set({ demoMarks: marks })
   },
-  /** 打开 / 关掉「需要你」 */
-  openNeeds(open: boolean): void {
-    if (state.needsOpen !== open) set({ needsOpen: open })
+  /** 打开 / 关掉「需要你」；view 传 doing 打开的是「正在做」 */
+  openNeeds(open: boolean, view: ChannelsState['overview'] = 'needs'): void {
+    if (state.needsOpen !== open || (open && state.overview !== view))
+      set({ needsOpen: open, ...(open ? { overview: view } : {}) })
   },
   /** 进入频道：记下「新消息」位置并标为已读 */
   select(id: string): void {
@@ -658,6 +665,43 @@ export const channelActions = {
     const { [id]: _messages, ...messages } = state.messages
     set({ messages, selectedId: state.selectedId === id ? null : state.selectedId })
   },
+  /** 把只有我的频道共享到团队（docs/ui/channels-unify.md §5.2），切到团队里的新频道；返回没带进去的成员的名字 */
+  async shareChannel(id: string, teamId: string, policies: Record<string, AgentPolicy>): Promise<string[]> {
+    if (!channelsBridge) return demo.moveChannel(id, teamId, Object.keys(policies))
+    const { channelId, failed } = await channelsBridge.share(id, { teamId, policies })
+    await resync()
+    // 团队里的新频道已经在快照里才切过去；还没同步到就留在原地，等它出现在列表里
+    if (state.channels.some(c => c.id === channelId)) {
+      set({ selectedId: channelId, needsOpen: false })
+      void loadMessages(channelId)
+    }
+    return failed
+  },
+  /** 打开团队频道的「我的协作」（docs/ui/channels-unify.md §7.2）：没有就建，切过去 */
+  async openSide(teamChannelId: string): Promise<void> {
+    const channelId = channelsBridge ? (await channelsBridge.side(teamChannelId)).channelId : demo.side(teamChannelId)
+    if (channelsBridge) await resync()
+    if (!state.channels.some(c => c.id === channelId)) return
+    set({ selectedId: channelId, needsOpen: false })
+    if (channelsBridge) void loadMessages(channelId)
+  },
+  /** 「我的协作」里的结果发不发到团队频道 */
+  async setSideMirror(id: string, on: boolean): Promise<void> {
+    if (channelsBridge) return channelsBridge.update(id, { sideMirror: on })
+    set({ channels: state.channels.map(c => (c.id === id ? { ...c, sideMirror: on } : c)) })
+  },
+  /** 把团队的频道改回只有我：切到本机留的那个频道 */
+  async unshareChannel(id: string): Promise<void> {
+    if (!channelsBridge) {
+      demo.moveChannel(id, null, [])
+      return
+    }
+    const { channelId } = await channelsBridge.unshare(id)
+    await resync()
+    const { [id]: _gone, ...messages } = state.messages
+    set({ messages, selectedId: state.channels.some(c => c.id === channelId) ? channelId : null, needsOpen: false })
+    if (state.selectedId) void loadMessages(state.selectedId)
+  },
   saveMember(channelId: string | null, input: AgentInput): Promise<string> {
     return channelsBridge!.saveMember(channelId, input)
   },
@@ -863,6 +907,58 @@ const startable = (steps: FlowStep[]): FlowStep[] => {
 }
 
 const demo = {
+  /** 「我的协作」：演示里建一份只有我的频道挂在团队频道下面，成员是我在那个频道里的 AI 成员 */
+  side(teamChannelId: string): string {
+    const old = state.channels.find(c => c.sideOf === teamChannelId)
+    if (old) return old.id
+    const host = state.channels.find(c => c.id === teamChannelId)
+    if (!host) throw new Error(tr('channels.error.channelMissing'))
+    const self = selfMember(state)?.id
+    const mine = host.memberIds.filter(id =>
+      state.members.some(m => m.id === id && m.kind === 'agent' && m.mine !== false),
+    )
+    const id = `side-${teamChannelId}`
+    set({
+      channels: [
+        ...state.channels,
+        {
+          id,
+          name: host.name,
+          topic: host.topic,
+          scope: 'local' as const,
+          sideOf: teamChannelId,
+          sideMirror: true,
+          memberIds: [...(self ? [self] : []), ...mine],
+          unread: 0,
+          createdAt: Date.now(),
+        },
+      ],
+      messages: { ...state.messages, [id]: [] },
+    })
+    return id
+  },
+  /** 共享到团队 / 改回只有我：演示里只把这个频道换个归属（teamId 为空是改回只有我），消息原样留着 */
+  moveChannel(id: string, teamId: string | null, agentIds: string[]): string[] {
+    const team = teamId ? state.teams.find(t => t.id === teamId) : undefined
+    const self = selfMember(state)?.id
+    set({
+      channels: state.channels.map(c => {
+        if (c.id !== id) return c
+        const agents = c.memberIds.filter(m => state.members.some(x => x.id === m && x.kind === 'agent'))
+        if (team)
+          return {
+            ...c,
+            scope: 'team' as const,
+            teamId: team.id,
+            memberIds: [...team.members.map(m => m.id), ...agents.filter(a => agentIds.includes(a))],
+          }
+        const { teamId: _, ...rest } = c
+        const mine = agents.filter(a => state.members.some(x => x.id === a && x.kind === 'agent' && x.mine !== false))
+        return { ...rest, scope: 'local' as const, memberIds: [...(self ? [self] : []), ...mine] }
+      }),
+    })
+    return []
+  },
   patchTeam(teamId: string, change: (team: TeamInfo) => TeamInfo): void {
     set({ teams: state.teams.map(t => (t.id === teamId ? change(t) : t)) })
   },

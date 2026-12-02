@@ -19,6 +19,7 @@ import { ChannelTaskCard, type TaskCardActions } from './ChannelTaskCard'
 import { ChannelFlowCard } from './ChannelFlowCard'
 import { PlannerHandoff, PlannerRow } from './PlannerRow'
 import { channelActions, useChannels } from './store'
+import { canPin, myRole } from './teamModel'
 import { useFollowBottom } from './useFollowBottom'
 import { ImagePendingRows } from './ImagePendingRows'
 
@@ -100,6 +101,7 @@ export function ChannelTimeline({
   onReply,
   taskActions,
   onThread,
+  onAssign,
 }: {
   channel: Channel
   messages: readonly ChannelMessage[]
@@ -114,6 +116,8 @@ export function ChannelTimeline({
   taskActions: TaskCardActions
   /** 打开讨论串（docs/ui/channels-collab-v2.md §3）；团队频道没有 */
   onThread?: (id: string) => void
+  /** 把这条消息派给 AI 成员（docs/ui/channels-unify.md §2）：引用它，输入框里出 @ 菜单 */
+  onAssign?: (id: string) => void
 }) {
   useI18n()
   const scroller = useRef<HTMLDivElement>(null)
@@ -236,6 +240,7 @@ export function ChannelTimeline({
   }, [focus, channel.id, messages.length])
 
   const pinned = useMemo(() => new Set(channel.pinned ?? []), [channel.pinned])
+  const role = useChannels(s => myRole(s.teams, channel.teamId))
   const selfId = taskActions.selfId ?? null
 
   /** 任务卡的一行状态条：挂在派活那条消息下面时 attached，自己派的靠右 */
@@ -369,15 +374,12 @@ export function ChannelTimeline({
                   messagesById={messagesById}
                   highlight={highlight}
                   onReply={onReply}
+                  onAssign={onAssign}
                   onJump={jump}
                   threads={threads}
                   onThread={onThread}
                   pinned={pinned}
-                  onPin={
-                    channel.scope === 'local' && !channel.archivedAt
-                      ? (id, on) => channelActions.pin(channel.id, id, on)
-                      : undefined
-                  }
+                  onPin={canPin(channel, role) ? (id, on) => channelActions.pin(channel.id, id, on) : undefined}
                 />
               )
           }

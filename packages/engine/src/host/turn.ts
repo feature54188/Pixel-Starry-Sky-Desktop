@@ -318,7 +318,13 @@ export class HostTurn {
       },
       setPermissionMode: (reported, chosen) => {
         // 计划批准后引擎自己退回的档（Claude 回 default 等）换成进计划前那档，再推回引擎（docs/ui/plan-mode-split.md §7）
-        const { permissionMode, planReturn, push } = reportedMode(rt.snapshot.record, reported, chosen === true)
+        const { permissionMode, planReturn, push } = reportedMode(
+          rt.snapshot.record,
+          reported,
+          chosen === true,
+          rt.planApproved,
+        )
+        rt.planApproved = false
         if (rt.execution) rt.execution.permissionMode = permissionMode
         m.events.patchRecord(id, { permissionMode, planReturn })
         const session = rt.session
@@ -477,6 +483,8 @@ export class HostTurn {
     }
     const rt = this.ctx.runtimes.get(id)
     if (!rt?.session) return
+    const request = rt.snapshot.pending.find(p => p.requestId === requestId)
+    rt.planApproved = request?.kind === 'plan' && decision.type !== 'deny'
     rt.session.answer(requestId, decision)
   }
 
@@ -577,7 +585,10 @@ export class HostTurn {
     const record = sessions.runtime(id).snapshot.record
     const adapter = this.ctx.adapters[record.engine]
     if (!adapter?.subagentTranscript) throw new Error('这个引擎没有智能体追踪')
-    if (record.engine === 'codex' && !sessions.runtime(id).snapshot.runs.agents.some(agent => agent.id === agentId))
+    if (
+      (record.engine === 'codex' || record.engine === 'omp') &&
+      !sessions.runtime(id).snapshot.runs.agents.some(agent => agent.id === agentId)
+    )
       throw new Error('子智能体不属于当前会话')
     return adapter.subagentTranscript(record, agentId)
   }

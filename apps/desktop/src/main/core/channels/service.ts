@@ -118,6 +118,15 @@ import {
   type Mentionable,
 } from '../../../shared/channels/mentions'
 import { ChannelStore, type StoredChannel } from './store'
+import {
+  flowNotice,
+  freeChannelName,
+  sharePolicies,
+  sideMirrorText,
+  transcriptBlocks,
+  transcriptChunks,
+  transcriptHead,
+} from './unify'
 import { fitForChannel, type FitImage } from './images'
 import { addUsage, emptyUsage, knownCost, rangeUsage, sumUsage, turnKey } from './flowUsage'
 import { awaitsDecision, channelNeeds } from '../../../shared/channels/needs'
@@ -146,6 +155,7 @@ import {
   dispatchPrompt,
   droppedNote,
   unreachableNote,
+  missingNote,
   followUpPrompt,
   resolvePrompt,
   HISTORY_WITH_TOOLS,
@@ -215,7 +225,8 @@ import {
 } from './tracker'
 import type { TeamSync } from './team/sync'
 import { TeamExecutor } from './team/executor'
-import { isRunnerId, type AgentRegistration, type WakeupInput } from './team/api'
+import { isRunnerId, type AgentRegistration, type TeamAttachmentInput, type WakeupInput } from './team/api'
+import { uploadsOf } from './team/attach'
 
 export const SELF_ID = 'you'
 
@@ -246,6 +257,9 @@ function withoutMembers(c: StoredChannel, removed: Set<string>): StoredChannel {
 }
 const INSTRUCTIONS_MAX = 2000
 const TOPIC_MAX = 200
+/** 改回只有我时最多留多少条云端消息、记录的一条消息最多多少字（docs/ui/channels-unify.md §5.2） */
+const UNSHARE_MAX = 5000
+const TRANSCRIPT_CHUNK = 6000
 /** 频道说明最多这么长；置顶最多这么多条（docs/ui/channels-local-ai.md §3.1 #9） */
 export const NOTES_MAX = 2000
 export const PIN_MAX = 10
@@ -281,7 +295,7 @@ const SEARCH_TEXT_MAX = 200
 const DAY = 86_400_000
 /** 结束了的运行信息留这么久（重试、追加要求用） */
 const KEEP_ENDED = 30 * DAY
-const ENGINES = new Set(['claude', 'codex', 'pixel', 'antigravity'])
+const ENGINES = new Set(['claude', 'codex', 'pixel', 'omp', 'antigravity'])
 
 export interface MachineLite {
   id: string
@@ -526,9 +540,9 @@ export class Channels {
             this.saveRuns()
             void this.pump(run.memberId)
           },
-          nextRound: (card, run, prompt, fresh, ref, memberId, wakeup) =>
-            this.nextRound(card, run, prompt, fresh, ref, memberId, undefined, wakeup ? { wakeup } : undefined),
-          addFollowUp: (taskId, text, ref) => this.addTeamFollowUp(taskId, text, ref),
+          nextRound: (card, run, prompt, fresh, ref, memberId, wakeup, attach) =>
+            this.nextRound(card, run, prompt, fresh, ref, memberId, attach, wakeup ? { wakeup } : undefined),
+          addFollowUp: (taskId, text, ref, attach) => this.addTeamFollowUp(taskId, text, ref, attach),
           action: (taskId, action) => this.runAction(taskId, action),
           setFinal: (taskId, final) => {
             const run = this.store.runs.get(taskId)
@@ -710,6 +724,7 @@ export class Channels {
         pinned: c.pinned ?? [],
         notify: c.notify ?? 'all',
         archivedAt: c.archivedAt ?? null,
+        ...(c.sideOf ? { sideOf: c.sideOf, sideMirror: c.sideMirror !== false } : {}),
         relay: c.relay === true,
         relayRules: relayRulesOf(c),
         lead: c.lead ?? null,
@@ -1027,7 +1042,8 @@ export class Channels {
 
   private uniqueChannelName(name: string, except?: string): void {
     for (const c of this.store.channels.values())
-      if (c.id !== except && c.name.toLowerCase() === name.toLowerCase()) throw new Error('已经有同名的频道')
+      if (c.id !== except && !c.sideOf && c.name.toLowerCase() === name.toLowerCase())
+        throw new Error('已经有同名的频道')
   }
 
   private event(
@@ -1144,11 +1160,17 @@ export class Channels {
       /** 审查打回上限、多久没进展提醒（只有本机频道，docs/ui/channels-local-rest.md §3.3 d） */
       maxRejects?: number
       stalledMinutes?: number
+      /** 「我的协作」里的结果发不发到团队频道（docs/ui/channels-unify.md §7.2） */
+      sideMirror?: boolean
     },
   ): Promise<void> {
     const info = this.team?.channelInfo(id)
     if (info) {
-      const wire: { name?: string; topic?: string | null } = {}
+      const wire: { name?: string; topic?: string | null; archived?: boolean } = {}
+      if (patch.archived !== undefined) {
+        if (!info.threads) throw new Error('云端还不支持归档团队的频道')
+        wire.archived = patch.archived === true
+      }
       if (patch.name !== undefined) wire.name = cleanName(patch.name, '频道名')
       if (patch.topic !== undefined)
         wire.topic =
@@ -1216,6 +1238,7 @@ export class Channels {
     if (patch.digestHour !== undefined) c.digestHour = cleanDigestHour(patch.digestHour)
     if (patch.maxRejects !== undefined) c.maxRejects = cleanMaxRejects(patch.maxRejects)
     if (patch.stalledMinutes !== undefined) c.stalledMinutes = cleanStalledMinutes(patch.stalledMinutes)
+    if (patch.sideMirror !== undefined && c.sideOf) c.sideMirror = patch.sideMirror === true
     // 归档时一并标为已读：收起来的频道不再算未读
     if (archiving) {
       c.archivedAt = this.now()
@@ -1777,9 +1800,18 @@ export class Channels {
     this.pushMessage(next)
   }
 
-  /** 一条消息带的图片和文件全文（团队频道没有附件） */
+  /** 一条消息带的图片和文件全文（团队频道的从云端取，取过的留在内存里） */
   async attachments(channelId: string, messageId: string): Promise<ChannelAttachments> {
-    if (this.isTeam(channelId)) return { images: [], files: [] }
+    if (this.isTeam(channelId)) {
+      const team = this.requireTeam()
+      const info = team.channelInfo(channelId)
+      if (!info) throw new Error('频道不存在')
+      const ids = team.attachedOn(messageId).map(a => a.id)
+      const { missing, ...data } = await team.attachmentsBy(info.teamId, ids)
+      if (missing && !data.images.length && !data.files.length)
+        throw new Error('附件取不到：可能已经过期（云端保留 180 天），或者现在连不上云端')
+      return data
+    }
     this.channel(channelId)
     return this.store.readAttachments(channelId, messageId)
   }
@@ -1795,14 +1827,23 @@ export class Channels {
     input: Pick<MessageInput, 'attachments' | 'files'>
     dropped: { images: number; files: number }
     unreachable: string[]
+    /** 团队频道的附件从云端取不到的个数 */
+    missing: number
   }> {
     const dropped = { images: 0, files: 0 }
-    if (!run.attach?.length) return { input: {}, dropped, unreachable: [] }
+    if (!run.attach?.length) return { input: {}, dropped, unreachable: [], missing: 0 }
     const images: ChannelAttachments['images'] = [],
       files: ChannelAttachments['files'] = []
     let total = 0
-    for (const id of run.attach) {
-      const data = await this.store.readAttachments(run.channelId, id)
+    const sources: ChannelAttachments[] = []
+    // 团队的活：attach 里是云端附件的 id，取不到的（过期、连不上）另外说明
+    let missing = 0
+    if (run.team) {
+      const got = this.team ? await this.team.attachmentsBy(run.team.teamId, run.attach) : null
+      if (got) sources.push(got)
+      missing = got ? got.missing : run.attach.length
+    } else for (const id of run.attach) sources.push(await this.store.readAttachments(run.channelId, id))
+    for (const data of sources) {
       for (const image of data.images) {
         // 同一张图可能在两条消息上（主对话带过一次，又接力回来）：引擎不收重复 id
         if (images.some(i => i.id === image.id)) continue
@@ -1836,6 +1877,7 @@ export class Channels {
       },
       dropped,
       unreachable,
+      missing,
     }
   }
 
@@ -2022,8 +2064,14 @@ export class Channels {
     })
   }
 
-  /** 置顶 / 取消置顶一条文字消息（本机频道） */
+  /** 置顶 / 取消置顶一条文字消息（团队的频道存在云端，上限和规则由云端判） */
   async pin(channelId: string, messageId: string, pinned: boolean): Promise<void> {
+    const info = this.team?.channelInfo(channelId)
+    if (info) {
+      if (!info.threads) throw new Error('云端还不支持在团队的频道里置顶')
+      await this.team!.pin(info.teamId, channelId, messageId, pinned)
+      return
+    }
     const c = { ...this.writable(channelId) }
     const message = (this.store.messages.get(channelId) ?? []).find(m => m.id === messageId)
     if (message?.kind !== 'message') throw new Error('只能置顶文字消息')
@@ -2616,6 +2664,7 @@ export class Channels {
       const lost = [
         droppedNote(extra.dropped.images, extra.dropped.files, locale),
         unreachableNote(extra.unreachable, locale),
+        missingNote(extra.missing, locale),
       ]
         .filter(Boolean)
         .join('\n')
@@ -2835,6 +2884,7 @@ export class Channels {
             if (!latest) return
             void this.store.append(result).catch(e => this.deps.log?.('保存频道消息失败', e))
             this.pushMessage(result)
+            this.mirrorSide(latest, result.id, result.text, run.memberId)
             const handoff: Handoff = {
               from: this.nameOf(run.memberId),
               title: task.title,
@@ -3616,7 +3666,12 @@ export class Channels {
     this.pushMessage(next)
     this.changed()
     // 盯着这个流程的唤醒（§11.6）：全部交付了、停了，下一拍判断
-    if (flow.status !== m.flow.status) this.armWakeups(channelId, messageId)
+    if (flow.status !== m.flow.status) {
+      this.armWakeups(channelId, messageId)
+      const c = this.store.channels.get(channelId)
+      const notice = c?.sideOf ? flowNotice(m.flow, flow, this.nameOf, this.deps.locale()) : null
+      if (c && notice) this.mirrorSide(c, `${messageId}-${notice.kind}`, notice.text)
+    }
     return flow
   }
 
@@ -6427,12 +6482,13 @@ export class Channels {
   }
 
   /** 这一轮还没做完时又有人追加要求：攒着，做完接着发；云端卡片已回到排队，把现在的状态写回去 */
-  private addTeamFollowUp(taskId: string, text: string, team: TeamRunRef): void {
+  private addTeamFollowUp(taskId: string, text: string, team: TeamRunRef, attach?: string[]): void {
     const run = this.store.runs.get(taskId)
     if (!run) return
     const next: TaskRun = {
       ...run,
       followUps: [...run.followUps, text],
+      ...(attach?.length ? { followUpAttach: [...new Set([...(run.followUpAttach ?? []), ...attach])] } : {}),
       team: { ...(run.team ?? team), follow: team.follow },
     }
     this.store.runs.set(taskId, next)
@@ -6491,6 +6547,190 @@ export class Channels {
         this.deps.log?.('登记团队 AI 成员失败', e),
       )
     return id
+  }
+
+  /**
+   * 把只有我的频道共享到团队（docs/ui/channels-unify.md §5.2）：在团队里建同名频道，列出来的自己的 AI 成员按各自的规则
+   * 登记进去；以前的消息不上传，原频道归档留作记录（记下共享到了哪个频道，改回来时接着用）。
+   * 还有没做完的活、没结束的流程时不让共享。failed：没登记上的成员的名字
+   */
+  async share(
+    channelId: string,
+    raw: { teamId?: unknown; policies?: unknown },
+  ): Promise<{ channelId: string; failed: string[] }> {
+    const team = this.requireTeam()
+    if (team.hasChannel(channelId)) throw new Error('这个频道已经在团队里了')
+    const c = this.writable(channelId)
+    if (c.sideOf && team.hasChannel(c.sideOf)) throw new Error('「我的协作」已经挂在一个团队频道下面了')
+    const teamId = typeof raw?.teamId === 'string' ? raw.teamId : ''
+    const role = team.roleIn(teamId)
+    if (!role) throw new Error('团队不存在')
+    if (role === 'observer') throw new Error('观察者不能建频道')
+    if ([...this.store.runs.values()].some(r => r.channelId === channelId && r.phase !== 'ended'))
+      throw new Error('频道里还有没做完的活，做完或停掉后再共享')
+    const openFlow = (this.store.messages.get(channelId) ?? []).some(
+      m => m.kind === 'message' && !!m.flow && m.flow.status !== 'done' && m.flow.status !== 'stopped',
+    )
+    if (openFlow) throw new Error('频道里还有没结束的流程，结束后再共享')
+    const policies = sharePolicies(
+      raw?.policies,
+      c.memberIds.filter(id => id !== SELF_ID && !!this.member(id)),
+    )
+    const id = await team.createChannel(teamId, { name: c.name, topic: c.topic })
+    const failed: string[] = []
+    for (const [memberId, policy] of policies)
+      await this.registerAgent({ teamId, role }, id, memberId, policy).catch(e => {
+        failed.push(this.member(memberId)?.name ?? memberId)
+        this.deps.log?.('登记团队 AI 成员失败', e)
+      })
+    // 团队频道已经建好：原频道归档不成（这期间又派了活）也不算失败，留着照常用
+    await this.update(channelId, { archived: true }).catch(e => this.deps.log?.('共享后归档原频道失败', e))
+    // await 之后重新读最新的那份再改
+    const origin = this.store.channels.get(channelId)
+    if (origin) await this.store.saveChannel({ ...origin, sharedTo: id })
+    this.changed()
+    return { channelId: id, failed }
+  }
+
+  /**
+   * 把团队的频道改回只有我（docs/ui/channels-unify.md §5.2），只有团队所有者能做：云端的消息读回来写成一份记录留在本机
+   * （共享时归档的原频道还在就接着用它，不在就新建一个），我带进去的 AI 成员跟着回来，然后删掉云端的频道。
+   * 本机先留好再删云端；云端没删掉时记着，再点一次只删云端
+   */
+  async unshare(channelId: string): Promise<{ channelId: string }> {
+    const team = this.requireTeam()
+    const info = team.channelInfo(channelId)
+    if (!info) throw new Error('频道不存在')
+    if (info.role !== 'owner') throw new Error('只有团队所有者能把频道改回只有我')
+    let localId = [...this.store.channels.values()].find(c => c.unsharedFrom === channelId)?.id
+    if (!localId) {
+      const { messages, truncated } = await team.history(channelId, UNSHARE_MAX)
+      const locale = this.deps.locale()
+      const blocks = transcriptBlocks(messages, id => team.nameOf(info.teamId, id), locale)
+      const texts = blocks.length
+        ? [
+            transcriptHead(team.teamName(info.teamId) ?? '?', blocks.length, truncated, locale),
+            ...transcriptChunks(blocks, TRANSCRIPT_CHUNK),
+          ]
+        : []
+      const mine = team
+        .myAgents(info.teamId)
+        .filter(a => a.channelId === channelId && !!this.member(a.localId))
+        .map(a => a.localId)
+      // await 之后从 store 读最新的：共享时归档的原频道还在就恢复它
+      const origin = [...this.store.channels.values()].find(c => c.sharedTo === channelId)
+      const now = this.now()
+      const local: StoredChannel = origin
+        ? {
+            ...origin,
+            archivedAt: null,
+            sharedTo: null,
+            unsharedFrom: channelId,
+            memberIds: [...new Set([...origin.memberIds, ...mine])],
+          }
+        : {
+            id: randomUUID(),
+            name: freeChannelName(
+              info.name,
+              [...this.store.channels.values()].map(c => c.name),
+              NAME_MAX,
+            ),
+            topic: info.topic,
+            projectId: null,
+            memberIds: [SELF_ID, ...new Set(mine)],
+            unsharedFrom: channelId,
+            createdAt: now,
+            readAt: now,
+          }
+      await this.store.saveChannel(local)
+      localId = local.id
+      let at = now
+      for (const text of texts) {
+        const m: ChannelMessage = {
+          kind: 'message',
+          id: randomUUID(),
+          channelId: local.id,
+          at: at++,
+          authorId: SELF_ID,
+          text,
+          format: 'markdown',
+        }
+        await this.store.append(m)
+        this.pushMessage(m)
+      }
+      this.changed()
+    }
+    await team.deleteChannel(info.teamId, channelId)
+    const kept = this.store.channels.get(localId)
+    if (kept) await this.store.saveChannel({ ...kept, unsharedFrom: null })
+    // 这个团队频道的「我的协作」变回普通的只有我的频道（await 之后从 store 读最新的）
+    const side = [...this.store.channels.values()].find(c => c.sideOf === channelId)
+    if (side) {
+      const taken = [...this.store.channels.values()].filter(c => c.id !== side.id && !c.sideOf).map(c => c.name)
+      await this.store.saveChannel({ ...side, sideOf: null, name: freeChannelName(side.name, taken, NAME_MAX) })
+    }
+    this.changed()
+    return { channelId: localId }
+  }
+
+  /**
+   * 团队频道的「我的协作」（docs/ui/channels-unify.md §7.2）：只有自己看得到的一份本机频道，牵头、互相派活、流程在里面
+   * 和只有我的频道一样用。第一次打开时建，成员是我登记在这个团队频道里的 AI 成员；已有的只跟上团队频道的名字
+   */
+  async side(channelId: string): Promise<{ channelId: string }> {
+    const team = this.requireTeam()
+    const info = team.channelInfo(channelId)
+    if (!info) throw new Error('频道不存在')
+    if (info.role === 'observer') throw new Error('观察者没有「我的协作」')
+    const old = [...this.store.channels.values()].find(c => c.sideOf === channelId)
+    if (old) {
+      if (old.name !== info.name) {
+        await this.store.saveChannel({ ...old, name: info.name })
+        this.changed()
+      }
+      return { channelId: old.id }
+    }
+    const mine = team
+      .myAgents(info.teamId)
+      .filter(a => a.channelId === channelId && !!this.member(a.localId))
+      .map(a => a.localId)
+    const now = this.now()
+    const c: StoredChannel = {
+      id: randomUUID(),
+      name: info.name,
+      topic: info.topic,
+      projectId: null,
+      memberIds: [SELF_ID, ...new Set(mine)],
+      sideOf: channelId,
+      createdAt: now,
+      readAt: now,
+    }
+    await this.store.saveChannel(c)
+    this.changed()
+    return { channelId: c.id }
+  }
+
+  /**
+   * 「我的协作」里的结果、流程的开始和结束发到团队频道：成员登记在团队频道里就以它的名义发，没登记的以我的名义发并写上
+   * 成员名。尽力而为：团队频道不在了、归档了、发不出去都只记日志，不重试、不挡本机这边
+   */
+  private mirrorSide(c: StoredChannel, key: string, text: string, memberId?: string): void {
+    const team = this.team
+    if (!team || !c.sideOf || c.sideMirror === false || !text.trim()) return
+    const info = team.channelInfo(c.sideOf)
+    if (!info || info.archived) return
+    const agent = memberId
+      ? team.myAgents(info.teamId).find(a => a.channelId === c.sideOf && a.localId === memberId)
+      : undefined
+    void team
+      .post(c.sideOf, {
+        clientId: `side-${key}`,
+        text: sideMirrorText(text, agent || !memberId ? null : this.nameOf(memberId)),
+        mentions: [],
+        format: 'markdown',
+        ...(agent ? { agentId: agent.id } : {}),
+      })
+      .catch(e => this.deps.log?.('结果发到团队频道失败', e))
   }
 
   /** 把自己的 AI 成员登记到团队频道（已登记的更新派活规则）。云端只存名字、引擎、模型、机器名、项目名和规则 */
@@ -6605,8 +6845,19 @@ export class Channels {
     const info = team.channelInfo(channelId)
     if (!info) throw new Error('频道不存在')
     const text = typeof input?.text === 'string' ? input.text.trim() : ''
-    if (input?.attachments?.length || input?.files?.length) throw new Error('团队频道暂不支持附件')
-    if (!text) throw new Error('消息不能为空')
+    const images = validateImages(input?.attachments),
+      files = validateFiles(input?.files)
+    let uploads: TeamAttachmentInput[] = []
+    if (images.length || files.length) {
+      const limits = info.attach
+      if (!limits) throw new Error('云端还不支持在团队的频道里带附件')
+      // 图片超过云端的单张上限：先转小（做不到的留着原样，下面报太大）
+      const fitted = images.map(i =>
+        i.bytes > limits.imageBytes ? (this.deps.fitImage?.(i, limits.imageBytes) ?? i) : i,
+      )
+      uploads = uploadsOf(fitted, files, limits)
+    }
+    if (!text && !uploads.length) throw new Error('消息不能为空')
     const me = team.getMe()?.id
     // 观察者不能派活：@ AI 成员只当文字
     const mentions = parseMentions(text, team.mentionables(channelId)).filter(
@@ -6616,7 +6867,10 @@ export class Channels {
       clientId: typeof input.clientId === 'string' ? input.clientId : randomUUID(),
       text,
       replyTo: input.replyToId ?? null,
+      // 串的根由云端归并（串里再开串、任务结果归到任务卡）
+      ...(info.threads && typeof input.threadId === 'string' && input.threadId ? { threadId: input.threadId } : {}),
       mentions,
+      ...(uploads.length ? { uploads } : {}),
     })
     if (res.message?.kind !== 'message') throw new Error('云端返回的数据异常')
     // 发消息就算看过了

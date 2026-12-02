@@ -1,7 +1,7 @@
 import { useI18n } from '@/i18n/I18nProvider'
 import { tr, translateMessage } from '../../i18n/core'
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
-import { BellRing, Check, CornerUpLeft, Forward, MessageSquareText, Pin, PinOff } from 'lucide-react'
+import { AtSign, BellRing, Check, CornerUpLeft, Forward, MessageSquareText, Pin, PinOff } from 'lucide-react'
 import { Avatar, Button, cn, CopyButton, EngineIcon, IconButton, useToast } from '@/ui'
 import { appendComposerDraft } from '@/features/engine/drafts'
 import { channelDraftKey } from './draftKey'
@@ -218,7 +218,8 @@ function MentionText({ text, members, mine }: { text: string; members: readonly 
 function MessageAttachments({ message }: { message: ChannelTextMessage }) {
   useI18n()
   const [data, setData] = useState<ChannelAttachments | null>(null),
-    [failed, setFailed] = useState(false)
+    [failed, setFailed] = useState(false),
+    [attempt, setAttempt] = useState(0)
   useEffect(() => {
     let alive = true
     channelActions
@@ -228,10 +229,23 @@ function MessageAttachments({ message }: { message: ChannelTextMessage }) {
     return () => {
       alive = false
     }
-  }, [message.channelId, message.id])
+  }, [message.channelId, message.id, attempt])
   const meta = message.attached
   if (!meta) return null
-  if (failed || (data && !data.images.length && !data.files.length))
+  if (failed)
+    return (
+      <button
+        type="button"
+        className="mt-1 text-left text-meta text-fg-faint hover:text-fg"
+        onClick={() => {
+          setFailed(false)
+          setAttempt(n => n + 1)
+        }}
+      >
+        {tr('channels.attach.retry')}
+      </button>
+    )
+  if (data && !data.images.length && !data.files.length)
     return <p className="mt-1 text-meta text-fg-faint">{tr('channels.attach.missing')}</p>
   if (!data)
     return (
@@ -438,6 +452,8 @@ export interface MessageGroupProps {
   highlight: string | null
   /** 没有时不能回复（归档的频道） */
   onReply?: (id: string) => void
+  /** 把这条消息派给 AI 成员（docs/ui/channels-unify.md §2） */
+  onAssign?: (id: string) => void
   onJump: (id: string) => void
   /** 频道里置顶的消息 */
   pinned?: ReadonlySet<string>
@@ -474,6 +490,7 @@ export function MessageGroup({
   messagesById,
   highlight,
   onReply,
+  onAssign,
   onJump,
   pinned,
   onPin,
@@ -624,6 +641,15 @@ export function MessageGroup({
                     size={24}
                     iconSize={13}
                     onClick={() => onReply(m.id)}
+                  />
+                )}
+                {onAssign && (
+                  <IconButton
+                    icon={AtSign}
+                    label={tr('unify.assign')}
+                    size={24}
+                    iconSize={13}
+                    onClick={() => onAssign(m.id)}
                   />
                 )}
                 {onThread && (

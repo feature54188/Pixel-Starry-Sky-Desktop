@@ -259,6 +259,14 @@ export const sessionMessages = {
   'session.compaction.autoDone': { zh: '已自动压缩上下文', en: 'Context auto-compacted' },
   'session.compaction.interrupted': { zh: '压缩已中断', en: 'Compaction interrupted' },
   'session.compaction.failed': { zh: '压缩失败', en: 'Compaction failed' },
+  'session.compaction.handoff.running': { zh: '正在写交接文档', en: 'Writing a handoff document' },
+  'session.compaction.handoff.done': { zh: '已换成交接文档', en: 'Replaced with a handoff document' },
+  'session.compaction.handoff.interrupted': { zh: '交接已中断', en: 'Handoff interrupted' },
+  'session.compaction.handoff.failed': { zh: '交接没成', en: 'Handoff failed' },
+  'session.compaction.handoff.title': {
+    zh: '交接文档（代替前面的历史）',
+    en: 'Handoff document (replaces earlier history)',
+  },
   'session.compaction.slow': { zh: '比平时慢', en: 'Slower than usual' },
   'session.compaction.took': { zh: '用时 {time}', en: '{time}' },
   'session.compaction.before': { zh: '压缩前 {n} tokens', en: 'Before: {n} tokens' },
@@ -369,6 +377,11 @@ export const sessionMessages = {
   'session.live.tool.imageGeneration': { zh: '生成图片', en: 'Generated image' },
   'session.live.tool.imageGenerating': { zh: '正在生成图片', en: 'Generating image' },
   'session.live.tool.cloudImage': { zh: '云端生图', en: 'Cloud image' },
+  'session.connectorActivity.calls': { zh: '{provider} · {n} 次调用', en: '{provider} · {n} calls' },
+  'session.connectorActivity.moreSuffix': { zh: '等 {n} 项', en: '+{n} more' },
+  'session.connectorActivity.running': { zh: '正在调用', en: 'Running' },
+  'session.connectorActivity.completed': { zh: '已完成', en: 'Completed' },
+  'session.connectorActivity.failed': { zh: '调用失败', en: 'Call failed' },
   'session.live.tool.cloudImaging': { zh: '正在云端生图', en: 'Generating in the cloud' },
   'session.live.tool.cloudImageStop': { zh: '停止', en: 'Stop' },
   // 云端生图（docs/ui/image-gen.md §6）
@@ -539,6 +552,20 @@ export const sessionMessages = {
   'archiveOld.toast': { zh: '已归档 {count} 个会话', en: 'Archived {count} sessions' },
   'archiveOld.undone': { zh: '已恢复 {count} 个会话', en: 'Restored {count} sessions' },
   'archiveOld.undoFailed': { zh: '有 {count} 个会话没能恢复', en: '{count} sessions could not be restored' },
+  'session.mobileHandoff.action': { zh: '交给手机接管', en: 'Hand off to phone' },
+  'session.mobileHandoff.released': {
+    zh: '像素星空已释放此会话。请回到手机 ChatGPT 点「重试」。',
+    en: 'PixelSky released this conversation. Tap Retry in ChatGPT on your phone.',
+  },
+  'session.mobileHandoff.busy': {
+    zh: '当前会话还在运行或有待处理事项。请等它结束后再交接。',
+    en: 'This conversation is still running or has pending work. Wait for it to finish before handing off.',
+  },
+  'session.mobileHandoff.unsupported': { zh: '此会话不支持手机接管。', en: 'This conversation cannot be handed off.' },
+  'session.mobileHandoff.failed': {
+    zh: '未能释放此会话，请稍后重试。',
+    en: 'Could not release this conversation. Try again.',
+  },
   'session.tui.toggle': { zh: '界面 / 终端', en: 'UI / Terminal' },
   'session.tui.commandPalette': { zh: '命令面板…', en: 'Command palette…' },
   'session.tui.ui': { zh: '界面', en: 'UI' },
@@ -615,4 +642,57 @@ export const sessionMessages = {
   },
   'session.SourceHintBar.backgroundAgents': { zh: '后台子智能体', en: 'background subagents' },
   'session.SourceHintBar.listSeparator': { zh: '、', en: ', ' },
+  // 侧栏「已归档 N 个」› 删除全部已归档对话（docs/ui/archived-bulk-delete.md）
+  'archivedDelete.menuLabel': { zh: '已归档对话操作', en: 'Archived conversation actions' },
+  'archivedDelete.menu': { zh: '删除全部已归档对话', en: 'Delete all archived conversations' },
+  'archivedDelete.menuCount': { zh: '{count} 个', en: '{count}' },
+  'archivedDelete.pick': { zh: '在设置里挑着删…', en: 'Choose in Settings…' },
+  'archivedDelete.titleProject': {
+    zh: '删除「{name}」的 {count} 个已归档对话？',
+    en: 'Delete {count} archived conversation(s) in “{name}”?',
+  },
+  'archivedDelete.titleChat': { zh: '删除 {count} 个已归档的对话？', en: 'Delete {count} archived chat(s)?' },
+  'archivedDelete.desc': {
+    zh: '对话记录会从本机删除，不能恢复。项目文件和 Claude Code 自己的会话记录会保留。',
+    en: 'This app’s conversation history will be permanently removed from this computer. Project files and Claude Code’s own session records will be kept.',
+  },
+  'archivedDelete.descRemote': {
+    zh: '对话记录会从那台机器上删除，不能恢复。项目文件和 Claude Code 自己的会话记录会保留。',
+    en: 'This app’s conversation history will be permanently removed from that machine. Project files and Claude Code’s own session records will be kept.',
+  },
+  'archivedDelete.descChat': {
+    zh: '对话记录会从本机删除，不能恢复。Claude Code 自己的会话记录会保留。',
+    en: 'This app’s conversation history will be permanently removed from this computer. Claude Code’s own session records will be kept.',
+  },
+  'archivedDelete.descChatRemote': {
+    zh: '对话记录会从那台机器上删除，不能恢复。Claude Code 自己的会话记录会保留。',
+    en: 'This app’s conversation history will be permanently removed from that machine. Claude Code’s own session records will be kept.',
+  },
+  'archivedDelete.files': {
+    zh: '其中 {folders} 个对话的文件夹里共有 {items} 项，会一起移到回收站，可以找回。',
+    en: '{folders} of these chats have folders holding {items} item(s) in total. They will be moved to the trash and can be restored.',
+  },
+  'archivedDelete.filesRemote': {
+    zh: '其中 {folders} 个对话的文件夹里共有 {items} 项，会一起移到软件数据目录里的回收目录。',
+    en: '{folders} of these chats have folders holding {items} item(s) in total. They will be moved to the app’s trash folder on the remote machine.',
+  },
+  'archivedDelete.remote': {
+    zh: '这些对话在远端机器 {name} 上；连不上时会删不掉，可以之后重试。',
+    en: 'These conversations are on the remote machine {name}. If it can’t be reached they won’t be deleted; you can retry later.',
+  },
+  'archivedDelete.pickHint': { zh: '只想删其中几个？', en: 'Only want to delete some?' },
+  'archivedDelete.pickLink': { zh: '在设置里挑着删', en: 'Choose in Settings' },
+  'archivedDelete.confirm': { zh: '删除 {count} 个', en: 'Delete {count}' },
+  'archivedDelete.running': { zh: '正在删除 {n}/{total}…', en: 'Deleting {n}/{total}…' },
+  'archivedDelete.partialTitle': {
+    zh: '删除了 {done} 个，还有 {left} 个没删掉',
+    en: 'Deleted {done}; {left} couldn’t be deleted',
+  },
+  'archivedDelete.partialDesc': {
+    zh: '已删除的不能恢复。没删掉的可以重试，或之后单个删除。',
+    en: 'Deleted conversations can’t be restored. Retry the rest now, or delete them one by one later.',
+  },
+  'archivedDelete.retry': { zh: '重试 {count} 个', en: 'Retry {count}' },
+  'archivedDelete.close': { zh: '关闭', en: 'Close' },
+  'archivedDelete.toast': { zh: '已删除 {count} 个已归档对话', en: 'Deleted {count} archived conversation(s)' },
 } as const

@@ -3,7 +3,7 @@ import { tr, translateMessage } from '../../i18n/core'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Archive } from 'lucide-react'
 import { ImLinkedHint } from '@/features/im/ImLinkedHint'
-import { Button, CollapsibleSlot, useToast } from '@/ui'
+import { Button, CollapsibleSlot, Switch, useToast } from '@/ui'
 import { OPEN_SESSION_EVENT, bridge as engineBridge } from '@/features/engine'
 import type { AgentMember, Channel, ChannelTask } from '@/data/types'
 import { channelActions, channelsLive, selectedChannel, selfIdIn, useChannels } from './store'
@@ -17,7 +17,14 @@ import { ChannelMembers } from './ChannelMembers'
 import { ChannelsEmpty } from './ChannelsEmpty'
 import { ThreadPanel } from './ThreadPanel'
 import { NeedsView } from './NeedsView'
-import { myRole } from './teamModel'
+import { DoingView } from './DoingView'
+import { ChannelBar, type ChannelTab } from './ChannelBar'
+import { ChannelTasks } from './ChannelTasks'
+import { openTaskCount } from './unifyModel'
+import { ShareChannelDialog, UnshareChannelDialog } from './ShareDialogs'
+import { canDispatch, hasThreads, myRole, sideHost } from './teamModel'
+import { channelDraftKey } from './draftKey'
+import { appendComposerInline } from '@/features/engine/drafts'
 import { ChannelDialog } from './ChannelDialogs'
 import { pinTarget, SLASH_IDS, type SlashId } from './slash'
 import { useAppMode } from '@/features/coding/mode'
@@ -76,6 +83,8 @@ export function ChannelsPage({
   useI18n()
   const composer = useRef<HTMLTextAreaElement>(null)
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [sharing, setSharing] = useState<'share' | 'unshare' | null>(null)
+  const toast = useToast()
   const appMode = useAppMode()
   const channels = useChannels(s => s.channels)
   const members = useChannels(s => s.members)
@@ -83,12 +92,32 @@ export function ChannelsPage({
   const replyMap = useChannels(s => s.replyTo)
   const threadMap = useChannels(s => s.thread)
   const needsOpen = useChannels(s => s.needsOpen)
+  const overview = useChannels(s => s.overview)
+  const focus = useChannels(s => s.focus)
+  // 「消息 / 任务」（docs/ui/channels-unify.md §2）：按频道记，换频道回到消息；要跳到某条消息时也回到消息
+  const [tabOf, setTabOf] = useState<{ id: string; tab: ChannelTab } | null>(null)
+  useEffect(() => {
+    if (focus) setTabOf(null)
+  }, [focus])
   const newFromMap = useChannels(s => s.newFrom)
   const moreMap = useChannels(s => s.more)
   const channel = useChannels(selectedChannel)
   const selfId = useChannels(s => selfIdIn(s, selectedChannel(s)?.memberIds))
   const connection = useChannels(s => s.teamsConnection)
   const role = useChannels(s => myRole(s.teams, selectedChannel(s)?.teamId))
+  // 「我的协作」（docs/ui/channels-unify.md §7.2）：选中的是挂在团队频道下面的那一页时，标记条、列表都按团队频道显示
+  const host = useChannels(s => {
+    const c = selectedChannel(s)
+    return c ? sideHost(c, s.channels) : null
+  })
+  const hostRole = useChannels(s => {
+    const c = selectedChannel(s)
+    return myRole(s.teams, ((c && sideHost(c, s.channels)) ?? c)?.teamId)
+  })
+  const sideUnread = useChannels(s => {
+    const c = selectedChannel(s)
+    return c?.scope === 'team' ? (s.channels.find(x => x.sideOf === c.id)?.unread ?? 0) : 0
+  })
   const messages = (channel && messageMap[channel.id]) || NO_MESSAGES
   const channelMembers = useMemo(
     () => (channel ? members.filter(m => channel.memberIds.includes(m.id)) : []),
@@ -165,10 +194,11 @@ export function ChannelsPage({
         }
       : {}),
   }
-  // 讨论串（docs/ui/channels-collab-v2.md §3）：团队频道没有；根消息不在了就不显示
-  const threadRoot = channel.scope === 'local' ? (threadMap[channel.id] ?? null) : null
+  // 讨论串（docs/ui/channels-collab-v2.md §3）：团队的频道要云端支持；根消息不在了就不显示
+  const threaded = hasThreads(channel)
+  const threadRoot = threaded ? (threadMap[channel.id] ?? null) : null
   const thread = threadRoot && messages.some(m => m.id === threadRoot) ? threadRoot : null
-  const openThread = channel.scope === 'local' ? (id: string) => channelActions.openThread(channel.id, id) : undefined
+  const openThread = threaded ? (id: string) => channelActions.openThread(channel.id, id) : undefined
   const closeThread = () => {
     channelActions.openThread(channel.id, null)
     composer.current?.focus()
@@ -196,56 +226,146 @@ export function ChannelsPage({
     onToggleMembers()
     composer.current?.focus()
   }
+  const tab: ChannelTab = tabOf?.id === channel.id && !focus ? tabOf.tab : 'messages'
+  // 把 @成员 写进输入框（docs/ui/channels-unify.md §2）：成员行上的 @、消息上的「派给 AI 成员」（name 为空只写一个 @，出成员菜单）
+  const mention = (name: string) => {
+    setTabOf(null)
+    appendComposerInline(channelDraftKey(channel.id), name ? `@${name} ` : '@')
+    requestAnimationFrame(() => {
+      const el = composer.current
+      if (!el) return
+      el.focus()
+      el.setSelectionRange(el.value.length, el.value.length)
+      // 输入框按键盘 / 鼠标事件记光标位置：补一个，刚写进去的 @ 才出成员菜单
+      el.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true }))
+    })
+  }
+  const canMention = !archived && canDispatch(role)
+  const mentionMember = canMention ? (m: AgentMember) => mention(m.name) : undefined
+  const loadOlder = () => channelActions.loadOlder(channel.id)
   return (
     <div className="@container absolute inset-0 flex min-w-0" data-channels-page>
       <ChannelList
         channels={channels}
-        selectedId={channel.id}
+        selectedId={host?.id ?? channel.id}
         onSelect={selectChannel}
         onOpenSession={openSession}
         agents={agents}
+        onMention={mentionMember}
       />
       {needsOpen ? (
-        <NeedsView />
+        overview === 'doing' ? (
+          <DoingView />
+        ) : (
+          <NeedsView />
+        )
       ) : (
         <section aria-label={`# ${channel.name}`} className="conversation-view flex min-w-[360px] flex-1 flex-col">
-          <ChannelTimeline
-            channel={channel}
-            messages={messages}
-            members={members}
-            channelMembers={channelMembers}
-            newFrom={newFromMap[channel.id] ?? null}
-            more={!!moreMap[channel.id]}
-            onLoadOlder={() => channelActions.loadOlder(channel.id)}
-            onReply={archived ? undefined : reply}
-            taskActions={taskActions}
-            onThread={openThread}
+          <ChannelBar
+            channel={host ?? channel}
+            tab={host ? 'side' : tab}
+            onTab={next => {
+              const team = host ?? channel
+              if (next === 'side') {
+                if (!host)
+                  void channelActions
+                    .openSide(team.id)
+                    .catch(e => toast(tr('unify.side.failed', { error: translateMessage((e as Error).message) })))
+                return
+              }
+              if (host) channelActions.select(host.id)
+              setTabOf({ id: team.id, tab: next })
+            }}
+            openTasks={host ? 0 : openTaskCount(messages)}
+            onShare={!host && !archived && connection !== 'unavailable' ? () => setSharing('share') : undefined}
+            onUnshare={host ? undefined : () => setSharing('unshare')}
+            side={
+              (host ?? channel).scope === 'team' && canDispatch(hostRole) && connection !== 'unavailable'
+                ? { unread: host ? 0 : sideUnread }
+                : null
+            }
           />
-          {archived ? (
-            <ArchivedBar channel={channel} />
+          {host && (
+            <div
+              data-side-hint=""
+              className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b border-line-subtle bg-subtle py-1.5 pr-3 pl-5 text-meta text-fg-muted"
+            >
+              <p className="min-w-0 flex-1">{tr('unify.side.hint')}</p>
+              <label className="flex shrink-0 items-center gap-2" title={tr('unify.side.mirrorHint')}>
+                <span>{tr('unify.side.mirror', { name: host.name })}</span>
+                <Switch
+                  size="sm"
+                  checked={channel.sideMirror !== false}
+                  label={tr('unify.side.mirror', { name: host.name })}
+                  onChange={on =>
+                    void channelActions
+                      .setSideMirror(channel.id, on)
+                      .catch(e =>
+                        toast(tr('channels.task.actionFailed', { error: translateMessage((e as Error).message) })),
+                      )
+                  }
+                />
+              </label>
+            </div>
+          )}
+          {tab === 'tasks' ? (
+            <ChannelTasks
+              channel={channel}
+              messages={messages}
+              members={members}
+              more={!!moreMap[channel.id]}
+              onLoadOlder={loadOlder}
+              taskActions={taskActions}
+            />
           ) : (
             <>
-              {channel.scope === 'local' && <LeadHint channel={channel} members={channelMembers} />}
-              {channel.scope === 'local' && <ImLinkedHint channelId={channel.id} />}
-              <ChannelComposer
-                key={channel.id}
+              <ChannelTimeline
                 channel={channel}
-                members={channelMembers}
-                selfId={selfId}
-                replyTo={replyTo}
-                replyAuthor={
-                  replyTo
-                    ? members.find(m => m.id === (replyTo.kind === 'task' ? replyTo.assigneeId : replyTo.authorId))
+                messages={messages}
+                members={members}
+                channelMembers={channelMembers}
+                newFrom={newFromMap[channel.id] ?? null}
+                more={!!moreMap[channel.id]}
+                onLoadOlder={loadOlder}
+                onReply={archived ? undefined : reply}
+                taskActions={taskActions}
+                onThread={openThread}
+                onAssign={
+                  canMention && channelMembers.some(m => m.kind === 'agent')
+                    ? id => {
+                        channelActions.setReplyTo(channel.id, id)
+                        mention('')
+                      }
                     : undefined
                 }
-                followUp={followUp}
-                role={role}
-                offline={channel.scope === 'team' && connection === 'offline'}
-                onSend={(text, extra) => channelActions.send(channel.id, text, extra)}
-                onCancelReply={() => channelActions.setReplyTo(channel.id, null)}
-                inputRef={composer}
-                slash={channel.scope === 'local' ? { available: slashAvailable, run: runSlash } : undefined}
               />
+              {archived ? (
+                <ArchivedBar channel={channel} />
+              ) : (
+                <>
+                  {channel.scope === 'local' && <LeadHint channel={channel} members={channelMembers} />}
+                  {channel.scope === 'local' && <ImLinkedHint channelId={channel.id} />}
+                  <ChannelComposer
+                    key={channel.id}
+                    channel={channel}
+                    members={channelMembers}
+                    selfId={selfId}
+                    replyTo={replyTo}
+                    replyAuthor={
+                      replyTo
+                        ? members.find(m => m.id === (replyTo.kind === 'task' ? replyTo.assigneeId : replyTo.authorId))
+                        : undefined
+                    }
+                    followUp={followUp}
+                    role={role}
+                    offline={channel.scope === 'team' && connection === 'offline'}
+                    onSend={(text, extra) => channelActions.send(channel.id, text, extra)}
+                    onCancelReply={() => channelActions.setReplyTo(channel.id, null)}
+                    inputRef={composer}
+                    slash={channel.scope === 'local' ? { available: slashAvailable, run: runSlash } : undefined}
+                  />
+                </>
+              )}
             </>
           )}
         </section>
@@ -265,6 +385,7 @@ export function ChannelsPage({
             selfId={selfId}
             taskActions={taskActions}
             readOnly={archived}
+            role={role}
             onClose={closeThread}
             width={THREAD_WIDTH}
           />
@@ -276,10 +397,21 @@ export function ChannelsPage({
             allMembers={members}
             onClose={closeMembers}
             onOpenSession={openSession}
+            onMention={mentionMember}
           />
         )}
       </CollapsibleSlot>
       {settingsOpen && <ChannelDialog channel={channel} agents={[]} onClose={() => setSettingsOpen(false)} />}
+      {sharing === 'share' && channel.scope === 'local' && (
+        <ShareChannelDialog
+          channel={channel}
+          agents={channelMembers.filter((m): m is AgentMember => m.kind === 'agent')}
+          onClose={() => setSharing(null)}
+        />
+      )}
+      {sharing === 'unshare' && channel.scope === 'team' && (
+        <UnshareChannelDialog channel={channel} onClose={() => setSharing(null)} />
+      )}
     </div>
   )
 }

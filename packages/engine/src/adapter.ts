@@ -133,7 +133,7 @@ export interface EngineSession {
    * （云端线路只有会话的模型，自定义 API 是接口当时的模型）。宿主派发前据此换进程，运行中换模型时不当作已生效
    */
   restartsForModel?(model: string | null): boolean
-  steer?(text: string, userItemId: string, attachments?: ImageAttachment[]): Promise<void>
+  steer?(text: string, userItemId: string, attachments?: ImageAttachment[], files?: FileAttachment[]): Promise<void>
   /**
    * 上下文明细。flags.contextLive 时运行中也可调用；否则仅宿主确认会话空闲后调用。
    * summary 用最近请求的计数加本地估算，full 调 Token 计数接口。
@@ -314,6 +314,8 @@ export interface EngineAdapter {
   close?(opts?: CloseOptions): Promise<void>
   /** 旁聊：带着会话上下文单独问一次，没有工具、不写记录（§3） */
   sideQuestion?(record: SessionRecord, prompt: string, signal: AbortSignal): Promise<string>
+  /** 引擎自己的 HTML 导出（oh-my-pi，docs/omp-engine.md §13.3）：返回整个网页 */
+  exportHtml?(record: SessionRecord): Promise<string>
   /** 不带会话、用引擎自己的登录单独问一次（AI 写提交信息，docs/ui/ai-commit-channels.md）；出错抛 OneShotError */
   oneShot?(req: OneShotRequest, signal: AbortSignal): Promise<OneShotReply>
   /** 电脑从待机唤醒（docs/ui/claude-login-recovery.md §1 第 2 条）：sleptMs 是待机了多久 */

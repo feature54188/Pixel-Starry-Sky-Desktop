@@ -165,19 +165,6 @@ describe('协作频道 Phase C：团队频道分流', () => {
     expect(page.messages.filter(m => m.kind === 'message')).toHaveLength(1)
     expect(pushes().some(m => m.id === message.id)).toBe(true)
   })
-
-  it('团队频道不收附件', async () => {
-    const { c, online } = await open()
-    await online()
-    await expect(
-      c.post('tc_1', {
-        text: '看图',
-        clientId: 'att',
-        files: [{ id: 'f', name: 'a.log', bytes: 1, lines: 1, encoding: 'utf-8', text: 'a' }],
-      }),
-    ).rejects.toThrow('团队频道暂不支持附件')
-  })
-
   it('观察者：@ AI 成员只当文字，不带 mentions', async () => {
     const { c, cloud, online } = await open()
     cloud.role = 'observer'
@@ -977,5 +964,502 @@ describe('执行机（docs/multica-learn.md §11.7）', () => {
     expect(sent).toHaveLength(1)
     complete(t.c, sent[0].sessionId, sent[0].clientMessageId, '做完了')
     await until(() => sent.length === 2)
+  })
+})
+
+describe('频道和团队融合：共享到团队、改回只有我（docs/ui/channels-unify.md §5.2）', () => {
+  /** 建一个带两个 AI 成员的只有我的频道，说一句话 */
+  async function localChannel(t: Awaited<ReturnType<typeof open>>) {
+    const a = await t.c.saveMember(null, agent('前端助手'))
+    const b = await t.c.saveMember(null, agent('审查员'))
+    const local = await t.c.create({ name: '网页版改版', topic: '迁移表单', memberIds: [a, b] })
+    await t.c.post(local, { text: '只有我看的话', clientId: 'x1' })
+    return { a, b, local }
+  }
+  const texts = (t: Awaited<ReturnType<typeof open>>, id: string): string[] =>
+    (t.store.messages.get(id) ?? []).flatMap(m => (m.kind === 'message' ? [m.text] : []))
+
+  it('共享：团队里建同名频道，列出来的 AI 成员按规则登记，以前的消息不上传，原频道归档并记下去向', async () => {
+    const t = await open()
+    await t.online()
+    const { a, b, local } = await localChannel(t)
+    const { channelId, failed } = await t.c.share(local, { teamId: 'tm_1', policies: { [a]: 'team' } })
+    expect(failed).toEqual([])
+    expect(t.cloud.channels.find(x => x.id === channelId)).toMatchObject({ name: '网页版改版', topic: '迁移表单' })
+    const regs = t.cloud.agents.filter(x => x.channel_id === channelId)
+    expect(regs.map(x => [x.local_id, x.policy, x.name])).toEqual([[a, 'team', '前端助手']])
+    expect(regs.some(x => x.local_id === b)).toBe(false)
+    expect((t.cloud.messages.get(channelId) ?? []).filter(m => m.kind === 'message')).toEqual([])
+    const origin = t.store.channels.get(local)!
+    expect(origin.sharedTo).toBe(channelId)
+    expect(origin.archivedAt).toBeGreaterThan(0)
+    expect(texts(t, local)).toEqual(['只有我看的话'])
+  })
+
+  it('共享：还有没做完的活、已经在团队里的频道、不在的团队都不行，云端不建频道', async () => {
+    const t = await open()
+    await t.online()
+    const { a, local } = await localChannel(t)
+    await t.c.post(local, { text: '@前端助手 改一下标题', clientId: 'x2' })
+    await expect(t.c.share(local, { teamId: 'tm_1', policies: { [a]: 'approve' } })).rejects.toThrow(
+      '频道里还有没做完的活，做完或停掉后再共享',
+    )
+    await expect(t.c.share('tc_1', { teamId: 'tm_1', policies: {} })).rejects.toThrow('这个频道已经在团队里了')
+    const idle = await t.c.create({ name: '空的' })
+    await expect(t.c.share(idle, { teamId: 'tm_x', policies: {} })).rejects.toThrow('团队不存在')
+    expect(t.cloud.channels.map(x => x.id)).toEqual(['tc_1'])
+    expect(t.store.channels.get(local)?.archivedAt ?? null).toBeNull()
+  })
+
+  it('共享：观察者不能', async () => {
+    const t = await open()
+    t.cloud.role = 'observer'
+    await t.online()
+    const idle = await t.c.create({ name: '空的' })
+    await expect(t.c.share(idle, { teamId: 'tm_1', policies: {} })).rejects.toThrow('观察者不能建频道')
+  })
+
+  it('改回只有我：云端的消息写成记录留在原频道，我的 AI 成员跟着回来，云端的频道删掉', async () => {
+    const t = await open()
+    await t.online()
+    const { a, local } = await localChannel(t)
+    const { channelId } = await t.c.share(local, { teamId: 'tm_1', policies: { [a]: 'approve' } })
+    await until(() => t.sync.hasChannel(channelId))
+    t.cloud.userPost('u:2', channelId, '稿子放好了')
+    await t.c.post(channelId, { text: '我看一下', clientId: 'y1' })
+    const back = await t.c.unshare(channelId)
+    expect(back.channelId).toBe(local)
+    expect(t.cloud.channels.some(x => x.id === channelId)).toBe(false)
+    const kept = t.store.channels.get(local)!
+    expect(kept).toMatchObject({ archivedAt: null, sharedTo: null, unsharedFrom: null })
+    expect(kept.memberIds).toContain(a)
+    const record = texts(t, local)
+    expect(record[0]).toBe('只有我看的话')
+    expect(record[1]).toBe('从团队「' + t.c.state().teams[0].name + '」收回的记录：2 条。')
+    expect(record[2]).toContain('**周宁**')
+    expect(record[2]).toContain('稿子放好了')
+    expect(record[2]).toContain('**林夏**')
+    // 记录是 Markdown、算我发的，不算未读
+    const last = (t.store.messages.get(local) ?? []).at(-1)
+    expect(last).toMatchObject({ kind: 'message', authorId: SELF_ID, format: 'markdown' })
+    expect(t.c.state().channels.find(x => x.id === local)).toMatchObject({ scope: 'local', unread: 0 })
+  })
+
+  it('改回只有我：不是所有者不行；原频道不在了就新建一个不重名的', async () => {
+    const t = await open()
+    await t.online()
+    await t.c.create({ name: '更新日志' })
+    t.cloud.userPost('u:2', 'tc_1', '0.9.2 的日志看过了')
+    const back = await t.c.unshare('tc_1')
+    expect(t.store.channels.get(back.channelId)).toMatchObject({ name: '更新日志 2', memberIds: [SELF_ID] })
+    expect(texts(t, back.channelId).join('\n')).toContain('0.9.2 的日志看过了')
+    expect(t.cloud.channels).toEqual([])
+
+    const m = await open()
+    m.cloud.role = 'member'
+    await m.online()
+    await expect(m.c.unshare('tc_1')).rejects.toThrow('只有团队所有者能把频道改回只有我')
+    expect(m.cloud.channels.map(x => x.id)).toEqual(['tc_1'])
+  })
+
+  it('改回只有我：云端没删掉时本机的记录留着，再点一次只删云端、不重复留记录', async () => {
+    const t = await open()
+    await t.online()
+    t.cloud.userPost('u:2', 'tc_1', '第一条')
+    t.cloud.failures['DELETE /v1/teams/tm_1/channels'] = 500
+    await expect(t.c.unshare('tc_1')).rejects.toThrow()
+    const local = [...t.store.channels.values()].find(x => x.unsharedFrom === 'tc_1')!
+    expect(local).toBeTruthy()
+    const before = texts(t, local.id)
+    expect(before.join('\n')).toContain('第一条')
+    t.cloud.failures = {}
+    const back = await t.c.unshare('tc_1')
+    expect(back.channelId).toBe(local.id)
+    expect(texts(t, local.id)).toEqual(before)
+    expect(t.store.channels.get(local.id)?.unsharedFrom ?? null).toBeNull()
+    expect(t.cloud.channels).toEqual([])
+  })
+})
+
+describe('团队的频道：讨论串、置顶、归档（docs/ui/channels-unify.md §7.1）', () => {
+  /** 我的成员登记进团队频道（团队成员可直接派活） */
+  async function withAgent() {
+    const t = await open()
+    await t.online()
+    const member = await t.c.saveMember(null, agent('前端助手'))
+    await t.c.addMember('tc_1', member)
+    const view = t.c.state().members.find(m => m.kind === 'agent' && (m as AgentMember).teamAgentId) as AgentMember
+    await t.c.setAgentPolicy('tc_1', view.id, 'team')
+    return { ...t, member, agentId: view.id }
+  }
+  const channel = (t: { c: Channels }) => t.c.state().channels.find(x => x.id === 'tc_1')!
+
+  it('讨论串：发在串里的消息带着串的根，串里不 @ 只是留言、@ 同一个成员是追加要求', async () => {
+    const t = await withAgent()
+    const { tasks } = t.cloud.userPost('u:2', 'tc_1', '@前端助手 写更新日志', [t.agentId])
+    const card = tasks[0].id as string
+    await until(() => sent.length === 1)
+    const note = await t.c.post('tc_1', { text: '标题再短一点会更好', threadId: card, clientId: 'th1' })
+    expect(note.message.threadId).toBe(card)
+    expect(note.tasks).toEqual([])
+    expect(t.cloud.task(card).round).toBe(1)
+    const follow = await t.c.post('tc_1', { text: '@前端助手 把标题改短', threadId: note.message.id, clientId: 'th2' })
+    expect(follow.message.threadId).toBe(card)
+    expect(follow.tasks).toEqual([card])
+    expect(t.cloud.task(card).round).toBe(2)
+    // 界面拿到的一页消息里带着 threadId
+    const page = await t.c.page('tc_1')
+    expect(page.messages.filter(m => m.kind === 'message' && m.threadId === card)).toHaveLength(2)
+  })
+
+  it('置顶：存在云端，频道上带着；派活时作为资料带上', async () => {
+    const t = await withAgent()
+    const tip = await t.c.post('tc_1', { text: '发版步骤：先打标签再发公告', clientId: 'p1' })
+    await t.c.pin('tc_1', tip.message.id, true)
+    expect(channel(t).pinned).toEqual([tip.message.id])
+    t.cloud.userPost('u:2', 'tc_1', '@前端助手 发个版', [t.agentId])
+    await until(() => sent.length === 1)
+    expect(sent[0].text).toContain('频道里置顶的资料')
+    expect(sent[0].text).toContain('林夏：发版步骤：先打标签再发公告')
+    await t.c.pin('tc_1', tip.message.id, false)
+    expect(channel(t).pinned).toEqual([])
+  })
+
+  it('归档：还有没结束的活不让归档；归档后只读，恢复后又能发', async () => {
+    const t = await withAgent()
+    const { tasks } = t.cloud.userPost('u:2', 'tc_1', '@前端助手 写更新日志', [t.agentId])
+    await until(() => sent.length === 1)
+    await expect(t.c.update('tc_1', { archived: true })).rejects.toThrow('频道里还有没结束的活')
+    complete(t.c, 's1', sent[0].clientMessageId, '写好了')
+    await until(() => t.cloud.task(tasks[0].id as string).status === 'done')
+    await t.c.update('tc_1', { archived: true })
+    expect(channel(t).archivedAt).toBeGreaterThan(0)
+    await expect(t.c.post('tc_1', { text: '还能发吗', clientId: 'a1' })).rejects.toThrow('频道已归档')
+    await t.c.update('tc_1', { archived: false })
+    expect(channel(t).archivedAt).toBeNull()
+    await t.c.post('tc_1', { text: '又能发了', clientId: 'a2' })
+    const events = (await t.c.page('tc_1')).messages.flatMap(m => (m.kind === 'event' ? [m.event] : []))
+    expect(events.filter(e => e === 'archived' || e === 'restored')).toEqual(['archived', 'restored'])
+  })
+
+  it('旧版云端：频道上没有这三样的标记，置顶、归档报「还不支持」，发消息不带串', async () => {
+    const t = await open()
+    t.cloud.threads = false
+    await t.online()
+    expect(channel(t).pinned).toBeUndefined()
+    const first = await t.c.post('tc_1', { text: '一条', clientId: 'o1' })
+    await expect(t.c.pin('tc_1', first.message.id, true)).rejects.toThrow('云端还不支持在团队的频道里置顶')
+    await expect(t.c.update('tc_1', { archived: true })).rejects.toThrow('云端还不支持归档团队的频道')
+    const second = await t.c.post('tc_1', { text: '两条', threadId: first.message.id, clientId: 'o2' })
+    expect(second.message.threadId ?? null).toBeNull()
+    expect(
+      t.cloud.calls.filter(x => x.method === 'POST' && x.path.endsWith('/messages')).at(-1)?.body,
+    ).not.toHaveProperty('thread_id')
+  })
+})
+
+describe('团队的频道：附件（docs/ui/channels-unify.md §9）', () => {
+  /** 1×1 的 PNG */
+  const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
+  const image = (id: string, bytes = 70) => ({
+    id,
+    name: `${id}.png`,
+    mediaType: 'image/png' as const,
+    bytes,
+    width: 1,
+    height: 1,
+    dataBase64: PNG,
+  })
+  const file = (id: string, text = 'hello') => ({
+    id,
+    name: `${id}.log`,
+    bytes: 5,
+    lines: 1,
+    encoding: 'utf-8' as const,
+    text,
+  })
+  /** 别人传到云端的一份附件（还没挂到消息上） */
+  const put = (cloud: FakeCloud, kind: 'image' | 'file', name: string, text = 'hello'): string => {
+    const id = `tf_x${cloud.files.size + 1}`
+    cloud.files.set(id, {
+      id,
+      kind,
+      name,
+      mime: kind === 'image' ? 'image/png' : 'text/plain',
+      bytes: 70,
+      width: kind === 'image' ? 1 : 0,
+      height: kind === 'image' ? 1 : 0,
+      lines: kind === 'image' ? 0 : 1,
+      encoding: kind === 'image' ? '' : 'utf-8',
+      data_base64: kind === 'image' ? PNG : Buffer.from(text, 'utf8').toString('base64'),
+      message: null,
+    })
+    return id
+  }
+  async function withAgent(extra: Parameters<typeof open>[0] = {}) {
+    const t = await open(extra)
+    await t.online()
+    const member = await t.c.saveMember(null, agent('前端助手'))
+    await t.c.addMember('tc_1', member)
+    const view = t.c.state().members.find(m => m.kind === 'agent' && (m as AgentMember).teamAgentId) as AgentMember
+    await t.c.setAgentPolicy('tc_1', view.id, 'team')
+    return { ...t, member, agentId: view.id }
+  }
+  const channel = (t: { c: Channels }) => t.c.state().channels.find(x => x.id === 'tc_1')!
+  /** 发给引擎的那条消息带的附件 */
+  const carried = (i: number) => {
+    const m = sent[i] as unknown as { attachments?: { name: string }[]; files?: { name: string; text: string }[] }
+    return { images: (m.attachments ?? []).map(a => a.name), files: (m.files ?? []).map(f => [f.name, f.text]) }
+  }
+  const gets = (cloud: FakeCloud) => cloud.calls.filter(x => x.method === 'GET' && x.path.includes('/attachments/'))
+
+  it('发：先一份份传上去再跟消息一起发，正文可以为空；消息上带着说明，自己刚发的不用再取', async () => {
+    const t = await open()
+    await t.online()
+    expect(channel(t).attach).toEqual({ images: 5, files: 5, imageBytes: 2 << 20, fileBytes: 256 << 10 })
+    const { message } = await t.c.post('tc_1', {
+      text: '',
+      clientId: 'f1',
+      attachments: [image('shot')],
+      files: [file('err')],
+    })
+    const ups = t.cloud.calls.filter(x => x.method === 'POST' && x.path.endsWith('/attachments'))
+    expect(ups.map(x => [x.body?.kind, x.body?.name])).toEqual([
+      ['image', 'shot.png'],
+      ['file', 'err.log'],
+    ])
+    expect(message.attached?.images.map(i => [i.name, i.width])).toEqual([['shot.png', 1]])
+    expect(message.attached?.files.map(f => [f.name, f.lines, f.encoding])).toEqual([['err.log', 1, 'utf-8']])
+    const data = await t.c.attachments('tc_1', message.id)
+    expect(data.images.map(i => i.dataBase64)).toEqual([PNG])
+    expect(data.files.map(f => f.text)).toEqual(['hello'])
+    expect(gets(t.cloud)).toHaveLength(0)
+    // 什么都没有还是不能发
+    await expect(t.c.post('tc_1', { text: ' ', clientId: 'f2' })).rejects.toThrow('消息不能为空')
+  })
+
+  it('看：别人发的从云端取一次，再看不重复取；内容过期了说明原因', async () => {
+    const t = await open()
+    await t.online()
+    const pic = put(t.cloud, 'image', '设计稿.png')
+    const { message } = t.cloud.userPost('u:2', 'tc_1', '看图', [], null, '', null, [pic])
+    await until(() => pushes().some(m => m.id === message.id))
+    expect(pushes().find(m => m.id === message.id)).toMatchObject({ attached: { images: [{ name: '设计稿.png' }] } })
+    expect((await t.c.attachments('tc_1', message.id as string)).images.map(i => i.name)).toEqual(['设计稿.png'])
+    await t.c.attachments('tc_1', message.id as string)
+    expect(gets(t.cloud)).toHaveLength(1)
+    const old = put(t.cloud, 'file', '旧日志.log')
+    t.cloud.files.get(old)!.expired = true
+    const gone = t.cloud.userPost('u:2', 'tc_1', '很久以前的', [], null, '', null, [old]).message
+    await until(() => pushes().some(m => m.id === gone.id))
+    await expect(t.c.attachments('tc_1', gone.id as string)).rejects.toThrow('附件取不到')
+  })
+
+  it('交给 AI 成员：@ 的那条消息带的、它回复的那条消息带的都带上；取不到的告诉 AI', async () => {
+    const t = await withAgent()
+    const pic = put(t.cloud, 'image', '设计稿.png')
+    const first = t.cloud.userPost('u:2', 'tc_1', '这是设计稿', [], null, '', null, [pic]).message
+    const log = put(t.cloud, 'file', '报错.log', 'TypeError: x')
+    const lost = put(t.cloud, 'file', '旧日志.log')
+    t.cloud.files.get(lost)!.expired = true
+    t.cloud.userPost('u:2', 'tc_1', '@前端助手 照这张图改', [t.agentId], first.id as string, '', null, [log, lost])
+    await until(() => sent.length === 1)
+    expect(carried(0)).toEqual({ images: ['设计稿.png'], files: [['报错.log', 'TypeError: x']] })
+    expect(sent[0].text).toContain('1 个附件从云端取不到')
+  })
+
+  it('追加要求带的附件：还在做时并进下一轮，做完了开的下一轮也带', async () => {
+    const t = await withAgent()
+    const { tasks } = t.cloud.userPost('u:2', 'tc_1', '@前端助手 写更新日志', [t.agentId])
+    const card = tasks[0].id as string
+    await until(() => sent.length === 1)
+    expect(carried(0)).toEqual({ images: [], files: [] })
+    const a = put(t.cloud, 'file', '补充.log', '补充一')
+    t.cloud.userPost('u:2', 'tc_1', '把这个也写上', [], card, '', null, [a])
+    await until(() => t.store.runs.get(card)?.followUps.length === 1)
+    complete(t.c, 's1', sent[0].clientMessageId, '写好了')
+    await until(() => sent.length === 2)
+    expect(carried(1).files).toEqual([['补充.log', '补充一']])
+    complete(t.c, 's1', sent[1].clientMessageId, '补上了')
+    await until(() => t.cloud.task(card).status === 'done')
+    const b = put(t.cloud, 'image', '截图.png')
+    t.cloud.userPost('u:2', 'tc_1', '再对一下这张截图', [], card, '', null, [b])
+    await until(() => sent.length === 3)
+    expect(carried(2)).toEqual({ images: ['截图.png'], files: [] })
+  })
+
+  it('只发附件的追加要求：提示词里说一句附了什么（正文是空的）', async () => {
+    const t = await withAgent()
+    const log = put(t.cloud, 'file', '报错.log')
+    const { tasks } = t.cloud.userPost('u:2', 'tc_1', '@前端助手 看日志', [t.agentId], null, '', null, [log])
+    await until(() => sent.length === 1)
+    expect(sent[0].text).toContain('（附 1 个文件）')
+    complete(t.c, 's1', sent[0].clientMessageId, '看完了')
+    await until(() => t.cloud.task(tasks[0].id as string).status === 'done')
+    const pic = put(t.cloud, 'image', '截图.png')
+    t.cloud.userPost('u:2', 'tc_1', '', [], tasks[0].id as string, '', null, [pic])
+    await until(() => sent.length === 2)
+    expect(sent[1].text).toContain('（附 1 张图片）')
+  })
+
+  it('还没开始就失败的重试：附件原样再带', async () => {
+    let broken = true
+    const t = await withAgent({
+      call: async (channel, args) => {
+        if (channel === 'engine:createSession') {
+          if (broken) throw new Error('引擎没装')
+          sessions.push({ record: { id: 's1', projectId: 'p1' }, state: 'idle' } as SessionSummary)
+          return { id: 's1' }
+        }
+        if (channel === 'engine:send')
+          sent.push({ sessionId: 's1', ...(args[1] as { text: string; clientMessageId: string }) })
+        return null
+      },
+    })
+    const pic = put(t.cloud, 'image', '设计稿.png')
+    const { tasks } = t.cloud.userPost('u:2', 'tc_1', '@前端助手 照图改', [t.agentId], null, '', null, [pic])
+    const card = tasks[0].id as string
+    await until(() => t.cloud.task(card).status === 'failed')
+    broken = false
+    await t.c.taskAction(card, 'retry')
+    await until(() => sent.length === 1)
+    expect(carried(0).images).toEqual(['设计稿.png'])
+  })
+
+  it('限制：只有路径的文件不让发；太大的图先转小；旧版云端没有入口，带附件报「还不支持」', async () => {
+    const shrunk: number[] = []
+    const t = await open({
+      fitImage: (i, max) => {
+        shrunk.push(max)
+        return { ...i, bytes: 70, dataBase64: PNG }
+      },
+    })
+    await t.online()
+    await expect(
+      t.c.post('tc_1', {
+        text: '看这个包',
+        clientId: 'l1',
+        files: [{ ...file('pkg', ''), lines: 0, pathOnly: true, path: 'D:/pkg.zip' }],
+      }),
+    ).rejects.toThrow('只带了路径')
+    expect(t.cloud.calls.some(x => x.path.endsWith('/attachments'))).toBe(false)
+    const raw = Buffer.concat([Buffer.from(PNG, 'base64'), Buffer.alloc(3 << 20)])
+    await t.c.post('tc_1', {
+      text: '大图',
+      clientId: 'l2',
+      attachments: [{ ...image('big', raw.length), dataBase64: raw.toString('base64') }],
+    })
+    expect(shrunk).toEqual([2 << 20])
+    expect(t.cloud.calls.filter(x => x.path.endsWith('/attachments')).map(x => x.body?.data_base64)).toEqual([PNG])
+    const old = await open()
+    old.cloud.attach = false
+    await old.online()
+    expect(channel(old).attach).toBeUndefined()
+    await expect(old.c.post('tc_1', { text: '带图', clientId: 'l3', attachments: [image('a')] })).rejects.toThrow(
+      '云端还不支持在团队的频道里带附件',
+    )
+    const plain = await old.c.post('tc_1', { text: '不带图', clientId: 'l4' })
+    expect(plain.message.attached).toBeUndefined()
+  })
+})
+
+describe('团队频道的「我的协作」（docs/ui/channels-unify.md §7.2）', () => {
+  /** 两个本机成员，只有「前端助手」登记在团队频道里；打开「我的协作」 */
+  async function withSide() {
+    // @ 一个成员直接派活（不先出计划），测的是结果发到团队频道；流程要本机成员有频道工具
+    const t = await open({ planFirst: false, channelTools: true })
+    await t.online()
+    const a = await t.c.saveMember(null, agent('前端助手'))
+    const b = await t.c.saveMember(null, agent('审查员'))
+    await t.c.addMember('tc_1', a)
+    const { channelId: side } = await t.c.side('tc_1')
+    return { ...t, a, b, side }
+  }
+  /** 团队频道里的文字消息：[谁发的, 正文]，自己发的写「我」，AI 成员写名字 */
+  const cloudTexts = (t: { cloud: FakeCloud }): [string, string][] =>
+    (t.cloud.messages.get('tc_1') ?? [])
+      .filter(m => m.kind === 'message')
+      .map(m => [
+        m.author === t.cloud.me.id ? '我' : ((t.cloud.agents.find(x => x.id === m.author)?.name as string) ?? '?'),
+        m.text as string,
+      ])
+
+  it('第一次打开时建：成员是我登记在团队频道里的 AI 成员，不占只有我的频道的名字；再打开是同一份', async () => {
+    const t = await withSide()
+    expect(t.store.channels.get(t.side)).toMatchObject({ name: '更新日志', sideOf: 'tc_1', memberIds: [SELF_ID, t.a] })
+    expect(t.c.state().channels.find(x => x.id === t.side)).toMatchObject({
+      scope: 'local',
+      sideOf: 'tc_1',
+      sideMirror: true,
+    })
+    expect((await t.c.side('tc_1')).channelId).toBe(t.side)
+    await expect(t.c.create({ name: '更新日志' })).resolves.toBeTruthy()
+    await expect(t.c.share(t.side, { teamId: 'tm_1', policies: {} })).rejects.toThrow('已经挂在一个团队频道下面了')
+    await expect(t.c.side('不存在')).rejects.toThrow('频道不存在')
+  })
+
+  it('观察者没有这一页', async () => {
+    const t = await open()
+    t.cloud.role = 'observer'
+    await t.online()
+    await expect(t.c.side('tc_1')).rejects.toThrow('观察者没有「我的协作」')
+  })
+
+  it('结果发到团队频道：登记了的成员以它的名义发，没登记的以我的名义发并写上名字；关掉后不发', async () => {
+    const t = await withSide()
+    await t.c.post(t.side, { text: '@前端助手 写更新日志', clientId: 'k1' })
+    await until(() => sent.length === 1)
+    complete(t.c, 's1', sent[0].clientMessageId, '日志写好了')
+    await until(() => cloudTexts(t).length === 1)
+    expect(cloudTexts(t)).toEqual([['前端助手', '日志写好了']])
+    // 团队频道里没有这张任务卡：卡只在自己这边
+    expect((t.cloud.messages.get('tc_1') ?? []).some(m => m.kind === 'task')).toBe(false)
+
+    await t.c.addMember(t.side, t.b)
+    await t.c.post(t.side, { text: '@审查员 看一眼', clientId: 'k2' })
+    await until(() => sent.length === 2)
+    complete(t.c, 's2', sent[1].clientMessageId, '没问题')
+    await until(() => cloudTexts(t).length === 2)
+    expect(cloudTexts(t)[1]).toEqual(['我', '**审查员**\n\n没问题'])
+    expect(t.cloud.calls.filter(x => x.method === 'POST' && x.path.endsWith('/messages')).at(-1)?.body).toMatchObject({
+      format: 'markdown',
+    })
+
+    await t.c.update(t.side, { sideMirror: false })
+    expect(t.c.state().channels.find(x => x.id === t.side)?.sideMirror).toBe(false)
+    await t.c.post(t.side, { text: '@前端助手 再改改', clientId: 'k3' })
+    await until(() => sent.length === 3)
+    complete(t.c, 's3', sent[2].clientMessageId, '改好了')
+    await new Promise(r => setTimeout(r, 30))
+    expect(cloudTexts(t)).toHaveLength(2)
+  })
+
+  it('流程：开始时列出步骤，每一步的结果照发，完成时说一句', async () => {
+    const t = await withSide()
+    const { messageId } = await t.c.flowAction(t.side, {
+      type: 'create',
+      title: '发版',
+      steps: [{ id: 's1', title: '写日志', memberId: t.a, deps: [], kind: 'work' }],
+    })
+    expect(cloudTexts(t)).toEqual([])
+    await t.c.flowAction(t.side, { type: 'start', messageId })
+    await until(() => sent.length === 1)
+    t.c.toolDone('s1', { summary: '日志写好了' })
+    complete(t.c, 's1', sent[0].clientMessageId, '日志写好了')
+    await until(() => cloudTexts(t).length === 3)
+    expect(cloudTexts(t)).toEqual([
+      ['我', '开始流程「发版」（1 步）：\n1. 写日志（前端助手）'],
+      ['前端助手', '日志写好了'],
+      ['我', '流程「发版」完成了。'],
+    ])
+  })
+
+  it('团队频道改回只有我：这一页变回普通的只有我的频道，名字不和留下的记录撞', async () => {
+    const t = await withSide()
+    const { channelId: kept } = await t.c.unshare('tc_1')
+    const side = t.store.channels.get(t.side)!
+    expect(side.sideOf ?? null).toBeNull()
+    expect(t.c.state().channels.find(x => x.id === t.side)?.sideOf).toBeUndefined()
+    expect(side.name).not.toBe(t.store.channels.get(kept)!.name)
   })
 })

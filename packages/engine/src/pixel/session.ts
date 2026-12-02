@@ -1,23 +1,32 @@
 // 像素星空会话：一个会话一个 `pixelsky --mode rpc` 子进程（docs/own-cli.md §4.1）
-import { existsSync } from 'node:fs'
-import { delimiter } from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { existsSync, mkdirSync, rmSync } from 'node:fs'
+import { delimiter, dirname } from 'node:path'
 import type {
   ApprovalDecision,
   ApprovalRequest,
+  ContextDiagnostic,
   Effort,
+  GoalAction,
   ImageAttachment,
+  InterruptOptions,
   Item,
   McpOp,
   McpOpResult,
   PermissionMode,
   SessionFlags,
+  SessionGoal,
   SessionSettings,
   SkillCommand,
   TurnOutcome,
 } from '@pixelsky/protocol'
 import {
   EMPTY_FLAGS,
+  GOAL_NO_ENGINE,
+  GOAL_NO_PROCESS,
+  codedError,
   looksVisual,
+  parseGoalCommand,
   viaGateway,
   pixelSpeedCapability,
   pixelSpeedOf,
@@ -28,6 +37,9 @@ import {
 import { QUICK_CLOSE_MS, type CloseOptions, type EngineSession, type Launcher, type SessionContext } from '../adapter'
 import type { ChatSeed } from '../chat-log'
 import { McpReporter, pixelMcpServers } from '../mcp'
+import { NATIVE_TEXT } from '../native/text'
+import { describeError, logger } from '../log'
+import { queueSettings } from '../queue'
 import { crashReason } from '../exec'
 import { reviewOrAsk } from '../approval-review'
 import { effortOfLevel, effortsFromLevels, findModel, modelEfforts, piThinkingLevel } from './catalog'
@@ -35,6 +47,7 @@ import { pixelWindow } from './context-window'
 import {
   APPROVAL_CONTEXT_STATUS,
   SUBAGENT_ENTRY,
+  SUBAGENT_TOOL,
   entries,
   runsFromSession,
   subagentTotals,
@@ -43,8 +56,14 @@ import {
   type SubagentApproval,
 } from './agents'
 import { PixelProcess, array, object, string, type Message, type PixelResponse } from './process'
+import { ompRunsFromSession } from '../omp/agents'
+import { ompDropGoal, ompForkFile, ompHasGoal } from '../omp/branch'
+import { OMP_CONTEXT_COMMAND, ompContext, ompNoContext } from '../omp/context'
+import { ompGoal, ompOutput, sameGoal } from '../omp/goal'
+import { ompCwd } from '../omp/native'
+import { OMP_TURN_COMMAND } from '../omp/turn-ext'
+import { OmpBtw } from '../omp/btw'
 import {
-  APPROVAL_OPTIONS,
   EXIT_PLAN_TOOL,
   PLAN_OPTIONS,
   PixelTranslator,
@@ -56,6 +75,9 @@ import {
   toolItem,
   toolNameFromTitle,
 } from './translate'
+import type { Totals } from './translate'
+
+const log = logger('engine.omp')
 
 /** 批准扩展里运行中切换权限模式的命令（packages/cli/src/extensions/approval.ts 的 MODE_COMMAND） */
 const MODE_COMMAND = 'pixelsky-mode'
@@ -70,7 +92,7 @@ const MCP_OP_TIMEOUT_MS = 95_000
 /** 命令末尾带上的请求号，命令行原样放回结果里（packages/cli/src/extensions/mcp.ts） */
 const MCP_REQ_FLAG = '--req='
 /** 适配器自己用的扩展命令，不进斜杠菜单（用户自己装的扩展命令照常列出） */
-const INTERNAL_COMMANDS = new Set([MODE_COMMAND, MCP_COMMAND, SPEED_COMMAND])
+const INTERNAL_COMMANDS = new Set([MODE_COMMAND, MCP_COMMAND, SPEED_COMMAND, OMP_TURN_COMMAND])
 /**
  * 发出提示后等 Pi 开始处理（prompt 的回应）最多等多久没动静。Pi 回应前要做发送前的准备，可能先压缩一次上下文
  * （整段对话做一次总结请求）：压缩中、等审批时不算没动静，收到别的事件也重新计时
@@ -97,6 +119,9 @@ export function mcpWaiterFor<W extends Omit<McpWaiter, 'resolve'>>(
   if (req) return waiters.find(w => w.req === req)
   return waiters.find(w => w.op === op && w.name === name) ?? waiters[0]
 }
+
+/** 停主智能体时最多花多久停它的子智能体 */
+const STOP_AGENTS_MS = 5_000
 
 /** 我们的权限模式 → 批准扩展的 --permission-mode */
 export const PIXEL_MODES: Record<PermissionMode, string> = {
@@ -137,6 +162,63 @@ export interface PixelLaunchOptions {
   autoCompactPct?: number | null
   /** 测试用：等 Pi 开始处理一条提示最多多久没动静（默认 PROMPT_START_MS） */
   promptStartMs?: number
+  /**
+   * oh-my-pi（docs/omp-engine.md）：协议大体同 Pi，几处不同——先协商第 2 版协议、命令表叫 get_available_commands、
+   * 一轮以 prompt_result 结束、确认选项是它自己的英文、换权限档要重启进程、没有我们的 MCP / 速度扩展命令
+   */
+  flavor?: 'omp'
+  /** 启动参数和环境（omp 用自己的 ompLaunch）；不给用 pixelLaunch */
+  launch?: typeof pixelLaunch
+  /** omp 经网关时 -e 加载的扩展文件（omp/gateway-ext.ts 写出来的） */
+  extensionFile?: string
+  /** omp 的计划扩展文件（omp/plan-ext.ts），权限档是计划时加载 */
+  planFile?: string
+  /** omp 记每一轮位置的扩展（omp/turn-ext.ts） */
+  turnFile?: () => string
+  /** omp 注册应用自己的工具的扩展（omp/tools-ext.ts） */
+  toolsFile?: () => string
+  /** omp 的插件目录：桌面端管理的 MCP、技能（omp/plugin-dir.ts）；没有要给的返回 null */
+  pluginDir?: (ext: import('@pixelsky/protocol').ExtensionLaunch) => { dir: string; remove: () => void } | null
+  /** omp 这一档用的 --approval-mode（omp/launch.ts ompApproval）：批准计划后看要不要换进程 */
+  approvalMode?: (mode: PermissionMode) => string
+  /** omp 按会话开关（显示思考、Ultracode）写出的 --config 叠加设置（omp/overlay.ts），返回文件路径；isolated 时停掉用户级的 MCP 等来源 */
+  configFile?: (settings: Pick<SessionSettings, 'thinkingSummaries' | 'ultracode'>, isolated: boolean) => string
+}
+
+/** omp 这几项改了要换进程（--approval-mode、--config 叠加设置都只在启动时读），这一轮结束后生效 */
+export function ompRestarts(before: SessionSettings, patch: Partial<SessionSettings>): boolean {
+  if (
+    (['permissionMode', 'thinkingSummaries', 'ultracode'] as const).some(
+      key => patch[key] !== undefined && patch[key] !== before[key],
+    )
+  )
+    return true
+  // 计划中改了「批准后回到哪一档」：进程的 --approval-mode 和要报的档都按它定
+  const mode = patch.permissionMode ?? before.permissionMode
+  return mode === 'plan' && patch.planReturn !== undefined && patch.planReturn !== before.planReturn
+}
+
+/**
+ * omp 一个能用的模型都没有（没登录、没设 Key）时一启动就退出，标准错误里是一整段说明（19.1.0 实测）；
+ * crashReason 只留最后几行会丢掉原因，换成一句照着做的话。不是这种情况返回 null
+ */
+export function ompStartupHint(stderr: string): string | null {
+  return stderr.includes('No default model selected')
+    ? 'oh-my-pi 还没有能用的模型：在终端里运行 omp，用 /login 登录或设置 API Key；也可以在模型菜单里改用平台线路'
+    : null
+}
+
+/** omp 把会话改存到新文件时的提示（中文原文，英文界面按 ompMessages.ts 翻） */
+export const OMP_SESSION_MOVED =
+  '这个会话的文件被别的程序占用或改过（比如终端里的 omp），之后的内容存到新的会话文件，对话照常继续'
+
+/** omp 的 Fast 档关不掉时这一轮不发（中文原文，英文界面按 ompMessages.ts 翻） */
+export const OMP_FAST_STUCK = 'oh-my-pi 的 Fast 档关不掉，为免按 Fast 加价扣费，这条消息没有发出'
+
+/** omp 第 2 版协议才把超过 1 MiB 的消息拆块发（第 1 版直接报错丢掉），模型表、长历史都可能超 */
+export async function negotiateOmp(proc: PixelProcess): Promise<void> {
+  // 旧版只会第 1 版：报错照第 1 版用
+  await proc.request('negotiate_protocol', { protocolVersion: 2 }).catch(() => {})
 }
 
 /** 网关 / 自定义地址的模型配置交给命令行的网关扩展（PROVIDERS_ENV、INFERRED_ENV）；会话进程和旁聊共用 */
@@ -256,6 +338,22 @@ interface ActiveTurn {
   promptSent: boolean
   /** 提示一直没开始、已经让 Pi 停下：之后的 agent_settled（aborted）按失败结束，带上这个原因 */
   failure?: string
+  /** omp：prompt_result 到了但会话还没安定（sessionSettled 为假），等 session_settled 再按这个结果结束 */
+  result?: Message
+  /** omp：用户按了停止。主智能体只是在等子智能体时，omp 照样报完成（实测），要按中断记 */
+  stopped?: boolean
+  /** omp 自己跑的（目标接着做）：没有 prompt_result，到会话安定或下一次接着做时结束 */
+  own?: boolean
+  /** own 的一轮不是用户发的消息开的：宿主这时派发来的消息可以接管它（send） */
+  auto?: boolean
+  /** auto 的一轮已经告诉宿主了（turn_started） */
+  announced?: boolean
+  /** 用户的消息接管了 omp 自己开的一轮，还没送进去 */
+  taken?: boolean
+  /** omp 开始跑了（agent_start） */
+  began?: boolean
+  /** 这一轮里目标已经接着做过一次：再来一次算下一轮 */
+  continued?: boolean
 }
 
 /** Pi 取消等着的重试时报的 finalError（用户停止、超过重试次数设置时）：不是请求错误 */
@@ -271,7 +369,7 @@ export function pixelLaunch(
   permissionMode: PermissionMode,
   ext: import('@pixelsky/protocol').ExtensionLaunch | undefined,
   options: PixelLaunchOptions,
-): { args: string[]; env: NodeJS.ProcessEnv } {
+): { args: string[]; env: NodeJS.ProcessEnv; cleanup?: () => void } {
   const env: NodeJS.ProcessEnv = { ...base, ...ext?.env }
   const args = ['--permission-mode', PIXEL_MODES[permissionMode] ?? 'default']
   if (ext?.pathDirs.length) {
@@ -316,6 +414,8 @@ export class PixelSession implements EngineSession {
   private speedApplied: PixelSpeed = 'off'
   private speedSeq = 0
   private settingsRevision = 0
+  /** 发出去还没应答的 /pixelsky-mode 有几次：命令行先报状态、再应答，这期间报的都是自己切换的回声或更早的 */
+  private modeChanges = 0
   private speedQueue: Promise<void> = Promise.resolve()
   /** 自己在改模型 / 强度（期间 Pi 报的 thinking_level_changed 是中间状态，不当作被夹紧） */
   private syncing = 0
@@ -344,6 +444,42 @@ export class PixelSession implements EngineSession {
   /** 等命令行回传的 MCP 操作；按请求号对号（几个操作可以同时在跑，完成顺序和发出顺序不一定一样） */
   private mcpWaiters: McpWaiter[] = []
   private mcpSeq = 0
+  /** oh-my-pi（docs/omp-engine.md） */
+  private readonly omp: boolean
+  /** omp 换了权限档、当时有一轮在跑：这一轮结束后关掉进程，下一轮按新档重启（续接同一会话） */
+  private modeRestart = false
+  /** omp 进程启动时的 --approval-mode */
+  private launchedApproval: string | null = null
+  /** omp 的计划卡还没挂上 exit_plan_mode 条目（等它的 tool_execution_start） */
+  private planUnlinked: string | null = null
+  /** omp 的旁聊（btw，OmpAdapter.sideQuestion 找到活着的会话对象时在这里问） */
+  private readonly btw = new OmpBtw()
+  /** omp 正在核对会话文件换没换（syncFile） */
+  private fileSync: Promise<void> = Promise.resolve()
+  /** 这个进程里有记轮次位置的命令（用户的参数可能关掉了扩展） */
+  private turnCommand = false
+  /** 这次启动给分叉复制的会话文件；启动完就清空 */
+  private forkCopy = ''
+  /** 发出去还没做完的轮次标记：命令 id → 做完 */
+  private readonly marking = new Map<string, () => void>()
+  /** 正在关的旧 omp 进程（recycle）：关掉之前会话文件的租约还在它手里 */
+  private closing: Promise<void> = Promise.resolve()
+  /** 已经提示过的会话文件通知（omp 会重放） */
+  private movedNotice = ''
+  /** omp 的目标（docs/omp-engine.md §13.1）；没有为 null */
+  private goalState: SessionGoal | null = null
+  /** 这个 omp 进程有没有自带的 /context（没有的话发过去会进模型，花钱） */
+  private contextBuiltin = false
+  /** 正在取上下文明细；发出去到应答之间收到的内置命令输出先放 contextOutputs */
+  private contextRead: Promise<ContextDiagnostic | null> | null = null
+  private contextOutputs: string[] | null = null
+  /** 有没有目标接口；null 是还没问过 */
+  private goalSupported: boolean | null = null
+  private goalSeq = 0
+  /** 已经提醒过目标会一直用平台额度 */
+  private goalWarned = false
+  /** omp 各模型（provider/id）能不能开 Fast：试开一次记下来 */
+  private readonly ompFastModels = new Map<string, boolean>()
 
   constructor(
     private readonly launcher: Launcher,
@@ -352,6 +488,7 @@ export class PixelSession implements EngineSession {
     private readonly options: PixelLaunchOptions = {},
   ) {
     this.settings = { ...ctx.record() }
+    this.omp = options.flavor === 'omp'
     this.gateway = viaGateway(ctx.record())
     this.launchModel = ctx.record().model
     this.mcpReporter = new McpReporter(e => ctx.emit(e), ['reconnect', 'toggle', 'login'])
@@ -363,6 +500,7 @@ export class PixelSession implements EngineSession {
         return typeof w === 'number' && w > 0 ? w : null
       },
       model: () => string(this.modelInfo.id) || null,
+      ...(this.omp ? { sessionFile: () => this.ctx.record().engineSessionId ?? null } : {}),
     })
   }
 
@@ -391,24 +529,51 @@ export class PixelSession implements EngineSession {
   }
 
   private async connect(): Promise<void> {
+    // 等上一个进程核对完会话文件并退出：不然接的是旧文件，或租约还没放、又被改存到新文件
+    if (this.omp) {
+      await this.fileSync
+      await this.closing
+      if (this.closed) throw new Error('Pixel session is closed')
+    }
     const record = this.ctx.record()
-    const launch = pixelLaunch(this.env, record, this.settings.permissionMode, this.ctx.extensions, this.options)
+    const cwd = this.omp ? await ompCwd(record.engineSessionId, record.cwd) : record.cwd
+    if (this.closed) throw new Error('Pixel session is closed')
+    const launch = (this.options.launch ?? pixelLaunch)(
+      this.env,
+      record,
+      this.settings.permissionMode,
+      this.ctx.extensions,
+      this.options,
+    )
     const environment = launch.env,
       args = ['--mode', 'rpc', ...launch.args]
-    const proc = new PixelProcess(this.launcher, args, record.cwd, environment, {
+    // 会话里有过目标：启动时就打开这个文件，进行中的目标读回来是暂停的；switch_session 切过去的话，
+    // omp 不等用户发消息就接着做（实测）
+    if (this.omp && record.engineSessionId && ompHasGoal(record.engineSessionId))
+      args.push('--session', record.engineSessionId)
+    if (this.omp) this.launchedApproval = args[args.indexOf('--approval-mode') + 1] ?? null
+    // 命令 id 每个进程从头数：上个进程没等到的标记不能吞掉这个进程的结束
+    this.marking.clear()
+    const proc = new PixelProcess(this.launcher, args, cwd, environment, {
       event: event => this.event(event),
       exit: (_code, tail) => {
+        launch.cleanup?.()
         if (this.proc !== proc) return
         this.ready = false
+        this.btw.abort('oh-my-pi 进程退出了，旁聊没有答完')
+        if (this.omp) this.translator.stopOmpAgents()
+        this.setGoal(null, false)
         this.rejectApprovals()
         this.mcpReporter.stale()
         for (const w of this.mcpWaiters.splice(0)) w.resolve({ error: '引擎进程已退出' })
         // 界面只显示「Error: …」那句，不显示 Node 印出来的压缩源码和调用栈（完整的 stderr 在进程日志里）
-        if (!this.closed && this.active) this.finish('failed', crashReason(tail) || 'Pixel process exited')
+        if (!this.closed && this.active)
+          this.finish('failed', (this.omp && ompStartupHint(tail)) || crashReason(tail) || 'Pixel process exited')
       },
     })
     this.proc = proc
     try {
+      if (this.omp) await negotiateOmp(proc)
       let state = object((await proc.request('get_state')).data)
       // 续接：引擎会话 id 是会话文件路径
       const resume = record.engineSessionId
@@ -428,6 +593,7 @@ export class PixelSession implements EngineSession {
         // 接不上：这一轮发送前再处理（run），要看这条消息是不是斜杠命令、宿主带没带上之前的聊天
         if (!resumed) this.resumeFailure = { exists, reason: reason || `会话文件不在了：${resume}` }
       }
+      const branch = this.omp ? await this.ompBranch(proc, record, cwd, string(state.sessionFile)) : null
       this.models = array((await proc.request('get_available_models')).data.models).map(object)
       this.syncing++
       try {
@@ -443,6 +609,7 @@ export class PixelSession implements EngineSession {
         this.syncing--
       }
       this.appliedModel = record.model
+      if (this.omp) await this.ompFastOff(proc)
       // 重试次数不用 set_auto_retry：它会写进用户自己的 ~/.pixelsky-cli/agent/settings.json，终端里也跟着不重试了；
       // 改成超过次数时 abort_retry（event 里的 auto_retry_start）
       state = object((await proc.request('get_state')).data)
@@ -451,7 +618,10 @@ export class PixelSession implements EngineSession {
       this.ctx.setEngineSessionId(string(state.sessionFile) || string(state.sessionId))
       // 以前的子智能体：之后的 runs 事件是整份替换，要带上它们
       // 只要子智能体的条目：主会话文件可能有几百 MB，其余的行不解析
-      const saved = entries(string(state.sessionFile), SUBAGENT_ENTRY)
+      const saved = this.omp ? [] : entries(string(state.sessionFile), SUBAGENT_ENTRY)
+      if (this.omp) this.translator.seedOmpRuns(ompRunsFromSession(string(state.sessionFile), branch))
+      // 换了分支：显示着的可能有回退掉的、或者（分叉）还没有
+      if (branch) this.translator.emitRuns()
       this.translator.seedRuns(
         runsFromSession(string(state.sessionFile), saved).map(({ sessionFile: _, ...run }) => run),
       )
@@ -462,7 +632,7 @@ export class PixelSession implements EngineSession {
       )
       const tokens = object(stats.tokens)
       // Pi 的统计只有主进程自己的请求，子智能体（子进程）的用量从会话文件里的记录补上
-      const agents = subagentTotals(saved)
+      const agents = this.omp ? this.translator.ompAgentTotals : subagentTotals(saved)
       this.translator.totals = {
         input: (Number(tokens.input) || 0) + agents.input,
         output: (Number(tokens.output) || 0) + agents.output,
@@ -478,24 +648,239 @@ export class PixelSession implements EngineSession {
         compactAvailable: true,
         contextAvailable: false,
         steerAvailable: true,
-        fastAvailable: false,
+        fastAvailable: this.omp ? null : false,
         fastState: 'off',
-        fastBlocked: 'pixel_speed_old_cli',
-        ultracodeAvailable: false,
+        fastBlocked: this.omp ? null : 'pixel_speed_old_cli',
+        ultracodeAvailable: this.omp ? this.ompUltracode(state) : false,
       }
       this.emitFlags()
+      if (this.omp) await this.readGoal(proc, !!branch)
       await this.emitCommands(proc)
+      // 回退只移动了内存里的位置，在树上落一条才留得住（重新打开从最后一条接着）
+      if (branch) await this.markTurn(proc, '')
+      if (this.omp && record.pendingRewind) this.ctx.clearPendingRewind?.()
+      if (this.omp && record.pendingFork) this.ctx.clearPendingFork?.()
       this.ready = true
+      this.forkCopy = ''
+      this.refreshContext()
     } catch (error) {
       this.proc = null
       await proc.close()
+      this.dropForkCopy()
       throw error
     }
   }
 
+  /** 切终端前落实回退 / 分叉：起一次进程，不发消息 */
+  async warm(): Promise<void> {
+    await this.open()
+    if (!this.resumeFailure) return
+    // 没接上：下一条消息带交接
+    const { reason } = this.resumeFailure
+    this.resumeFailure = null
+    this.ctx.forgetSeen?.()
+    throw new Error(reason)
+  }
+
+  /**
+   * omp：落实还没做的回退 / 分叉（omp/branch.ts），返回移到的位置。做不成就改用新会话（发送前带上交接，recoverLost），
+   * 不能带着没截断的上下文继续
+   */
+  private async ompBranch(
+    proc: PixelProcess,
+    record: SessionRecord,
+    cwd: string,
+    ownFile: string,
+  ): Promise<string | null> {
+    const fork = record.engineSessionId ? null : record.pendingFork
+    // 上次启动已经换到副本、后面失败了：engineSessionId 有了，位置还要再移一次
+    let at = record.pendingRewind ?? record.pendingFork?.at
+    if (!at || this.resumeFailure) return null
+    try {
+      if (fork) {
+        // 自己的会话文件所在的文件夹就是 omp 给这个工作目录的；新会话还没写盘，文件夹可能也没有
+        mkdirSync(dirname(ownFile), { recursive: true })
+        const copy = (this.forkCopy = ompForkFile(fork.from, dirname(ownFile), cwd))
+        // 来源的目标不带过去：切过去会马上接着做，变成两个会话同时做同一个目标
+        at = ompDropGoal(copy, at)
+        if (object((await proc.request('switch_session', { sessionPath: copy })).data).cancelled === true)
+          throw new Error('切换会话被取消了')
+      }
+      if (object((await proc.request('navigate_tree', { entryId: at })).data).cancelled === true)
+        throw new Error('移动位置被取消了')
+      return at
+    } catch (error) {
+      if (!proc.alive) throw error
+      this.resumeFailure = { exists: true, reason: (error as Error).message }
+      await proc.request('new_session')
+      this.dropForkCopy()
+      return null
+    }
+  }
+
+  /** 分叉没做成：复制出来的会话文件删掉，不留在用户的会话列表里 */
+  private dropForkCopy(): void {
+    const copy = this.forkCopy
+    this.forkCopy = ''
+    // 已经记成这个会话的文件：留着，下次接着用
+    if (!copy || this.ctx.record().engineSessionId === copy) return
+    try {
+      rmSync(copy, { force: true })
+      rmSync(copy.replace(/\.jsonl$/, ''), { recursive: true, force: true })
+    } catch {
+      // 还被占着：留一份没用的副本
+    }
+  }
+
+  /** omp：在会话树上记一条轮次标记（omp/turn-ext.ts）。命令做完会另报一条 prompt_result，按 id 认，不算这一轮的 */
+  private async markTurn(proc: PixelProcess, userItemId: string): Promise<void> {
+    if (!this.turnCommand) return
+    const limit = this.options.promptStartMs ?? PROMPT_START_MS
+    let timer: NodeJS.Timeout | undefined
+    const request = proc.request('prompt', { message: `/${OMP_TURN_COMMAND} ${userItemId}` }, limit)
+    const id = proc.lastId
+    const done = new Promise<void>((resolve, reject) => {
+      this.marking.set(id, resolve)
+      timer = setTimeout(() => reject(new Error(`oh-my-pi ${Math.round(limit / 1000)} 秒没有回应`)), limit)
+      void proc.exitPromise.then(() => reject(new Error('oh-my-pi 进程退出了')))
+    })
+    try {
+      await Promise.all([request, done])
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  /**
+   * omp 的旁聊：进程没在跑就先起（续接同一会话），再用 btw 问。omp 把旁聊的用量算进会话统计，但不发主轮的用量事件：
+   * 问前问后各取一次统计，扣掉这期间主轮自己记的，剩下的加进累计（不然下次重连用统计当基线时数字会跳）
+   */
+  get isClosed(): boolean {
+    return this.closed
+  }
+
+  async ompSide(prompt: string, signal: AbortSignal): Promise<string> {
+    if (!this.omp) throw new Error('当前引擎暂不支持旁聊')
+    if (this.closed) throw new Error('会话已关闭')
+    await this.open()
+    // 进程是为这次旁聊新起的、没接上原来的会话：问了也是空的上下文
+    if (this.resumeFailure) throw new Error('没能接上原来的 oh-my-pi 会话，先在主对话里发一条消息')
+    const proc = this.proc
+    if (!proc?.alive) throw new Error('oh-my-pi 没有在运行')
+    const stats = async (): Promise<Totals | null> => {
+      try {
+        const data = (await proc.request('get_session_stats')).data
+        const t = object(data.tokens)
+        return {
+          input: Number(t.input) || 0,
+          output: Number(t.output) || 0,
+          cacheRead: Number(t.cacheRead) || 0,
+          cacheWrite: Number(t.cacheWrite) || 0,
+          cost: Number(data.cost) || 0,
+        }
+      } catch {
+        return null
+      }
+    }
+    const before = await stats(),
+      mainBefore = { ...this.translator.totals },
+      agentsBefore = { ...this.translator.ompAgentTotals }
+    const answer = await this.btw.ask(proc, prompt, signal)
+    const after = before && this.proc === proc ? await stats() : null
+    if (before && after) {
+      const totals = this.translator.totals
+      let added = false
+      for (const key of ['input', 'output', 'cacheRead', 'cacheWrite', 'cost'] as const) {
+        // 统计里没有子智能体的：累计里它们这期间加的不能当成主轮的扣掉
+        const agents = this.translator.ompAgentTotals[key] - agentsBefore[key]
+        const extra = after[key] - before[key] - (totals[key] - mainBefore[key] - agents)
+        if (extra > 0) {
+          totals[key] += extra
+          added = true
+        }
+      }
+      if (added) this.translator.emitUsage()
+    }
+    return answer
+  }
+
+  /**
+   * omp 的 Fast（docs/omp-engine.md §11.3）：set_fast_mode，以 get_state.fastModeActive 为准。能不能开按 omp 自己的规则
+   * （OpenAI 家族的模型、用户自己的 anthropic / openai 账号；平台 Messages 线路上的 Claude「开」了也不生效），
+   * 每个模型先试开一次记下来。开不了的退回关并提示；没有 Ultrafast
+   */
+  private async ompSpeed(proc: PixelProcess): Promise<void> {
+    const wanted = pixelSpeedOf(this.settings) !== 'off'
+    const modelInfo = this.modelInfo
+    const key = `${string(modelInfo.provider)}/${string(modelInfo.id)}`
+    let available = this.ompFastModels.get(key)
+    // 只在要开时试：试开那一下，后台还在跑的子智能体发出的请求可能按 Fast 走
+    if (available === undefined && wanted) {
+      const probe = await proc.request('set_fast_mode', { enabled: true }).catch(() => null)
+      available = object(probe?.data).active === true
+      this.ompFastModels.set(key, available)
+    }
+    const enable = wanted && available === true
+    await proc.request('set_fast_mode', { enabled: enable }).catch(() => {})
+    const active = object((await proc.request('get_state')).data).fastModeActive === true
+    // 要关却关不掉：不能带着 Fast 档发（§11.1）
+    if (active && !enable) {
+      proc.kill()
+      throw new Error(OMP_FAST_STUCK)
+    }
+    if (enable && !active) this.ompFastModels.set(key, (available = false))
+    // 没试过（一直关着）：不知道能不能开，开关照常可点
+    const known = available ?? null
+    this.speedApplied = active ? 'fast' : 'off'
+    this.flags = {
+      ...this.flags,
+      fastAvailable: known,
+      fastBlocked: known === false ? 'omp_fast_unavailable' : 'omp_fast_cost',
+      fastState: active ? 'on' : 'off',
+    }
+    // 用户在 await 期间又改了：不能拿旧决定覆盖新选择
+    if (wanted && !active && this.modelInfo === modelInfo && pixelSpeedOf(this.settings) !== 'off') {
+      this.settings = { ...this.settings, fast: false, ultrafast: false }
+      this.ctx.setFast(false)
+      this.ctx.setUltrafast?.(false)
+      this.translator.notice('warn', 'oh-my-pi 的这个模型不支持 Fast，已关闭')
+    }
+    this.emitFlags()
+  }
+
+  /** Ultracode 要 task 工具：用户用 --tools / --no-tools 关掉了就开不了，已开着的关掉并提示（同 Claude 不支持时） */
+  private ompUltracode(state: Message): boolean {
+    const available = array(state.dumpTools).some(t => string(object(t).name) === 'task')
+    if (!available && this.settings.ultracode) {
+      this.settings = { ...this.settings, ultracode: false }
+      this.ctx.setUltracode(false)
+      this.translator.notice('warn', 'oh-my-pi 没有 task 工具（启动参数关掉了），Ultracode 已关闭')
+    }
+    return available
+  }
+
+  /**
+   * omp 的服务档位以我们的开关为准（打开进程、换模型后先关，每轮发送前 ompSpeed 再按开关设）：用户自己配置里的 tier.openai: priority、
+   * 在 omp 终端里对这个会话用过的 /fast（记在会话文件里，续接时恢复）都会让请求悄悄带 service_tier: "priority"，
+   * 平台按 Fast 加价扣费，界面却显示没开（实测，docs/omp-engine.md §11）。set_fast_mode 只改这个会话、不写配置；
+   * 没有档位的模型它会报错，以 get_state.fastModeActive 为准，关不掉就不发这一轮
+   */
+  private async ompFastOff(proc: PixelProcess): Promise<void> {
+    await proc.request('set_fast_mode', { enabled: false }).catch(() => {})
+    const state = object((await proc.request('get_state')).data)
+    if (state.fastModeActive !== true) return
+    // 运行中换模型时也可能走到这里：结束进程，下一条消息重新连接时会再检查，不能带着 Fast 档留着
+    proc.kill()
+    throw new Error(OMP_FAST_STUCK)
+  }
+
   private async emitCommands(proc: PixelProcess): Promise<void> {
-    const found = await proc.request('get_commands').catch(() => ({ command: 'get_commands', data: {} as Message }))
+    const name = this.omp ? 'get_available_commands' : 'get_commands'
+    const found = await proc.request(name).catch(() => ({ command: name, data: {} as Message }))
     this.speedSupported = array(found.data.commands).some(c => object(c).name === SPEED_COMMAND)
+    this.turnCommand = this.omp && array(found.data.commands).some(c => object(c).name === OMP_TURN_COMMAND)
+    this.contextBuiltin =
+      this.omp && array(found.data.commands).some(c => object(c).name === 'context' && object(c).source === 'builtin')
     const commands: SkillCommand[] = [
       {
         name: 'compact',
@@ -505,15 +890,28 @@ export class PixelSession implements EngineSession {
         invocation: 'slash',
       },
     ]
+    if (this.goalSupported)
+      commands.push({
+        name: 'goal',
+        description: 'Set a goal oh-my-pi keeps working toward (/goal pause · resume · clear)',
+        source: 'engine',
+        builtin: true,
+        invocation: 'slash',
+      })
+    const own = new Set(commands.map(c => c.name))
     for (const raw of array(found.data.commands)) {
       const c = object(raw)
       const name = string(c.name)
+      // omp 自己也列 /compact：只留一条
+      if (own.has(name)) continue
       // 适配器自己用的扩展命令（切换权限模式、连接器操作）不列；用户自己装的扩展命令、技能和提示词模板照常给用户
       if (!name || (c.source === 'extension' && INTERNAL_COMMANDS.has(name))) continue
       commands.push({
         name,
         description: string(c.description),
         source: 'engine',
+        // 这两条我们接过来做（run 里的交接、界面的导出），菜单里用我们的说明
+        ...(this.omp && c.source === 'builtin' && (name === 'handoff' || name === 'export') ? { builtin: true } : {}),
         invocation: c.source === 'skill' ? 'skill' : 'slash',
         ...(string(object(c.sourceInfo).path) ? { path: string(object(c.sourceInfo).path) } : {}),
       })
@@ -572,6 +970,7 @@ export class PixelSession implements EngineSession {
         this.emitFlags()
         return
       }
+      if (this.omp) return this.ompSpeed(proc)
       const wanted = pixelSpeedOf(this.settings)
       const modelInfo = this.modelInfo
       const caps = this.speedSupported ? pixelSpeedCapability(modelInfo) : { fast: false, ultrafast: false }
@@ -622,16 +1021,23 @@ export class PixelSession implements EngineSession {
     _seed?: ChatSeed,
     handoffImages: ImageAttachment[] = [],
   ): void {
-    if (this.active) {
-      this.ctx.emit({ type: 'turn_completed', turnId, outcome: 'failed', error: 'Pixel turn already running' })
-      return
+    let active: ActiveTurn
+    if (this.active?.auto) {
+      // 目标自己接着做的一轮还在跑（宿主派发这条时它刚开始）：这条消息接管它，run() 再送进那一轮（同 Codex）
+      active = this.active
+      Object.assign(active, { id: turnId, auto: false, announced: true, taken: true })
+    } else {
+      if (this.active) {
+        this.ctx.emit({ type: 'turn_completed', turnId, outcome: 'failed', error: 'Pixel turn already running' })
+        return
+      }
+      active = { id: turnId, started: Date.now(), promptSent: false }
+      this.active = active
+      this.asked.clear()
+      this.translator.beginTurn()
     }
-    const active: ActiveTurn = { id: turnId, started: Date.now(), promptSent: false }
-    this.active = active
     this.promptUserSeen = false
     this.guidance.length = 0
-    this.asked.clear()
-    this.translator.beginTurn()
     void this.run(active, text, userItemId, attachments, handoffImages).catch(error => {
       if (this.active === active) this.finish('failed', (error as Error).message)
     })
@@ -663,7 +1069,22 @@ export class PixelSession implements EngineSession {
       )
     const proc = this.proc!
     const compact = /^\/compact(?:\s+([\s\S]*))?$/.exec(text.trim())
+    // omp 的交接（docs/omp-engine.md §13.2）：写一份交接文档代替前面的历史；当提示发的话等不到它做完
+    const handoff = this.omp ? /^\/(?:handoff|compact\s+handoff)(?:\s+([\s\S]*))?$/.exec(text.trim()) : null
+    if (this.omp) {
+      await this.markTurn(proc, userItemId)
+      if (this.active !== active || this.closed) return
+    }
     active.promptSent = true
+    const goal = this.omp ? parseGoalCommand(text) : null
+    if (goal) return this.runGoal(goal, active, userItemId, attachments)
+    // 接管的一轮：从这里起以这条消息的 prompt_result 结束
+    Object.assign(active, { own: false, taken: false })
+    if (this.omp && (handoff ?? compact)) {
+      const instructions = (handoff ?? compact)![1]?.trim()
+      this.ctx.emit({ type: 'input_ack', id: userItemId, state: 'consumed', mode: 'normal' })
+      return this.ompCompact(proc, active, handoff ? 'handoff' : 'compact', instructions)
+    }
     if (compact) {
       // Pi 内置的 /compact 只在终端里有，RPC 里用 compact 命令；没有 agent_settled，回应就是结束
       const instructions = compact[1]?.trim()
@@ -674,14 +1095,48 @@ export class PixelSession implements EngineSession {
     }
     const response = await this.startPrompt(proc, active, {
       message,
+      // 目标正接着做时并进那一轮；空闲时和普通的一样（实测）
+      ...(this.omp ? { streamingBehavior: 'steer' } : {}),
       ...(images.length
         ? { images: images.map(i => ({ type: 'image', data: i.dataBase64, mimeType: i.mediaType })) }
         : {}),
     })
     if (this.active !== active) return
     this.ctx.emit({ type: 'input_ack', id: userItemId, state: 'consumed', mode: 'normal' })
-    // handled：被扩展命令或输入处理器吃掉，不会有这一轮的 agent_settled
-    if (string(response.data.disposition) === 'handled') this.finish('completed', null)
+    if (this.omp) void this.releaseGoal(proc)
+    // handled：被扩展命令或输入处理器吃掉，不会有这一轮的 agent_settled；
+    // omp 的 agentInvoked: false 是在本地做完了（内置斜杠命令等），不会再有 prompt_result
+    if (string(response.data.disposition) === 'handled' || (this.omp && response.data.agentInvoked === false))
+      this.finish('completed', null)
+  }
+
+  /** omp 的压缩、交接：回应就是结束；没成的原因写在压缩条目上 */
+  private async ompCompact(
+    proc: PixelProcess,
+    active: ActiveTurn,
+    type: 'handoff' | 'compact',
+    instructions: string | undefined,
+  ): Promise<void> {
+    try {
+      await proc.request(type, instructions ? { customInstructions: instructions } : {}, 10 * 60_000)
+      const used = await this.contextTokens(proc)
+      if (this.active === active && used !== null) this.translator.compactedTo(used)
+    } catch (error) {
+      if (this.active !== active) return
+      if (active.stopped) return this.finish('interrupted', null)
+      if (!this.translator.compactionShown) throw error
+    }
+    if (this.active === active) this.finish('completed', null)
+  }
+
+  private contextTokens(proc: PixelProcess): Promise<number | null> {
+    return proc.request('get_session_stats', {}, 10_000).then(
+      r => {
+        const used = object(r.data.contextUsage).tokens
+        return typeof used === 'number' ? used : null
+      },
+      () => null,
+    )
   }
 
   /**
@@ -711,7 +1166,7 @@ export class PixelSession implements EngineSession {
     } finally {
       clearTimeout(timer)
     }
-    const reason = `Pixel ${Math.round(limit / 1000)} 秒没有开始处理这条消息，已让它停下`
+    const reason = `${this.omp ? 'oh-my-pi' : 'Pixel'} ${Math.round(limit / 1000)} 秒没有开始处理这条消息，已让它停下`
     // 停下后 Pi 会报 agent_settled（aborted）：按失败结束、带上原因，不当作用户停的（event 里看 active.failure）
     active.failure = reason
     try {
@@ -741,7 +1196,7 @@ export class PixelSession implements EngineSession {
       this.ctx.forgetSeen?.()
       this.translator.notice(
         'warn',
-        '没能接上原来的 Pixel 会话，已改开新会话；下一条消息会把之前的聊天一起带过去',
+        `没能接上原来的 ${this.omp ? 'oh-my-pi' : 'Pixel'} 会话，已改开新会话；下一条消息会把之前的聊天一起带过去`,
         failure.reason,
       )
       return null
@@ -751,7 +1206,7 @@ export class PixelSession implements EngineSession {
     if (!recovered) {
       this.translator.notice(
         'warn',
-        '没能接上原来的 Pixel 会话，已改开新会话（之前的上下文没有带过去）',
+        `没能接上原来的 ${this.omp ? 'oh-my-pi' : 'Pixel'} 会话，已改开新会话（之前的上下文没有带过去）`,
         failure.reason,
       )
       return null
@@ -808,23 +1263,38 @@ export class PixelSession implements EngineSession {
   // ---------------------------------------------------------------------------
 
   private event(raw: Message): void {
+    // 旁聊的帧不算主轮的动静（startPrompt 判断有没有开始处理）
+    if (this.omp && this.btw.event(raw)) return
     const type = string(raw.type)
     this.lastEvent = Date.now()
+    const marked = this.omp && type === 'prompt_result' ? this.marking.get(string(raw.id)) : undefined
+    if (marked) {
+      this.marking.delete(string(raw.id))
+      return marked()
+    }
     if (type === 'extension_ui_request') return this.uiRequest(raw)
+    if (this.omp && type === 'notice' && string(raw.source) === 'session-persistence') this.sessionNotice(raw)
     if (type === 'thinking_level_changed') {
       // 不是我们自己在改（扩展换了强度、Pi 换模型时夹紧了）：记录跟着改成实际用的
       if (this.ready && !this.syncing) this.clamped(effortOfLevel(string(raw.level)))
       return
     }
+    // 主智能体停了、子智能体还在后台跑：进度照样更新（omp 不会因此再让主智能体接着跑，实测）
+    if (this.omp && !this.active && type === 'tool_execution_update' && string(raw.toolName) === SUBAGENT_TOOL)
+      return this.translator.event(raw)
+    if (this.omp && this.ompOwn(type, raw)) return
     if (!this.active) return
-    if (type === 'agent_settled') {
-      if (raw.aborted === true) {
-        // 提示一直没开始、是我们让它停的：按失败结束，说明原因
-        const failure = this.active.failure
-        return failure ? this.finish('failed', failure) : this.finish('interrupted', null)
-      }
-      const error = this.translator.takeError()
-      return error ? this.finish('failed', error) : this.finish('completed', null)
+    if (type === 'agent_settled' && !this.omp) return this.settled(raw.aborted === true, '')
+    if (this.omp && type === 'prompt_result') {
+      // 会话还没安定（还有排着的后续）：等 session_settled
+      if (raw.sessionSettled === false) this.active.result = raw
+      else this.ompSettled(raw)
+      return
+    }
+    if (this.omp && type === 'session_settled') {
+      if (this.active.result) this.ompSettled(this.active.result)
+      else if (this.active.own && !(this.active.taken && !this.active.stopped)) this.settled(false, '')
+      return
     }
     if (type === 'auto_retry_start') {
       const attempt = Number(raw.attempt) || null
@@ -858,6 +1328,330 @@ export class PixelSession implements EngineSession {
     }
     // queue_update 不转成 queue 事件：排队由宿主管理，引导的交付以用户消息为准（userMessage）
     this.translator.event(raw)
+    const proc = this.proc
+    if (this.omp && proc && type === 'auto_compaction_end' && raw.aborted !== true)
+      void this.contextTokens(proc).then(used => {
+        if (used !== null && this.proc === proc) this.translator.compactedTo(used)
+        this.refreshContext()
+      })
+    if (this.planUnlinked && type === 'tool_execution_start' && string(raw.toolName) === EXIT_PLAN_TOOL)
+      this.linkPlanLate()
+  }
+
+  /** omp 自己开的轮次、目标、内置命令的输出；处理完、不用再往下走的返回 true */
+  private ompOwn(type: string, raw: Message): boolean {
+    if (type === 'goal_updated') {
+      const goal = ompGoal(raw.goal)
+      this.setGoal(goal, true)
+      // 做完的目标 omp 那边就没有了
+      if (goal?.status === 'complete') this.setGoal(null, false)
+      return true
+    }
+    if (type === 'command_output') {
+      if (this.contextOutputs) this.contextOutputs.push(string(raw.text))
+      else this.showOutput(string(raw.text))
+      return true
+    }
+    if (!this.ready || this.closed) return false
+    // 安定了目标还在进行：omp 觉得没有进展（没调工具、只重复同样的），不再自己接着做
+    if (type === 'session_settled' && this.goalState?.status === 'active' && this.active?.own && !this.active.stopped)
+      this.goalNotice(NATIVE_TEXT.ompGoalIdle, 'warn')
+    if (type === 'agent_start') {
+      if (!this.active) this.beginAuto()
+      this.active!.began = true
+    } else if (type === 'message_start' && object(raw.message).customType === 'goal-continuation') this.continueGoal()
+    return false
+  }
+
+  private showOutput(text: string): void {
+    const output = ompOutput(text)
+    if (output) this.translator.notice('info', output.text, output.detail)
+  }
+
+  /** 上下文明细（docs/omp-engine.md §15）：omp 自带的 /context，本机算、不进对话，运行中也能取 */
+  async context(): Promise<ContextDiagnostic> {
+    await this.open()
+    const diagnostic = this.proc ? await this.readContext(this.proc) : null
+    if (!diagnostic) throw new Error('oh-my-pi 没有给出上下文明细')
+    return diagnostic
+  }
+
+  /** 连上、一轮结束、压缩、换模型之后自动取；取不到不提示 */
+  private refreshContext(): void {
+    const proc = this.proc
+    if (proc?.alive && this.ready) void this.readContext(proc).catch(() => {})
+  }
+
+  private readContext(proc: PixelProcess): Promise<ContextDiagnostic | null> {
+    if (!this.contextBuiltin) return Promise.resolve(null)
+    this.contextRead ??= this.askContext(proc).finally(() => (this.contextRead = null))
+    return this.contextRead
+  }
+
+  private async askContext(proc: PixelProcess): Promise<ContextDiagnostic | null> {
+    const used = await this.contextTokens(proc)
+    const outputs: string[] = (this.contextOutputs = [])
+    try {
+      // 不限时：前一条消息还在做发送前的准备（压缩）时排在它后面，放弃的话迟到的输出会显示到对话里
+      const reply = await proc.request('prompt', { message: OMP_CONTEXT_COMMAND }, 0)
+      // 输出紧挨在应答之前，最后一条合格的是自己的；别的（用户同时跑的 /usage 等）照常显示
+      const model = string(this.modelInfo.id) || 'oh-my-pi'
+      const parsed = outputs.map(text => ompContext(text, model, used))
+      const own = parsed.findLastIndex(d => d !== null)
+      // 进了模型、认不出格式：这个进程不再取
+      const broken = own < 0 && outputs.length > 0 && !outputs.some(ompNoContext)
+      if (reply.data.agentInvoked === true || broken) this.contextBuiltin = false
+      if (own >= 0 || !broken)
+        outputs.forEach((text, i) => {
+          if (i !== own && !ompNoContext(text)) this.showOutput(text)
+        })
+      if (this.proc !== proc) return null
+      const live = own >= 0
+      if (live || !this.contextBuiltin) {
+        if (!!this.flags.contextLive !== live) {
+          this.flags = { ...this.flags, contextLive: live }
+          this.emitFlags()
+        }
+      }
+      if (live) this.translator.setDiagnostic(parsed[own]!)
+      return live ? parsed[own]! : null
+    } finally {
+      this.contextOutputs = null
+    }
+  }
+
+  /** 目标接着做了一次：用户那一轮、上一次接着做的那一轮到这里结束，另开一轮 */
+  private continueGoal(): void {
+    const active = this.active
+    if (active?.own && !active.taken && !active.continued) {
+      active.continued = true
+      return
+    }
+    if (active) {
+      // 用户的消息还没做完（刚接管、排着等送进去）：不算结束
+      if (active.taken || (!active.own && !active.result)) return
+      if (active.result) this.ompSettled(active.result)
+      else this.settled(false, '')
+    }
+    // 结束时换了进程（权限档、模型变了）：不接着做了
+    if (!this.ready) return
+    // 结束时宿主可能马上派发了排队的消息（send）：那条消息并进这一轮
+    if (!this.active) this.beginAuto()
+    if (this.active) Object.assign(this.active, { began: true, continued: true })
+  }
+
+  /** omp 自己开了一轮：照普通的一轮显示、统计、收尾。晚一个宏任务告诉宿主，让它先派发排队的消息（同 Codex beginAuto） */
+  private beginAuto(): void {
+    const active: ActiveTurn = { id: randomUUID(), started: Date.now(), promptSent: true, own: true, auto: true }
+    this.active = active
+    // 这一轮没有提示：之后的用户消息都是引导
+    this.promptUserSeen = true
+    this.guidance.length = 0
+    this.asked.clear()
+    this.translator.beginTurn()
+    setTimeout(() => this.announce(active), 0)
+  }
+
+  private announce(active: ActiveTurn): void {
+    if (this.active !== active || !active.auto || active.announced) return
+    active.announced = true
+    this.ctx.emit({ type: 'turn_started', turnId: active.id, execution: queueSettings(this.ctx.record()) })
+  }
+
+  // ---------------------------------------------------------------------------
+  // 目标（docs/omp-engine.md §13.1）
+  // ---------------------------------------------------------------------------
+
+  async goal(action: GoalAction): Promise<SessionGoal | null> {
+    if (!this.omp) throw codedError(GOAL_NO_ENGINE)
+    if (this.opening) await this.opening.catch(() => {})
+    const proc = this.proc
+    if (this.closed || !proc?.alive || !this.ready) throw codedError(GOAL_NO_PROCESS)
+    return this.applyGoal(proc, action)
+  }
+
+  private async applyGoal(proc: PixelProcess, action: GoalAction): Promise<SessionGoal | null> {
+    if (this.goalSupported === false) throw new Error(NATIVE_TEXT.ompGoalUnsupported)
+    // 用户自己动了目标：关进程时记下的暂停作废
+    if (action.kind !== 'get' && this.ctx.record().goalHeldAt != null) this.ctx.holdGoal?.(null)
+    const op = async (name: string, extra: Message = {}): Promise<SessionGoal | null> => {
+      const { data } = await proc.request('goal', { op: name, ...extra })
+      this.setGoal(ompGoal(data.goal), false)
+      return this.goalState
+    }
+    if (action.kind === 'get') return op('get')
+    if (action.kind === 'clear') return this.goalState ? op('drop') : null
+    if (action.kind === 'pause') {
+      if (!this.goalState) throw new Error(NATIVE_TEXT.goalNone)
+      return op('pause')
+    }
+    // 计划档是我们自己的扩展，omp 不知道，不会替我们拦
+    if (this.settings.permissionMode === 'plan') throw new Error(NATIVE_TEXT.ompGoalPlan)
+    if (action.kind === 'resume') {
+      if (!this.goalState) throw new Error(NATIVE_TEXT.goalNone)
+      if (this.goalState.status === 'active') return this.goalState
+      return op('resume')
+    }
+    if (this.goalState) await op('drop')
+    const goal = await op('create', { objective: action.objective })
+    if (this.ctx.record().platform && !this.goalWarned) {
+      this.goalWarned = true
+      this.translator.notice('warn', NATIVE_TEXT.ompGoalCost)
+    }
+    return goal
+  }
+
+  /** 打开会话后读一次目标。接上的会话里目标该是暂停的：万一还在进行（换过文件），先停下，等用户发消息 */
+  private async readGoal(proc: PixelProcess, branched: boolean): Promise<void> {
+    // 回退、分叉：之前记下的暂停不作数
+    if (branched && this.ctx.record().goalHeldAt != null) this.ctx.holdGoal?.(null)
+    try {
+      const { data } = await proc.request('goal', { op: 'get' }, 10_000)
+      this.goalSupported = true
+      const goal = ompGoal(data.goal)
+      this.setGoal(goal, false)
+      if (goal?.status !== 'active') return
+      this.holdGoal()
+      await proc.request('abort', {}, 10_000)
+    } catch (error) {
+      this.goalSupported = false
+      log.info('读不到 oh-my-pi 的目标', { error: describeError(error) })
+    }
+  }
+
+  /** 要关进程了、目标还在进行：记下来，下次发消息时接着做（omp 重新打开时目标是暂停的） */
+  private holdGoal(): void {
+    // 记成负数：和 Codex 的分开，换引擎后不会把对方停下的当成自己的
+    if (this.goalState?.status === 'active') this.ctx.holdGoal?.(-Math.max(1, this.goalState.updatedAt))
+  }
+
+  /** 关进程时停下的目标：消息已经送进去了，改回进行中，这一轮做完 omp 接着做 */
+  private async releaseGoal(proc: PixelProcess): Promise<void> {
+    const held = this.ctx.record().goalHeldAt
+    if (held == null || held >= 0 || this.settings.permissionMode === 'plan') return
+    this.ctx.holdGoal?.(null)
+    if (this.goalState?.status !== 'paused' || !proc.alive) return
+    await this.applyGoal(proc, { kind: 'resume' }).catch(error =>
+      log.info('目标没能改回进行中', { error: describeError(error) }),
+    )
+  }
+
+  /** 目标变了：告诉界面；announce 时（omp 自己报的）完成、预算用完在对话里说一句 */
+  private setGoal(next: SessionGoal | null, announce: boolean): void {
+    const prev = this.goalState
+    if (sameGoal(prev, next)) return
+    this.goalState = next
+    this.ctx.emit({ type: 'goal', goal: next })
+    if (!announce || !next || prev?.status === next.status) return
+    if (next.status === 'complete') this.goalNotice(NATIVE_TEXT.goalComplete(next.objective))
+    else if (next.status === 'budgetLimited') this.goalNotice(NATIVE_TEXT.goalBudgetLimited, 'warn')
+  }
+
+  private goalNotice(text: string, level: 'info' | 'warn' = 'info'): void {
+    this.ctx.emit({
+      type: 'item_completed',
+      item: { kind: 'notice', id: `px-goal-${Date.now()}-${++this.goalSeq}`, level, text, detail: null },
+    })
+  }
+
+  /** 输入框发来的 /goal（进程没在跑时按普通消息发过来的）：做完说一句；设目标 / 继续后 omp 自己开跑，就接在这一轮里 */
+  private async runGoal(
+    action: GoalAction,
+    active: ActiveTurn,
+    userItemId: string,
+    attachments: ImageAttachment[],
+  ): Promise<void> {
+    this.ctx.emit({ type: 'input_ack', id: userItemId, state: 'consumed', mode: 'normal' })
+    // 接管的一轮照旧由 omp 跑完；自己开的这一轮只在 omp 开跑时留着
+    const running = !!active.taken
+    Object.assign(active, { own: true, taken: false })
+    const end = (): void => {
+      if (this.active === active && !active.began && !running) this.finish('completed', null)
+    }
+    if (attachments.length) {
+      this.goalNotice(NATIVE_TEXT.goalImages, 'warn')
+      return end()
+    }
+    let goal: SessionGoal | null
+    try {
+      goal = await this.applyGoal(this.proc!, action)
+    } catch (error) {
+      this.goalNotice((error as Error).message, 'warn')
+      return end()
+    }
+    if (this.active !== active) return
+    if (action.kind === 'get')
+      this.goalNotice(
+        goal ? NATIVE_TEXT.goalShow(goal.objective, NATIVE_TEXT.goalStatus[goal.status]) : NATIVE_TEXT.goalNone,
+      )
+    else if (action.kind === 'pause') this.goalNotice(NATIVE_TEXT.goalPaused)
+    else if (action.kind === 'clear') this.goalNotice(NATIVE_TEXT.goalCleared)
+    else {
+      this.goalNotice(
+        action.kind === 'set' ? NATIVE_TEXT.goalSet(action.objective, 'oh-my-pi') : NATIVE_TEXT.goalResumed,
+      )
+      for (let i = 0; i < 30 && this.active === active && !active.began && !this.closed; i++)
+        await new Promise(resolve => setTimeout(resolve, 100))
+    }
+    end()
+  }
+
+  /** omp 的会话文件通知：被别的进程占着、在外面被改过时，它把会话改存到新文件 */
+  private sessionNotice(raw: Message): void {
+    this.syncFile()
+    const text = string(raw.message)
+    if (!text.includes('now saves to') || text === this.movedNotice) return
+    this.movedNotice = text
+    this.translator.notice('warn', OMP_SESSION_MOVED, text)
+  }
+
+  /**
+   * omp 的会话文件可能在运行中换掉（被别的 omp 进程占着、用户发了 /new 之类）：记录跟着改，
+   * 不然下次起进程接的是旧文件，之后聊的都不见了
+   */
+  private syncFile(): void {
+    const proc = this.proc
+    if (!this.omp || !this.ready || !proc?.alive) return
+    this.fileSync = proc.request('get_state', {}, 5_000).then(
+      ({ data }) => {
+        // 期间换了进程、会话关了或换了引擎：不是现在这个会话的文件
+        if (this.closed || (this.proc && this.proc !== proc) || this.ctx.record().engine !== 'omp') return
+        const file = string(data.sessionFile)
+        if (file && file !== this.ctx.record().engineSessionId) this.ctx.setEngineSessionId(file)
+      },
+      () => {},
+    )
+  }
+
+  /** 计划卡先到、exit_plan_mode 条目后到（omp）：挂到条目上，卡片重发一次（同一个 requestId 是替换） */
+  private linkPlanLate(): void {
+    const id = this.planUnlinked!
+    this.planUnlinked = null
+    const pending = this.approvals.get(id)
+    if (!pending) return
+    const item = this.translator.runningTool(EXIT_PLAN_TOOL, new Set([...this.linked.values(), ...this.asked]))
+    if (!item) return
+    this.link(id, item.id)
+    pending.request = { ...pending.request, itemId: item.id }
+    this.ctx.emit({ type: 'approval_request', request: pending.request })
+  }
+
+  /** 一轮结束：停下的（提示一直没开始、是我们让它停的按失败结束，说明原因）、出错的、完成的 */
+  private settled(aborted: boolean, error: string): void {
+    const failure = this.active?.failure
+    if (this.active?.stopped && !failure) return this.finish('interrupted', null)
+    if (aborted) return failure ? this.finish('failed', failure) : this.finish('interrupted', null)
+    const reason = this.translator.takeError() || error
+    return reason ? this.finish('failed', reason) : this.finish('completed', null)
+  }
+
+  /** omp 的 prompt_result：status 是 completed / aborted / error（error.message 是原因） */
+  private ompSettled(result: Message): void {
+    const status = string(result.status)
+    this.settled(
+      status === 'aborted',
+      status === 'error' ? string(object(result.error).message) || 'oh-my-pi 出错了' : '',
+    )
   }
 
   private uiRequest(raw: Message): void {
@@ -931,6 +1725,8 @@ export class PixelSession implements EngineSession {
       const item = this.translator.runningTool(EXIT_PLAN_TOOL, taken)
       request = planApproval(id, title, item)
       if (item) this.link(id, item.id)
+      // omp：扩展工具的对话框比它的 tool_execution_start 先到（实测），条目来了再挂上（event 里）
+      else if (this.omp) this.planUnlinked = id
     } else if (approval) {
       if (method === 'select') kind = 'approval'
       const tool = toolNameFromTitle(title)
@@ -1000,9 +1796,16 @@ export class PixelSession implements EngineSession {
   private syncMode(text: string): void {
     if (text === PIXEL_MODES[this.settings.permissionMode]) return
     const mode = (Object.keys(PIXEL_MODES) as PermissionMode[]).find(m => PIXEL_MODES[m] === text)
-    if (!mode) return
+    if (!mode || mode === this.settings.permissionMode || this.modeChanges > 0) return
     this.settings.permissionMode = mode
     this.ctx.setPermissionMode(mode)
+    // omp 批准计划后：进程的 --approval-mode 和回到的档不一致（回到「完全放行」时计划阶段最多是自动改文件）就换进程，
+    // 这一轮做完再换（ompApproval）
+    const approval = this.options.approvalMode?.(mode)
+    if (this.omp && this.launchedApproval && approval && approval !== this.launchedApproval) {
+      if (this.active) this.modeRestart = true
+      else this.recycle()
+    }
   }
 
   private dropApproval(id: string): void {
@@ -1038,7 +1841,8 @@ export class PixelSession implements EngineSession {
       const [start, refine] = PLAN_OPTIONS
       this.proc.respondUi(requestId, { value: allow ? start : refine })
     } else if (approval.method === 'approval') {
-      const [once, always, deny] = APPROVAL_OPTIONS
+      // 照它给的选项回（isApprovalSelect 认过结构）：Pi 是我们批准扩展的中文三项，omp 是它自己的英文三项
+      const [once, always, deny] = approval.options
       this.proc.respondUi(requestId, {
         value: decision.type === 'allow_always' ? always : decision.type === 'allow' ? once : deny,
       })
@@ -1056,6 +1860,7 @@ export class PixelSession implements EngineSession {
   private finish(outcome: TurnOutcome, error: string | null): void {
     const active = this.active
     if (!active) return
+    this.announce(active)
     this.active = null
     const info = error ? textError(error) : undefined
     if (outcome === 'failed' && error)
@@ -1085,6 +1890,29 @@ export class PixelSession implements EngineSession {
     const waiters = this.turnWaiters
     this.turnWaiters = []
     for (const w of waiters) w()
+    this.syncFile()
+    // 换了要换进程的模型（网关注册的不一样）：目标不能用旧进程、旧模型接着做
+    const stale = this.goalState?.status === 'active' && this.restartsForModel(this.ctx.record().model)
+    if (this.modeRestart || stale) this.recycle()
+    else this.refreshContext()
+  }
+
+  /** omp 没有运行中改权限档的命令：关掉进程，下一轮按新档重启，续接同一会话（engineSessionId 是会话文件） */
+  private recycle(): void {
+    this.modeRestart = false
+    const proc = this.proc
+    if (!proc) return
+    if (this.goalState?.status === 'active') {
+      this.holdGoal()
+      this.goalNotice(NATIVE_TEXT.ompGoalHeld, 'warn')
+    }
+    this.proc = null
+    this.ready = false
+    this.rejectApprovals()
+    this.btw.abort('oh-my-pi 换了进程（权限档、设置变了），旁聊被打断，请再问一次')
+    this.translator.stopOmpAgents()
+    this.setGoal(null, false)
+    this.closing = this.fileSync.then(() => proc.close())
   }
 
   /** 等当前一轮结束，超时返回 false */
@@ -1103,7 +1931,73 @@ export class PixelSession implements EngineSession {
     })
   }
 
-  async interrupt(): Promise<void> {
+  async interrupt(opts?: InterruptOptions): Promise<void> {
+    if (!this.active) return
+    await this.interruptTurn()
+    // 先停主轮再停子智能体：反过来的话，子智能体「被停了」的结果会让主智能体接着请求
+    if (this.omp && opts?.background) await this.stopWithMain()
+  }
+
+  /**
+   * 停主智能体时连同 omp 的子智能体一起停（docs/ui/subagent-stop.md）：排队的取消不了（cancel_subagent 只认在跑的，实测），
+   * 补上来再停，停到列表空为止；到时间还没停干净就结束进程，它们跟着没了，下一条消息再接上
+   */
+  private async stopWithMain(): Promise<void> {
+    const proc = this.proc
+    if (!proc?.alive) return
+    const stopped = new Map<string, string>()
+    const deadline = Date.now() + STOP_AGENTS_MS
+    while (Date.now() < deadline && proc.alive) {
+      const list = await this.ompAgents(proc)
+      if (!list) break
+      if (!list.length && !this.translator.ompLive().length) break
+      await Promise.all(
+        list.map(async a => {
+          const id = string(a.id)
+          if (!stopped.has(id) && (await this.cancelAgent(proc, id))) stopped.set(id, string(a.description) || id)
+        }),
+      )
+      await new Promise(r => setTimeout(r, 30))
+    }
+    for (const r of this.translator.ompLive()) stopped.set(r.id, r.label)
+    // 没停干净（或问不到）：结束进程，退出时把还在跑的记成已停止
+    if (proc.alive && this.translator.ompLive().length) proc.kill()
+    if (stopped.size)
+      this.translator.notice(
+        'info',
+        `已停止，连同 ${stopped.size} 个后台子智能体（${[...stopped.values()].join('、')}）`,
+      )
+  }
+
+  /** omp 还没结束的子智能体（含嵌套的）；问不到为 null */
+  private ompAgents(proc: PixelProcess): Promise<Message[] | null> {
+    return proc.request('get_subagents', {}, 2_000).then(
+      r =>
+        array(r.data.subagents)
+          .map(object)
+          .filter(a => a.status === 'running' || a.status === 'pending'),
+      () => null,
+    )
+  }
+
+  private cancelAgent(proc: PixelProcess, subagentId: string): Promise<boolean> {
+    return proc.request('cancel_subagent', { subagentId }, 5_000).then(
+      r => r.data.cancelled === true,
+      () => false,
+    )
+  }
+
+  /** 只停一个子智能体（omp）：主智能体会收到「被停了」的结果，自己决定怎么接 */
+  async stopTask(taskId: string): Promise<void> {
+    const proc = this.proc
+    if (!this.omp) throw new Error('这个引擎没有后台任务')
+    if (!proc?.alive || !this.ready) throw new Error('引擎没有在运行')
+    if (await this.cancelAgent(proc, taskId)) return
+    // 没停成：已经结束的不算错
+    if (this.translator.ompLive().some(r => r.id === taskId)) throw new Error('这个子智能体没有停下来')
+  }
+
+  private async interruptTurn(): Promise<void> {
     const active = this.active
     if (!active) return
     if (!active.promptSent || !this.proc?.alive) {
@@ -1112,6 +2006,7 @@ export class PixelSession implements EngineSession {
       this.finish('interrupted', null)
       return
     }
+    if (this.omp) active.stopped = true
     // 等批准的对话框会让 abort 一直等：先全部按取消回掉
     this.rejectApprovals()
     try {
@@ -1156,6 +2051,8 @@ export class PixelSession implements EngineSession {
           // 换模型后 Pi 会按新模型夹紧思考级别：重新套用选的强度
           if (this.settings.effort)
             await proc.request('set_thinking_level', { level: piThinkingLevel(this.settings.effort) })
+          // omp 的档位按模型家族记（tier.openai / tier.anthropic）：换到另一家的模型要重新关
+          if (this.omp) await this.ompFastOff(proc)
           thinking = true
         }
       } else if (patch.effort !== undefined && patch.effort !== before.effort && patch.effort) {
@@ -1168,11 +2065,17 @@ export class PixelSession implements EngineSession {
         this.emitFlags()
       }
       if (speedChanged || thinking) await this.syncSpeed(proc)
-      if (patch.permissionMode !== undefined && patch.permissionMode !== before.permissionMode) {
+      if (thinking) this.refreshContext()
+      if (this.omp && ompRestarts(before, patch)) {
+        // 有一轮在跑就等它结束（finish 里关），否则马上关；下一轮 connect 带新的 --approval-mode / --config
+        if (this.active) this.modeRestart = true
+        else this.recycle()
+      } else if (patch.permissionMode !== undefined && patch.permissionMode !== before.permissionMode) {
         // 批准扩展的命令：prompt 里以 / 开头的扩展命令立即执行，不进模型，回应 disposition 为 handled
-        const response = await proc.request('prompt', {
-          message: `/${MODE_COMMAND} ${PIXEL_MODES[patch.permissionMode]}`,
-        })
+        this.modeChanges++
+        const response = await proc
+          .request('prompt', { message: `/${MODE_COMMAND} ${PIXEL_MODES[patch.permissionMode]}` })
+          .finally(() => this.modeChanges--)
         if (string(response.data.disposition) !== 'handled') throw new Error('Pixel did not switch the permission mode')
       }
     } catch (error) {
@@ -1199,6 +2102,11 @@ export class PixelSession implements EngineSession {
 
   async mcp(op: McpOp): Promise<McpOpResult> {
     const proc = this.proc
+    // omp 的 MCP 照它自己的配置走，没有我们的 /pixelsky-mcp 命令（发过去会当成一条消息交给模型）
+    if (this.omp) {
+      if (op.kind === 'refresh') return { report: null }
+      throw new Error('这个引擎不报告连接器状态')
+    }
     if (!proc?.alive || !this.ready) {
       if (op.kind === 'refresh') return { report: this.mcpReporter.report }
       throw new Error('引擎没有在运行')
@@ -1237,10 +2145,13 @@ export class PixelSession implements EngineSession {
   }
 
   async close(opts: CloseOptions = {}): Promise<void> {
+    if (this.omp) this.holdGoal()
     this.closed = true
+    this.btw.abort('会话已关闭')
     this.mcpReporter.dispose()
     await this.interrupt()
     this.rejectApprovals()
+    if (this.omp) this.translator.stopOmpAgents()
     await this.proc?.close(opts.quick ? QUICK_CLOSE_MS : undefined)
     this.ctx.extensions?.dispose?.()
   }

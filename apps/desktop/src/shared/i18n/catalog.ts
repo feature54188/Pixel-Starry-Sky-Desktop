@@ -364,6 +364,11 @@ export const catalog = {
     zh: '停止本轮',
     en: 'Stop this turn',
   },
+  'session.runningChanges.main': { zh: '主智能体', en: 'Main agent' },
+  'session.runningChanges.title': { zh: '本轮已改 {n} 个文件', en: 'Files changed this turn: {n}' },
+  'session.runningChanges.files': { zh: '{n} 个文件', en: '{n} files' },
+  'session.runningChanges.added': { zh: '新建', en: 'Added' },
+  'session.runningChanges.modified': { zh: '修改', en: 'Modified' },
   'session.ChangedFilesCard.editedFile': {
     zh: '编辑了 {n} 个文件',
     en: 'Edited {n} file',
@@ -624,6 +629,10 @@ export const catalog = {
     zh: '在回复前展示模型思考过程的摘要',
     en: 'Show a summary of model reasoning before the reply',
   },
+  'session.ComposerMenus.sessionSwitches': { zh: '会话开关', en: 'Session switches' },
+  'session.ComposerMenus.thinkingShort': { zh: '思考', en: 'Think' },
+  'session.ComposerMenus.checkShort': { zh: '检查', en: 'Checks' },
+  'session.ComposerMenus.usesMore': { zh: '更耗额度', en: 'Uses more' },
   'session.ComposerMenus.permissions': {
     zh: '权限：{p0}',
     en: 'Permissions: {p0}',

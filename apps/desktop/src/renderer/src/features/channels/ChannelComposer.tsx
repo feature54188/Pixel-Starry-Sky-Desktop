@@ -25,7 +25,8 @@ import type { ChannelAttachments, TeamRole } from '../../../../shared/types/chan
 import { ImageAttachments } from '@/features/session/attachments/ImageAttachments'
 import { FileAttachments } from '@/features/session/attachments/FileAttachments'
 import { transferFiles, useChannelAttachments } from './useChannelAttachments'
-import type { Quotable } from './ChannelMessage'
+import { MemberAvatar, type Quotable } from './ChannelMessage'
+import { dispatchPreview } from './unifyModel'
 import { channelsLive } from './store'
 import {
   excerpt,
@@ -39,7 +40,7 @@ import {
   remoteAgents,
   sharedDirAgents,
 } from './model'
-import { MENTION_ALL } from '../../../../shared/channels/mentions'
+import { MENTION_ALL, parseMentions } from '../../../../shared/channels/mentions'
 import { MentionMenu } from './MentionMenu'
 import { SlashMenu } from './SlashMenu'
 import { matchSlash, parseSlash, slashName, slashQuery, type SlashId } from './slash'
@@ -56,7 +57,7 @@ import {
   type CloudImageOptions,
 } from '@/features/session/cloudImage/CloudImageBar'
 import { generateChannelImage } from './channelImage'
-import { canDispatch, mentionNote } from './teamModel'
+import { attachBlock, canDispatch, mentionNote } from './teamModel'
 
 export { channelDraftKey } from './draftKey'
 
@@ -137,6 +138,8 @@ export function ChannelComposer({
   const artStyle = useThemeArtStyle(useTheme().resolved)
   const menuId = useId()
   const team = channel.scope === 'team'
+  /** 这个频道不能加附件的原因（团队的频道：云端还不支持、我是观察者）；能加是 null */
+  const noAttach = attachBlock(channel, role)
   const draftKey = channelDraftKey(channel.id, threadId)
   const [value, setValue] = useComposerDraft(draftKey)
   const attach = useChannelAttachments(draftKey)
@@ -180,6 +183,18 @@ export function ChannelComposer({
   }
   /** 写了 @全体、又有成员用同一个目录：提示可能冲突 */
   const sharedDir = useMemo(() => (mentionsAll(value, members) ? sharedDirAgents(members) : []), [value, members])
+  // 派活预告（docs/ui/channels-unify.md §2）：团队的频道里，这条消息 @ 到的 AI 成员各自会怎样（直接派、要主人同意、只当文字）
+  const preview = useMemo(() => {
+    if (!team) return []
+    const ids = new Set(parseMentions(value, members))
+    return ids.size
+      ? dispatchPreview(
+          members.filter(m => ids.has(m.id)),
+          role,
+          selfId,
+        )
+      : []
+  }, [team, value, members, role, selfId])
   const toast = useToast()
   // 引用了任务卡但又 @全体 / @ 了别的 AI 成员：不再是追加要求，引用条照普通回复写
   const continuing = useMemo(
@@ -200,7 +215,7 @@ export function ChannelComposer({
   useEffect(() => {
     if (cloudImage && !imageMode) setCloudImage(null)
   }, [cloudImage, imageMode])
-  const hasAttachments = !team && (attach.images.length > 0 || attach.files.length > 0)
+  const hasAttachments = !noAttach && (attach.images.length > 0 || attach.files.length > 0)
   const canSend =
     (imageMode ? value.trim().length > 0 : value.trim().length > 0 || hasAttachments) &&
     !sending &&
@@ -312,10 +327,10 @@ export function ChannelComposer({
       .finally(() => setSending(false))
   }
 
-  /** 粘贴 / 拖进来的文件当附件；团队频道不支持，说一声 */
+  /** 粘贴 / 拖进来的文件当附件；这个频道不能加时说一声原因 */
   const takeFiles = (files: File[]): boolean => {
     if (!files.length) return false
-    if (team) toast(tr('channels.attach.team'))
+    if (noAttach) toast(tr(noAttach === 'observer' ? 'channels.attach.observer' : 'channels.attach.team'))
     else attach.add(files)
     return true
   }
@@ -324,7 +339,7 @@ export function ChannelComposer({
     // 复制的文件同时带着文字（比如文件名）时，文字照常插进去
     e.preventDefault()
     const pasted = e.clipboardData.getData('text/plain')
-    if (pasted && !team) {
+    if (pasted && !noAttach) {
       const el = e.currentTarget,
         start = el.selectionStart,
         end = el.selectionEnd
@@ -423,9 +438,9 @@ export function ChannelComposer({
           }}
           onDrop={onDrop}
           style={artStyle}
-          className={cn(CARD_STYLE, 'relative overflow-hidden', dragging && !team && 'ring-2 ring-accent')}
+          className={cn(CARD_STYLE, 'relative overflow-hidden', dragging && !noAttach && 'ring-2 ring-accent')}
         >
-          {dragging && !team && (
+          {dragging && !noAttach && (
             <div className="pointer-events-none absolute inset-1 z-20 flex items-center justify-center rounded-xl border-2 border-dashed border-accent-line bg-accent-soft/80 text-ui font-medium text-accent-fg">
               {tr('composer.file.drop')}
             </div>
@@ -491,6 +506,29 @@ export function ChannelComposer({
               </span>
             </div>
           )}
+          {preview.length > 0 && (
+            <div
+              data-dispatch-preview=""
+              className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-0.5 border-b border-line-subtle px-3 py-1.5 text-meta text-fg-muted"
+            >
+              {preview.map(p => (
+                <span key={p.member.id} data-dispatch={p.kind} className="flex min-w-0 items-center gap-1.5">
+                  <MemberAvatar member={p.member} size={14} />
+                  <span className="min-w-0 truncate text-fg-secondary">{p.member.name}</span>
+                  <span
+                    className={cn(
+                      'shrink-0',
+                      p.kind === 'approval' ? 'text-warn' : p.kind === 'text' ? 'text-fg-faint' : 'text-accent-fg',
+                    )}
+                  >
+                    {p.kind === 'approval'
+                      ? tr('unify.preview.approval', { owner: p.member.ownerName ?? '?' })
+                      : tr(p.kind === 'text' ? 'unify.preview.text' : 'unify.preview.start')}
+                  </span>
+                </span>
+              ))}
+            </div>
+          )}
           {hasAttachments && (
             <div data-channel-composer-attachments="" className="flex flex-col gap-2 px-3 pt-3">
               {attach.images.length > 0 && (
@@ -503,7 +541,7 @@ export function ChannelComposer({
               {attach.files.length > 0 && <FileAttachments files={attach.files} onRemove={attach.removeFile} />}
             </div>
           )}
-          {attach.error && !team && (
+          {attach.error && !noAttach && (
             <AttachError key={attach.error} message={translateMessage(attach.error)} onDismiss={attach.dismissError} />
           )}
           {imageMode && cloudImage && (
@@ -520,8 +558,8 @@ export function ChannelComposer({
               />
             </div>
           )}
-          <div className={cn('flex items-end gap-2 py-2 pr-2', team ? 'pl-4' : 'pl-1.5')}>
-            {!team && (
+          <div className={cn('flex items-end gap-2 py-2 pr-2', noAttach ? 'pl-4' : 'pl-1.5')}>
+            {!noAttach && (
               <>
                 <IconButton
                   icon={Paperclip}

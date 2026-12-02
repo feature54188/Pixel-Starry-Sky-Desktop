@@ -10,7 +10,7 @@ import type { EngineConfig, EngineConfigPatch, EngineId } from '@pixelsky/protoc
 import { Button, EngineIcon, Select, cn } from '@/ui'
 import { bridge, isLive, useEngineState } from '@/features/engine'
 import { useEngineCatalog } from '@/features/engine/catalog'
-import { GroupTitle, SectionTitle, SettingRow } from '../SettingRow'
+import { SectionTitle, SettingGroup, SettingRow } from '../SettingRow'
 import { RequestRetrySettings } from '../models/RequestRetrySettings'
 import { EngineDetail } from './EngineDetail'
 import { openEngineDetail, useEngineDetail } from './nav'
@@ -82,7 +82,7 @@ export function EnginesSection() {
       </p>
       <div className="flex flex-col gap-2">
         {engines.length === 0 && (
-          <div className="rounded-xl border border-line px-4 py-3 text-meta text-fg-muted">
+          <div className="rounded-xl bg-surface px-5 py-3.5 text-meta text-fg-muted shadow-sm">
             {tr('settings.engines.EnginesSection.detectingLocalEngines')}
           </div>
         )}
@@ -97,16 +97,17 @@ export function EnginesSection() {
         ))}
       </div>
       {/* 默认引擎在「模型通道 › 新对话用」里定，这里只显示角标（docs/ui/settings-reorg.md §3） */}
-      <GroupTitle>{tr('settingsEngines.shared')}</GroupTitle>
-      {config && (
-        <AutoReviewModelSetting
-          value={config.codex.autoReviewModel}
-          onSave={autoReviewModel => save('codex', { autoReviewModel })}
-        />
-      )}
-      {isLive && <SystemProxySettings />}
-      <RequestRetrySettings />
-      {isLive && <IdleReleaseSettings />}
+      <SettingGroup title={tr('settingsEngines.shared')} className="mt-6">
+        {config && (
+          <AutoReviewModelSetting
+            value={config.codex.autoReviewModel}
+            onSave={autoReviewModel => save('codex', { autoReviewModel })}
+          />
+        )}
+        {isLive && <SystemProxySettings />}
+        <RequestRetrySettings />
+        {isLive && <IdleReleaseSettings />}
+      </SettingGroup>
     </section>
   )
 }
@@ -167,7 +168,7 @@ function EngineRow({
   return (
     <div
       data-setting-title={e.name}
-      className={cn('rounded-xl border border-line bg-surface/60', !unsupported && 'hover:border-line-strong')}
+      className={cn('rounded-xl bg-surface shadow-sm transition-colors', !unsupported && 'hover:bg-popover')}
     >
       <div className="flex items-center gap-2 pr-3">
         <button
@@ -179,7 +180,7 @@ function EngineRow({
         >
           <span
             className={cn(
-              'flex size-9 shrink-0 items-center justify-center rounded-lg border border-line bg-subtle',
+              'flex size-9 shrink-0 items-center justify-center rounded-lg bg-subtle',
               unsupported && 'opacity-60',
             )}
           >

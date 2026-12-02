@@ -4,6 +4,7 @@ import type {
   AccountAutoSwitch,
   AccountPatch,
   ApprovalDecision,
+  CloudModelReference,
   EngineAccountQuota,
   EngineAccounts,
   EngineCatalog,
@@ -18,6 +19,8 @@ import type {
   HostEvent,
   Item,
   MessageInput,
+  ModelDetailPatch,
+  ModelMetadataSettings,
   SendReceipt,
   SearchQuery,
   SearchResponse,
@@ -49,6 +52,11 @@ export interface EngineBridge {
   setDefaultEngine(engine: EngineId): Promise<EngineDefaults>
   /** 引擎实际报上来的可选项（输出风格）；不发消息 */
   catalog(engine: EngineId, force?: boolean): Promise<EngineCatalog>
+  /** 按通道模型明细、自填价与联网公开目录开关 */
+  modelMetadata(): Promise<ModelMetadataSettings>
+  setModelDetail(patch: ModelDetailPatch): Promise<ModelMetadataSettings>
+  setCloudModelCatalog(enabled: boolean): Promise<ModelMetadataSettings>
+  modelDisplayReferences(ids: readonly string[], force?: boolean): Promise<Record<string, CloudModelReference>>
   /** 检查更新（Claude Code：claude update），结束后重新检测 */
   updateEngine(engine: EngineId): Promise<EngineUpdateResult>
   /** 一键安装（只在 EngineInfo.installable 时可用）；过程看 engine:event 的 engine_job */
@@ -211,6 +219,7 @@ export interface EngineBridge {
   /** 旁聊：单独问一次，不进主对话（§3） */
   sideQuestion(id: string, question: string, history: import('@pixelsky/protocol').SideTurn[]): Promise<string>
   cancelSideQuestion(id: string): Promise<void>
+  handoffCodexToMobile(sessionId: string): Promise<'released' | 'busy' | 'unsupported'>
   /** 切到终端模式（docs/ui/tui-toggle.md）：返回终端 id */
   /** 切终端前的灰态原因；能切返回 null */
   tuiCheck(sessionId: string): Promise<string | null>
@@ -232,8 +241,10 @@ export interface EngineBridge {
   setSessionPinned(id: string, pinned: boolean): Promise<SessionRecord>
   /** 停止一个后台任务 */
   stopTask(id: string, taskId: string): Promise<void>
-  /** 目标模式（Codex /goal，docs/ui/codex-goal.md）：引擎进程在跑时直接操作，返回之后的目标 */
+  /** 目标模式（Codex、oh-my-pi 的 /goal，docs/ui/codex-goal.md）：引擎进程在跑时直接操作，返回之后的目标 */
   goal(id: string, action: GoalAction): Promise<SessionGoal | null>
+  /** 引擎自己的 HTML 导出（oh-my-pi）：返回整个网页 */
+  exportHtml(id: string): Promise<string>
   /** 读一个后台任务的输出（最后一段） */
   taskOutput(id: string, taskId: string): Promise<TaskOutput>
   /** 会话里的 MCP 服务器：取状态或做操作（docs/ui/connectors.md）；会话进程没在跑时刷新返回 report: null 或上次的状态 */
