@@ -622,13 +622,30 @@ export function platformGateway(options: {
           return
         }
         const platform = record.platform!
+        // agy 不认菜单选的模型时（没登录读不到它的目录，或线路上的名字它没有）会改用自己的默认模型（如
+        // gemini-3.1-pro-preview），线路里没有就 404。线路里没有请求的模型、却有会话选的模型时，换成会话的模型
+        // 会话的模型名可能带着档位（gemini-4-neon-medium），线路里也可能只有系列名，两种都试
+        let sentModel = model
+        if (record.model && model !== record.model && options.routeModels) {
+          const models = await options.routeModels(platform.groupId).catch(() => [] as string[])
+          const series = record.model.replace(/-(?:low|medium|high|xhigh|max)$/, '')
+          const fallback = [record.model, series].find(m => models.includes(m))
+          if (models.length && !models.includes(model) && fallback && fallback !== model) {
+            log.info('Antigravity 请求的模型不在线路里，换成会话选的模型', {
+              ...trace(),
+              requested: model,
+              model: fallback,
+            })
+            sentModel = fallback
+          }
+        }
         requestId = `pixelsky-${randomUUID()}`
         const trackRequest = options.requestContext?.(record)
         // 先记下再发：记不上（SSH 断了）就不发，免得扣了费却对不上这一轮
-        await trackRequest?.(requestId, model)
+        await trackRequest?.(requestId, sentModel)
         sentAccount = platform.account
         const upstream = await options.fetch(
-          `/v1/platform/gemini/models/${model}:${method}${stream ? '?alt=sse' : ''}`,
+          `/v1/platform/gemini/models/${sentModel}:${method}${stream ? '?alt=sse' : ''}`,
           {
             method: 'POST',
             headers: new Headers({
@@ -644,7 +661,7 @@ export function platformGateway(options: {
         )
         const chargeId = upstream.headers.get('x-client-request-id')
         if (chargeId && chargeId !== requestId && /^[a-f0-9-]{36}$/.test(chargeId))
-          await Promise.resolve(trackRequest?.(requestId, model, chargeId)).catch(error =>
+          await Promise.resolve(trackRequest?.(requestId, sentModel, chargeId)).catch(error =>
             log.warn('记不上平台请求的计费 ID', { ...trace(error), chargeId }),
           )
         await pipe(upstream)

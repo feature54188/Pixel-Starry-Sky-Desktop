@@ -8,7 +8,13 @@ import type { EngineEvent, SessionRecord } from '@pixelsky/protocol'
 import type { SessionContext } from '../src/adapter'
 import type { AgyProcessOps } from '../src/antigravity/background'
 import { nextPlanReturn, reportedMode } from '../src/host/plan-return'
-import { AntigravitySession, agySystemPrompt, pickEffort, type AgyLaunch } from '../src/antigravity/session'
+import {
+  AntigravitySession,
+  agySystemPrompt,
+  pickEffort,
+  splitAgyModel,
+  type AgyLaunch,
+} from '../src/antigravity/session'
 import { agyModels } from '../src/antigravity/discover'
 
 const dir = mkdtempSync(join(tmpdir(), 'pixelsky-agy-session-'))
@@ -711,6 +717,18 @@ describe('模型和档位', () => {
     expect(pickEffort('max', ['low', 'medium', 'high'])).toBe('high')
     expect(pickEffort('high', ['low', 'high'])).toBe('high')
     expect(pickEffort('low', [])).toBeNull()
+  })
+  it('平台线路带档位的模型名拆成系列和档位，agy 认得的名字原样用', () => {
+    const options = [
+      {
+        id: 'model',
+        currentValue: 'gemini-3.1-pro',
+        options: ['gemini-4-neon', 'gemini-3.8-flash'].map(value => ({ value, name: value })),
+      },
+    ]
+    expect(splitAgyModel('gemini-4-neon-medium', options)).toEqual({ model: 'gemini-4-neon', effort: 'medium' })
+    expect(splitAgyModel('gemini-4-neon', options)).toEqual({ model: 'gemini-4-neon', effort: null })
+    expect(splitAgyModel('gemini-9-x-high', options)).toEqual({ model: 'gemini-9-x-high', effort: null })
   })
   it('session/new 的结果 → 模型目录，每个模型的档位来自组合 id', () => {
     const c = agyModels({

@@ -1120,6 +1120,40 @@ describe('Antigravity 的 Gemini 请求（docs/antigravity-engine.md §13）', (
     expect(new Headers(init.headers).get('X-PixelSky-Group')).toBe('32')
   })
 
+  it('agy 改用自己的默认模型而线路里没有时，换成会话选的模型；线路里有的照原样', async () => {
+    const paths: string[] = []
+    server = platformGateway({
+      sessions: new Map([['s', { recordId: 's', secret: 'local-secret' }]]),
+      record: () =>
+        ({
+          id: 's',
+          engine: 'antigravity',
+          // 平台线路的菜单名带档位，线路里只有系列名
+          model: 'gemini-4-neon-medium',
+          platform: { groupId: '32', account: 'user' },
+        }) as SessionRecord,
+      account: () => 'user',
+      routeModels: async () => ['gemini-4-neon', 'gemini-3.8-flash'],
+      fetch: async path => {
+        paths.push(path)
+        return new Response('{}')
+      },
+    })
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    const base = 'http://127.0.0.1:' + (server.address() as { port: number }).port
+    for (const model of ['gemini-3.1-pro-preview', 'gemini-3.8-flash'])
+      await fetch(base + '/v1beta/models/' + model + ':generateContent', {
+        method: 'POST',
+        headers: { 'x-goog-api-key': 'local-secret' },
+        body: '{}',
+      })
+    expect(paths).toEqual([
+      '/v1/platform/gemini/models/gemini-4-neon:generateContent',
+      '/v1/platform/gemini/models/gemini-3.8-flash:generateContent',
+    ])
+  })
+
   it('密钥不对 401、别的引擎 403、不认识的方法 404，都不转发', async () => {
     const upstream = vi.fn(async () => new Response('{}'))
     let base = await start('antigravity', upstream)

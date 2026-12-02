@@ -68,6 +68,18 @@ export function pickEffort(want: Effort, available: string[]): string | null {
   return lower[0] ?? available[0]!
 }
 
+/**
+ * 会话的模型名 → agy 的系列和档位：agy 的模型选项里有这个名字就原样用；没有但去掉末尾档位（-low / -medium /
+ * -high / -xhigh / -max）后有，就拆开（gemini-4-neon-medium → gemini-4-neon + medium）。都对不上时原样返回
+ */
+export function splitAgyModel(model: string, options: ConfigOption[]): { model: string; effort: Effort | null } {
+  const values = options.find(o => o.id === 'model')?.options.map(o => o.value) ?? []
+  if (values.includes(model)) return { model, effort: null }
+  const m = /^(.+)-(low|medium|high|xhigh|max)$/.exec(model)
+  if (m && values.includes(m[1]!)) return { model: m[1]!, effort: m[2] as Effort }
+  return { model, effort: null }
+}
+
 /** 设置 › 本机引擎里影响 agy 进程的开关（改了宿主按 launchKey 换进程） */
 export interface AgyLaunch {
   askQuestions: boolean
@@ -286,10 +298,14 @@ export class AntigravitySession implements EngineSession {
       const r = obj(await conn.request('session/set_config_option', { sessionId, configId, value }))
       this.options = configOptions(r.configOptions)
     }
-    if ((all || 'model' in want) && this.settings.model) await set('model', this.settings.model)
-    if ((all || 'effort' in want || 'model' in want) && this.settings.effort) {
+    // 平台线路的模型名可能带着档位（gemini-4-neon-medium）：agy 只认系列名，认不出时不报错、留在它的默认模型。
+    // 拆成系列和档位再设
+    const split = this.settings.model ? splitAgyModel(this.settings.model, this.options) : null
+    if ((all || 'model' in want) && split) await set('model', split.model)
+    const effort = split?.effort ?? this.settings.effort
+    if ((all || 'effort' in want || 'model' in want) && effort) {
       const levels = this.options.find(o => o.id === 'thought_level')?.options.map(o => o.value) ?? []
-      const level = pickEffort(this.settings.effort, levels)
+      const level = pickEffort(effort, levels)
       if (level) {
         await set('thought_level', level)
         if (level !== this.settings.effort && (EFFORT_ORDER as string[]).includes(level)) {
