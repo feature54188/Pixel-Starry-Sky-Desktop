@@ -7,6 +7,7 @@ import {
   BookmarkPlus,
   ArchiveRestore,
   ArrowUpRight,
+  AtSign,
   Bot,
   ChevronDown,
   ChevronRight,
@@ -39,13 +40,14 @@ import { channelLoad, dirConflicts, memberLoad } from './model'
 import { AvatarPicker } from './AvatarPicker'
 import { AgentDialog, ChannelDialog } from './ChannelDialogs'
 import { SavePresetDialog } from './ChannelPresets'
+import { audienceLabel } from './ChannelBar'
 import { channelActions, channelsLive, useChannels } from './store'
 import { AddTeamAgentDialog, TeamSettingsDialog } from './TeamDialog'
 import { PresenceAvatar, roleLabel } from './TeamParts'
 import { costCell, durText, presenceLabel, usageText } from './format'
 import { formatTokens } from '@/features/usage/format'
 import { AgentQueue, memberQueueTasks } from './AgentQueue'
-import { canAddAgent, canManageTeam, myRole, onlineCount, presenceOf, queuedFor } from './teamModel'
+import { canAddAgent, canManageTeam, canPin, myRole, onlineCount, presenceOf, queuedFor } from './teamModel'
 
 const STATUS_LABEL: Record<ChannelAgentStatus, TranslationKey> = {
   idle: 'channels.status.idle',
@@ -90,6 +92,7 @@ function PinnedList({ channel, members }: { channel: Channel; members: readonly 
   useI18n()
   const toast = useToast()
   const messages = useChannels(s => s.messages[channel.id])
+  const role = useChannels(s => myRole(s.teams, channel.teamId))
   const ids = channel.pinned ?? []
   if (!ids.length) return null
   const byId = new Map((messages ?? []).map(m => [m.id, m]))
@@ -122,7 +125,7 @@ function PinnedList({ channel, members }: { channel: Channel; members: readonly 
                 <span className="min-w-0 flex-1 text-meta text-fg-faint">{tr('channels.members.pinnedOld')}</span>
               )}
             </button>
-            {channel.scope === 'local' && !channel.archivedAt && (
+            {canPin(channel, role) && (
               <IconButton
                 icon={PinOff}
                 label={tr('channels.unpin')}
@@ -375,9 +378,12 @@ function AgentRow({
   onDuplicate,
   onRemove,
   onPolicy,
+  onMention,
 }: {
   member: AgentMember
   assignment?: string
+  /** 行尾的 @：把它写进输入框（docs/ui/channels-unify.md §2） */
+  onMention?: (member: AgentMember) => void
   /** 是这个频道的牵头成员 */
   lead: boolean
   /** 这个频道里排队的活数（channels-side-panels §4.3） */
@@ -599,6 +605,17 @@ function AgentRow({
           />
         )}
       </div>
+      {onMention && !(foreign && member.policy === 'owner') && (
+        <IconButton
+          icon={AtSign}
+          label={tr('unify.mention', { name: member.name })}
+          size={26}
+          iconSize={14}
+          data-mention-agent={member.id}
+          className="shrink-0 opacity-0 group-hover/agent:opacity-100 focus-visible:opacity-100"
+          onClick={() => onMention(member)}
+        />
+      )}
       {foreign && !canRemoveOthers ? null : live ? (
         <IconButton
           icon={Ellipsis}
@@ -671,8 +688,11 @@ export function ChannelMembers({
   allMembers,
   onClose,
   onOpenSession,
+  onMention,
 }: {
   channel: Channel
+  /** AI 成员行尾的 @；没有时不出（归档的频道、观察者） */
+  onMention?: (member: AgentMember) => void
   members: readonly ChannelMember[]
   /** 全部成员（「从已有成员添加」用） */
   allMembers: readonly ChannelMember[]
@@ -721,7 +741,7 @@ export function ChannelMembers({
   )
   const team = channel.scope === 'team'
   const role = useChannels(s => myRole(s.teams, channel.teamId))
-  const teamName = useChannels(s => s.teams.find(t => t.id === channel.teamId)?.name ?? null)
+  const teamInfo = useChannels(s => (channel.teamId ? (s.teams.find(t => t.id === channel.teamId) ?? null) : null))
   const owner = canManageTeam(role)
   const confirm = (fn: () => Promise<void>) => {
     setBusy(true)
@@ -746,7 +766,7 @@ export function ChannelMembers({
   }
   const activeEntries = channel.roster?.filter(e => grouped.has(e.id)) ?? []
   const candidateEntries = channel.roster?.filter(e => !grouped.has(e.id)) ?? []
-  const renderAgent = (m: AgentMember) => (
+  const agentRow = (m: AgentMember) => (
     <AgentRow
       key={m.id}
       member={m}
@@ -771,6 +791,7 @@ export function ChannelMembers({
       onOpenSession={onOpenSession}
       onEdit={config => setDialog({ kind: 'agent', editing: config })}
       onRemove={member => setDialog({ kind: 'remove', member })}
+      onMention={archived ? undefined : onMention}
     />
   )
   const renderEntry = (entry: RosterEntry) => (
@@ -805,9 +826,16 @@ export function ChannelMembers({
       <span className="text-meta text-fg-muted">
         {[entry.config.engine, entry.config.settings.model, entry.config.instructions].filter(Boolean).join(' · ')}
       </span>
-      {grouped.get(entry.id)?.map(renderAgent)}
+      {grouped.get(entry.id)?.map(agentRow)}
     </div>
   )
+  // 团队的频道按人分组（docs/ui/channels-unify.md §2）：每个人下面是他带进来的 AI 成员，自己名下能添加
+  const groups = humans.map(human => ({
+    human,
+    own: agents.filter(a => (a.ownerId ? a.ownerId === human.id : !!human.you && a.mine !== false)),
+  }))
+  const orphans = agents.filter(a => !groups.some(g => g.own.includes(a)))
+  const canAddMine = canAddAgent(role) && !archived
   return (
     <aside
       aria-label={tr('channels.members.title')}
@@ -833,22 +861,19 @@ export function ChannelMembers({
         <div className="mx-2 flex flex-col gap-1.5 text-list">
           {channel.topic && <p className="min-w-0 break-words text-fg-secondary">{channel.topic}</p>}
           <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1.5">
-            {team && teamName && (
-              <>
-                <dt className="text-fg-faint">{tr('team.panel.team')}</dt>
-                <dd className="min-w-0 truncate text-fg-secondary">{teamName}</dd>
-              </>
-            )}
+            <dt className="text-fg-faint">{tr('unify.aud.title')}</dt>
+            <dd data-channel-audience-row="" className="min-w-0 text-fg-secondary">
+              <span className="block truncate">{audienceLabel(channel, teamInfo)}</span>
+              <span className="block text-meta text-fg-faint">
+                {tr(team ? 'unify.aud.teamBody' : 'unify.aud.meBody')}
+              </span>
+            </dd>
             {channel.project && !team && (
               <>
                 <dt className="text-fg-faint">{tr('channels.members.project')}</dt>
                 <dd className="min-w-0 truncate text-fg-secondary">{channel.project}</dd>
               </>
             )}
-            <dt className="text-fg-faint">{tr('channels.members.type')}</dt>
-            <dd className="text-fg-secondary">
-              {tr(channel.scope === 'team' ? 'channels.scope.team' : 'channels.scope.local')}
-            </dd>
             {!team && (
               <>
                 <dt className="self-center text-fg-faint">{tr('channels.members.notify')}</dt>
@@ -869,33 +894,21 @@ export function ChannelMembers({
         <Section
           title={
             team
-              ? tr('team.panel.agents', { count: agents.length })
+              ? tr('team.panel.humans', { count: humans.length, online: onlineCount(humans) })
               : tr('channels.members.agents', { count: agents.length })
           }
           action={
             archived ? null : team ? (
-              <>
-                {canAddAgent(role) && (
-                  <Button
-                    icon={Bot}
-                    variant="ghost"
-                    className="h-7 px-2 text-meta"
-                    onClick={() => setDialog({ kind: 'addTeamAgent' })}
-                  >
-                    {tr('team.panel.addMine')}
-                  </Button>
-                )}
-                {owner && (
-                  <Button
-                    icon={UserPlus}
-                    variant="ghost"
-                    className="h-7 px-2 text-meta"
-                    onClick={() => setDialog({ kind: 'invite' })}
-                  >
-                    {tr('team.panel.invite')}
-                  </Button>
-                )}
-              </>
+              owner && (
+                <Button
+                  icon={UserPlus}
+                  variant="ghost"
+                  className="h-7 px-2 text-meta"
+                  onClick={() => setDialog({ kind: 'invite' })}
+                >
+                  {tr('team.panel.invite')}
+                </Button>
+              )
             ) : (
               <Button
                 icon={Bot}
@@ -953,10 +966,39 @@ export function ChannelMembers({
             )
           })}
           <div className="flex flex-col gap-1.5">
-            {agents.filter(m => !channel.roster?.some(e => e.id === m.config?.cloneOf)).map(renderAgent)}
-            {activeEntries.map(renderEntry)}
-            {candidateEntries.length > 0 && (
-              <Section title={tr('channels.roster.candidates')}>{candidateEntries.map(renderEntry)}</Section>
+            {team ? (
+              <>
+                {groups.map(({ human, own }) => (
+                  <div key={human.id} data-member-group={human.id} className="flex flex-col">
+                    <HumanRow member={human} team channelId={channel.id} />
+                    {(own.length > 0 || (human.you && canAddMine)) && (
+                      <div className="mb-1 ml-5 flex flex-col gap-1.5 border-l border-line-subtle pl-2">
+                        {own.map(agentRow)}
+                        {human.you && canAddMine && (
+                          <Button
+                            icon={Bot}
+                            variant="ghost"
+                            className="h-7 self-start px-2 text-meta"
+                            onClick={() => setDialog({ kind: 'addTeamAgent' })}
+                          >
+                            {tr('team.panel.addMine')}
+                          </Button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                ))}
+                {/* 主人不在成员名单里的（刚被移出团队）：照旧列在最后 */}
+                {orphans.map(agentRow)}
+              </>
+            ) : (
+              <>
+                {agents.filter(m => !channel.roster?.some(e => e.id === m.config?.cloneOf)).map(agentRow)}
+                {activeEntries.map(renderEntry)}
+                {candidateEntries.length > 0 && (
+                  <Section title={tr('channels.roster.candidates')}>{candidateEntries.map(renderEntry)}</Section>
+                )}
+              </>
             )}
           </div>
         </Section>
@@ -1000,17 +1042,13 @@ export function ChannelMembers({
           </Section>
         )}
         <PinnedList channel={channel} members={allMembers} />
-        <Section
-          title={
-            team
-              ? tr('team.panel.humans', { count: humans.length, online: onlineCount(humans) })
-              : tr('channels.members.humans', { count: humans.length })
-          }
-        >
-          {humans.map(m => (
-            <HumanRow key={m.id} member={m} team={team} channelId={channel.id} />
-          ))}
-        </Section>
+        {!team && (
+          <Section title={tr('channels.members.humans', { count: humans.length })}>
+            {humans.map(m => (
+              <HumanRow key={m.id} member={m} team={false} channelId={channel.id} />
+            ))}
+          </Section>
+        )}
         {(channel.notes || usage) && (
           <section className="flex flex-col gap-1">
             <button

@@ -60,11 +60,12 @@ import type {
   UsageBucket,
   UsageSummary,
 } from '@pixelsky/protocol'
-import { backgroundAgents } from '@pixelsky/protocol'
+import { backgroundAgents, viaGateway } from '@pixelsky/protocol'
 import { ClaudeAdapter } from '../claude'
 import type { CompactionRequestReport } from '../compaction'
 import { CodexAdapter } from '../codex'
 import { PixelAdapter } from '../pixel'
+import { OmpAdapter } from '../omp'
 import { AntigravityAdapter } from '../antigravity'
 import { DotAdapter } from '../dot'
 import { supportsChatGptDot } from '@pixelsky/protocol'
@@ -99,15 +100,17 @@ export type { SyncableEngineSettings } from './settings'
  * fresh：Codex 对话还没有线程（不能预先指定线程 id），或有待落实的回退 / 分叉（Codex 的界面进程不能 warm，切之前落实不了）：
  * 先在界面里发一条消息
  */
-export type TuiBlock = 'engine' | 'fresh' | 'busy' | 'liveTerminal' | 'liveOther'
+export type TuiBlock = 'engine' | 'fresh' | 'freshOmp' | 'busy' | 'liveTerminal' | 'liveOther'
 
 /** 能切到终端的引擎（docs/ui/tui-toggle.md；界面 tuiMode.ts 的 TUI_ENGINES 要一起改） */
-const TUI_ENGINES: ReadonlySet<EngineId> = new Set<EngineId>(['claude', 'codex', 'antigravity', 'pixel'])
+const TUI_ENGINES: ReadonlySet<EngineId> = new Set<EngineId>(['claude', 'codex', 'antigravity', 'pixel', 'omp'])
 
 /** 切换时直接报错用的文字（和界面 session.tui.disabled* 的中文一致，界面能翻译） */
 const TUI_BLOCK_TEXT: Record<TuiBlock, string> = {
   engine: '当前引擎不支持终端模式',
   fresh: 'Codex 对话先在界面里发一条消息，再切到终端',
+  // omp 的 --resume 打不开还没写出来的会话文件（docs/omp-engine.md §11.7）
+  freshOmp: 'oh-my-pi 要先在界面里发一条消息，才能切到终端',
   busy: '请先停止当前任务再切换',
   liveTerminal: '外部终端正开着这个会话',
   liveOther: '其他程序正开着这个会话',
@@ -158,6 +161,7 @@ export class EngineHost {
         sessionEnv: opts.sessionEnv,
         // 当前订阅账号的目录（docs/ui/engine-accounts.md）；模块装好之前（构造时不会启动进程）用原来的
         account: () => ctx.m?.accounts.currentDir('codex') ?? null,
+        agnesDispatchBundle: opts.agnesDispatchBundle,
         launchOptions: () => {
           const o = settings.launchOptions('codex')
           return {
@@ -167,6 +171,10 @@ export class EngineHost {
             contextWindows: o.contextWindows,
             subagentModel: o.subagentModel,
             subagentEffort: o.subagentEffort,
+            subagentFollowAdvisor: o.subagentFollowAdvisor,
+            subagentAdvisor: o.subagentAdvisor,
+            modelDetails: () => settings.modelDetails(),
+            advisorPublicMetadata: settings.advisorPublicMetadata(),
             inputPrediction: o.inputPrediction,
             autoReviewModel: o.autoReviewModel,
             externalReview: !!settings.autoReviewTarget() && !!opts.reviewApproval,
@@ -188,6 +196,18 @@ export class EngineHost {
         launchOptions: () => {
           const o = settings.launchOptions('pixel')
           return { args: o.args, contextWindows: o.contextWindows, autoCompactPct: o.autoCompactPct }
+        },
+      }),
+      // oh-my-pi（用户自己装，docs/omp-engine.md）
+      omp: new OmpAdapter({
+        overridePath: () => settings.file.paths.omp ?? null,
+        extraEnv: () => settings.file.env.omp ?? {},
+        systemProxy: () => opts.systemProxy?.('omp') ?? null,
+        sessionEnv: opts.sessionEnv,
+        dataDir: opts.dataDir,
+        launchOptions: () => {
+          const o = settings.launchOptions('omp')
+          return { args: o.args, contextWindows: o.contextWindows }
         },
       }), // Antigravity（agy acp，docs/antigravity-engine.md）
       dot: new DotAdapter({
@@ -300,6 +320,23 @@ export class EngineHost {
     return this.m.settings.engineCatalog(engine, force)
   }
 
+  /** 跨通道模型说明、自填价与联网公开目录开关 */
+  modelMetadata() {
+    return this.m.settings.modelMetadata()
+  }
+
+  setModelDetail(patch: unknown) {
+    return this.m.settings.setModelDetail(patch)
+  }
+
+  setCloudModelCatalog(enabled: unknown) {
+    return this.m.settings.setCloudModelCatalog(enabled)
+  }
+
+  modelDisplayReferences(ids: readonly string[], force = false) {
+    return this.m.settings.modelDisplayReferences(ids, force)
+  }
+
   /** 检查更新：交给引擎自己的更新命令，结束后重新检测并广播 */
   async updateEngine(engine: EngineId): Promise<EngineUpdateResult> {
     return this.m.settings.updateEngine(engine)
@@ -407,6 +444,35 @@ export class EngineHost {
     return this.m.events.releaseIdle(reason)
   }
 
+  /** Yield the existing local Codex thread to the official remote-control host without stopping active work. */
+  async handoffCodexToMobile(id: string): Promise<'released' | 'busy' | 'unsupported'> {
+    const record = this.record(id)
+    if (!record || record.engine !== 'codex' || !record.engineSessionId || viaGateway(record) || record.dot)
+      return 'unsupported'
+    if (record.tui || record.pendingFork || record.pendingRewind || this.ctx.changingSessions.has(id)) return 'busy'
+    const rt = this.ctx.runtimes.get(id)
+    if (!rt) return 'released'
+    const snap = rt.snapshot
+    if (this.ctx.closing || rt.pumping || rt.stopping || snap.state !== 'idle' || snap.goal?.status === 'active')
+      return 'busy'
+    const session = rt.session
+    if (!session) return 'released'
+    if (!this.m.events.canRelease(id, rt)) return 'busy'
+    // A queued send cannot reacquire the lock between detach and process exit.
+    this.ctx.changingSessions.add(id)
+    if (rt.idleTimer) {
+      clearTimeout(rt.idleTimer)
+      rt.idleTimer = null
+    }
+    try {
+      await session.close()
+      return 'released'
+    } finally {
+      if (rt.session === session) rt.session = null
+      this.ctx.changingSessions.delete(id)
+    }
+  }
+
   /** 记住会话里改过的选择：写到 patch.engine（缺省为默认引擎）名下的默认值，不改默认引擎 */
   setDefaults(patch: Partial<EngineDefaults>): EngineDefaults {
     return this.m.settings.setDefaults(patch)
@@ -501,12 +567,23 @@ export class EngineHost {
   readDot(
     account: string,
     target: { id: string; threadId: string },
-    options: { before?: string; overview?: boolean } = {},
+    options: {
+      before?: string
+      after?: string
+      overview?: boolean
+      overviewOnly?: boolean
+    } = {},
     signal?: AbortSignal,
   ) {
     const adapter = this.ctx.adapters.dot
     if (!(adapter instanceof DotAdapter)) throw new Error('Dot unavailable')
     return adapter.readDot(account, target, options, signal)
+  }
+
+  readDotReceipt(account: string, target: { id: string; threadId: string }, signal?: AbortSignal) {
+    const adapter = this.ctx.adapters.dot
+    if (!(adapter instanceof DotAdapter)) throw new Error('Dot unavailable')
+    return adapter.readDotReceipt(account, target, signal)
   }
 
   downloadDotFile(account: string, target: { id: string; threadId: string }, fileId: string, signal?: AbortSignal) {
@@ -704,6 +781,16 @@ export class EngineHost {
     return this.m.turn.subagentTranscript(id, agentId)
   }
 
+  /** 引擎自己的 HTML 导出（oh-my-pi，docs/omp-engine.md §13.3） */
+  exportHtml(id: string): Promise<string> {
+    return this.m.branch.exportHtml(id)
+  }
+
+  /** 旧版截短的自动标题在后台补一次（docs/ui/session-title.md §2） */
+  fixTitles(): Promise<number> {
+    return this.m.sessions.fixTitles()
+  }
+
   renameSession(id: string, title: unknown): SessionRecord {
     return this.m.sessions.renameSession(id, title)
   }
@@ -839,6 +926,7 @@ export class EngineHost {
     if (record.tui) return null
     if (record.engine === 'codex' && (!record.engineSessionId || record.pendingRewind || record.pendingFork))
       return 'fresh'
+    if (record.engine === 'omp' && !record.engineSessionId) return 'freshOmp'
     if (
       ctx.closing ||
       ctx.changingSessions.has(id) ||

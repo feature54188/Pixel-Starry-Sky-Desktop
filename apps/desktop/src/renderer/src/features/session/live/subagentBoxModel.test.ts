@@ -42,6 +42,12 @@ describe('派发小框', () => {
     expect(dispatchBox(call('running'), runs(run())).chosen).toBeUndefined()
   })
 
+  it('passes Agnes provenance to the inline dispatch card', () => {
+    expect(dispatchBox(call('running', 'spawn_agent'), runs(run({ modelSource: 'agnes-match' })))).toMatchObject({
+      modelSource: 'agnes-match',
+    })
+  })
+
   it('任务名、模型短名、状态来自条目和追踪里的运行记录；点开定位到这次调用', () => {
     expect(dispatchBox(call('running'), runs(run()))).toMatchObject({
       icon: 'bot',
@@ -53,6 +59,21 @@ describe('派发小框', () => {
       startedAt: 1_000,
       target: { toolUseId: 't1' },
     })
+  })
+
+  it('一次派了几个（oh-my-pi）：写个数，用时取最早开始的、最长的，状态看条目', () => {
+    const several = runs(
+      run({ startedAt: 2_000, durationMs: 5, state: 'completed' }),
+      run({ id: 'a2', durationMs: 9, model: 'x' }),
+    )
+    expect(dispatchBox(call('running'), several)).toMatchObject({
+      agents: 2,
+      model: '',
+      state: 'running',
+      startedAt: 1_000,
+      durationMs: 9,
+    })
+    expect(dispatchBox(call('running'), runs(run())).agents).toBeNull()
   })
 
   it('条目结束以条目为准；还在跑看运行记录；没有运行记录（Codex）只看条目', () => {

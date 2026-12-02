@@ -203,7 +203,7 @@
     "imageInput": false,
     "interrupt": false,
     "resume": true,
-    "steer": false,
+    "steer": true,
     "rewind": false,
     "fork": false,
     "sideChat": false,
@@ -222,6 +222,49 @@
     "alwaysScopes": [],
     "costUsd": false,
     "selfUpdate": false,
+    "launchSettings": false,
+    "pluginCommands": false,
+    "platformSwitch": false
+   }
+  },
+  {
+   "id": "omp",
+   "name": "oh-my-pi",
+   "short": "Om",
+   "caps": {
+    "imageInput": true,
+    "interrupt": true,
+    "resume": true,
+    "steer": true,
+    "rewind": true,
+    "fork": true,
+    "sideChat": true,
+    "liveModelSwitch": true,
+    "livePermissionSwitch": false,
+    "permissionModes": [
+     "ask",
+     "edits",
+     "plan",
+     "full"
+    ],
+    "efforts": [
+     "low",
+     "medium",
+     "high",
+     "xhigh",
+     "max"
+    ],
+    "ultracode": true,
+    "fast": true,
+    "thinkingSummaries": true,
+    "backgroundTasks": true,
+    "agentTrace": true,
+    "promptSuggestions": false,
+    "alwaysScopes": [
+     "session"
+    ],
+    "costUsd": true,
+    "selfUpdate": true,
     "launchSettings": false,
     "pluginCommands": false,
     "platformSwitch": false

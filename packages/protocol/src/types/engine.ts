@@ -168,6 +168,8 @@ export interface EngineLocalConfig {
   peekSessions: PeekScope
   subagentModel: string | null
   subagentEffort: Effort | null
+  subagentFollowAdvisor?: boolean
+  subagentAdvisor?: import('../subagentAdvisor').SubagentAdvisor | null
   inputPrediction: InputPrediction
   autoReviewModel: string | null
   /** 所有引擎共用的自动审核目标；设置后审批请求都交给它，不再跟随会话线路。null 跟随会话 */
@@ -252,6 +254,8 @@ export interface EngineModel {
   fastTier?: string
   /** model/list 的 serviceTiers 里列了 ultrafast */
   ultrafast?: boolean
+  /** 联网拉取的公开目录参考信息（Models.dev / OpenRouter），不代表实际扣费 */
+  cloudReference?: import('../modelDetails').CloudModelReference
 }
 
 /** 检查更新的结果 */

@@ -44,6 +44,11 @@ function readSessionChoices(raw: unknown): MobileSessionChoices | undefined {
   const choices = {} as MobileSessionChoices
   for (const engine of ENGINE_ORDER) {
     const choice = (raw as Record<string, unknown>)[engine]
+    // 后来加的引擎（如 oh-my-pi）旧记录里没有：当成用自己的账号，别把整份记录丢掉
+    if (choice === undefined) {
+      choices[engine] = { kind: 'self', model: null }
+      continue
+    }
     if (!choice || typeof choice !== 'object') return undefined
     const { kind, model, id, groupId } = choice as Record<string, unknown>
     if (model !== null && typeof model !== 'string') return undefined

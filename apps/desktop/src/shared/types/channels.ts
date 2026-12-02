@@ -284,6 +284,14 @@ export interface Channel {
   notify?: ChannelNotify
   /** 归档的时间（§3.1 #11）：收进列表底部「已归档」，只读，可恢复；没归档是 null / 没写 */
   archivedAt?: number | null
+  /**
+   * 团队频道的「我的协作」（docs/ui/channels-unify.md §7.2）：这份只有我的频道挂在哪个团队频道下面（不单独进列表）；
+   * sideMirror：AI 成员的结果、流程的开始和结束发不发到团队频道
+   */
+  sideOf?: string | null
+  sideMirror?: boolean
+  /** 团队频道一条消息能带的附件（docs/ui/channels-unify.md §9）；没写是云端还不支持，输入框不给加附件 */
+  attach?: ChannelAttachLimits
   /** 允许 AI 成员互相派活（docs/ui/import-collab.md 第 5 项①，§3.2 #4）：AI 回复里的 @成员 会派活；没写是关 */
   relay?: boolean
   /** 互相派活什么时候停下等你（docs/ui/relay-limits-mockup.html）；没写按「标准」 */
@@ -682,7 +690,15 @@ export interface ChannelProposal {
   attach?: string[]
 }
 
-/** 消息带的附件说明（本机频道；团队频道不支持） */
+/** 团队频道一条消息能带的附件：图片几张、文件几个、单张图多大、单个文件转成文字后多大（字节） */
+export interface ChannelAttachLimits {
+  images: number
+  files: number
+  imageBytes: number
+  fileBytes: number
+}
+
+/** 消息带的附件说明（团队频道的内容存在云端，看的时候再取） */
 export interface ChannelAttachedMeta {
   images: Omit<ImageAttachment, 'dataBase64'>[]
   files: Omit<FileAttachment, 'text' | 'tail'>[]

@@ -45,7 +45,7 @@ export interface EffortLook {
 
 /**
  * 某一档的特效：最高档用引擎品牌色流动；Codex 没有品牌色，Ultra 用彩虹，Max 不管是不是最高档都和 Claude 同色
- * （docs/engines.md §15.7）
+ * （docs/engines.md §15.7）。oh-my-pi 的颜色是渐变，不是一个强调色，滑块自己画（data-omp）
  */
 export function effortLook(effort: Effort | null, efforts: readonly Effort[], engine: EngineId): EffortLook {
   if (engine === 'codex' && effort === 'ultra')
@@ -53,6 +53,7 @@ export function effortLook(effort: Effort | null, efforts: readonly Effort[], en
   if (engine === 'codex' && effort === 'max')
     return { className: 'effort-max', accent: 'var(--engine-claude)', top: true, ultra: false }
   const top = !!effort && efforts.length > 1 && efforts.indexOf(effort) === efforts.length - 1
+  if (engine === 'omp') return { className: top ? 'effort-omp' : '', accent: '', top, ultra: false }
   return { className: top ? 'effort-max' : '', accent: engineAccent(engine), top, ultra: false }
 }
 
@@ -63,6 +64,9 @@ const FAST_BLOCKED: Record<string, string> = {
   },
   get pixel_speed_unavailable() {
     return tr('speed.pixelUnavailable')
+  },
+  get omp_fast_unavailable() {
+    return tr('speed.ompUnavailable')
   },
   get free() {
     return tr('engine.labels.unavailableForFreeAccounts')
@@ -101,6 +105,9 @@ const FAST_HINT: Record<string, string> = {
   },
   get codex_unverified() {
     return tr('codex.fastUnverified')
+  },
+  get omp_fast_cost() {
+    return tr('speed.ompCost')
   },
 }
 
@@ -287,6 +294,18 @@ export const SELF_MODELS: Record<EngineId, Array<{ value: string | null; label: 
       },
       get hint() {
         return tr('engine.pixel.useSettings')
+      },
+    },
+  ],
+  // oh-my-pi：模型同样来自它报上来的目录
+  omp: [
+    {
+      value: null,
+      get label() {
+        return tr('engine.labels.default')
+      },
+      get hint() {
+        return tr('engine.omp.useSettings')
       },
     },
   ],
