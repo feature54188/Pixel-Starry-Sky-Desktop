@@ -1,7 +1,9 @@
 // B4：额度来源的规则（docs/mobile-app.md §14.4）
 import 'package:flutter_test/flutter_test.dart';
+import 'package:pixelsky_app/data/mode.dart';
 import 'package:pixelsky_app/data/sources.dart';
 import 'package:pixelsky_app/i18n/i18n.dart';
+import 'package:pixelsky_app/protocol/constants.dart' show efforts;
 
 void main() {
   setUp(() => language.value = AppLanguage.zh);
@@ -126,6 +128,75 @@ void main() {
       }),
       isNull,
     );
+  });
+
+  test('显式线路和接口按列表内的完整 ID 取强度；未上报、切换型号或来源不带入持久', () {
+    const astra = 'router_1/acme-cn.v2/gpt-6.3-astra';
+    const other = 'gpt-6.2-astra';
+    const routes = {
+      'platform': [
+        {
+          'id': 'line',
+          'models': [astra, other],
+        },
+      ],
+      'providers': [
+        {
+          'id': 'api',
+          'models': [astra],
+        },
+        {
+          'id': 'old',
+          'models': [other],
+        },
+      ],
+    };
+    final choices = PhoneSources({
+      ...routes,
+      'modelEfforts': {astra: efforts},
+    });
+    final limited = PhoneSources({
+      ...routes,
+      'modelEfforts': {
+        astra: ['high', 'ultra'],
+      },
+    });
+    for (final record in [
+      {
+        'platform': {'groupId': 'line'},
+      },
+      {
+        'provider': {'id': 'api'},
+      },
+    ]) {
+      final ids = sourceModels(choices, record);
+      final model = effortModel(choices, ids, null, astra);
+      final options = effortOptions('codex', model, null);
+      expect(options.map((option) => option.value), ['', ...efforts]);
+      final catalog = choices.catalog(sourceKey(record));
+      expect(catalog.map((entry) => entry.id), ids);
+      expect(catalog.first.efforts, efforts);
+      final next = effortModel(choices, ids, null, other);
+      expect(canKeepEffort('codex', next, 'persistent'), isFalse);
+      final actual = effortModel(limited, ids, null, astra);
+      final restricted = effortOptions('codex', actual, 'persistent');
+      expect(restricted.map((option) => option.value), ['', 'high', 'ultra']);
+      expect(effortModel(PhoneSources(routes), ids, null, astra), isNull);
+    }
+    final catalog = [
+      EngineModel({
+        'id': astra,
+        'efforts': ['high'],
+      }),
+    ];
+    final old = sourceModels(choices, {
+      'provider': {'id': 'old'},
+    });
+    expect(effortModel(choices, old, catalog, astra), isNull);
+    expect(effortModel(choices, [astra], catalog, astra), catalog.first);
+    expect(choices.catalog('provider:old').single.efforts, isEmpty);
+    expect(effortModel(choices, null, catalog, astra), catalog.first);
+    expect(effortModel(choices, null, null, astra), isNull);
   });
 
   test('电脑没登录平台：platform 为 null，带原因', () {

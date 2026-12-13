@@ -1,6 +1,8 @@
 // 配对链接解析、中转节点、换令牌、配对记录存取（用例照网页版 offer.test.ts、nodes.test.ts）
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pixelsky_app/connection/connections.dart';
+import 'package:pixelsky_app/connection/desktop_link.dart';
 import 'package:pixelsky_app/connection/nodes.dart';
 import 'package:pixelsky_app/connection/offer.dart';
 import 'package:pixelsky_app/connection/pair.dart';
@@ -281,6 +283,149 @@ void main() {
           ),
         ),
       );
+    });
+  });
+
+  group('局域网配对', () {
+    test('桌面二维码不请求云端，经 Pair 帧确认，保存重载后直连原中转并重新握手', () async {
+      final desktop = FakeDesktop(secret: newPairingSecret());
+      const origin = 'http://192.168.1.45:9080';
+      const relay = 'ws://192.168.1.45:9080/v1/bridge/ws';
+      final raw = PairingOffer(
+        relay: relay,
+        desktop: 'local-desktop',
+        key: toBase64Url(desktop.key.publicKey),
+        secret: desktop.secret,
+        name: '局域网电脑',
+        expires: _now.millisecondsSinceEpoch + 60000,
+      );
+      final offer = findOffer(encodeOffer(raw, '$origin/m/'), now: _now);
+      final api = FakeApi();
+      final pairing = await pairWithOffer(offer, '手机', api, now: _now);
+      expect(api.gets, isEmpty);
+      expect(api.posts, isEmpty);
+      expect(pairing.direct, isTrue);
+      expect(pairing.origin, origin);
+      expect(pairing.node, isNull);
+      expect(pairing.status, PairingStatus.pending);
+      expect(pairing.deviceId, 'local-${pairing.request!.key}');
+      expect(pairing.token, 'local.${desktop.secret}');
+      expect(pairing.relayUrl.toString(), '$relay?role=phone');
+      fakeAsync((async) {
+        DesktopLink open(Pairing record) {
+          final link = DesktopLink(
+            record,
+            LinkHooks(onState: (_) {}, onEvent: (_, _) {}, onPairing: (_) {}),
+            connect: (url, protocols) {
+              expect(url, pairing.relayUrl);
+              expect(protocols, [
+                'pixelsky.v1',
+                'bearer.local.${desktop.secret}',
+              ]);
+              return desktop.accept(url, protocols);
+            },
+          );
+          link.start();
+          async.elapse(Duration.zero);
+          expect(link.state, LinkState.ready);
+          return link;
+        }
+
+        final first = open(pairing);
+        expect(desktop.known.single, pairing.request!.key);
+        final saved = first.pairing.toJson();
+        first.stop();
+        final restored = Pairing.fromJson(saved)!;
+        expect(restored.request, isNull);
+        expect(restored.status, PairingStatus.paired);
+        final second = open(restored);
+        desktop.socket!.drop(1006);
+        async.elapse(const Duration(seconds: 2));
+        expect(second.state, LinkState.ready);
+        expect(desktop.handshakes, 3);
+        second.stop();
+        expect(Pairing.fromJson({...saved, 'direct': false}), isNull);
+        expect(
+          Pairing.fromJson({...saved, 'relay': 'ws://public.example'}),
+          isNull,
+        );
+        expect(
+          Pairing.fromJson({...saved, 'node': 'ws://public.example'}),
+          isNull,
+        );
+      });
+    });
+
+    test('只允许 RFC1918、回环地址和 localhost，保留 wss 与端口', () async {
+      final api = FakeApi();
+      for (final host in [
+        '10.0.0.1',
+        '172.16.0.1',
+        '172.31.255.254',
+        '192.168.0.1',
+        '127.0.0.1',
+        'localhost',
+      ]) {
+        final relay = 'wss://$host:9081/v1/bridge/ws';
+        final raw = make(code: null, relay: relay);
+        final offer = findOffer(encodeOffer(raw), now: _now);
+        final pairing = await pairWithOffer(offer, '手机', api, now: _now);
+        expect(pairing.relayUrl.toString(), '$relay?role=phone');
+      }
+      expect(api.gets, isEmpty);
+      expect(api.posts, isEmpty);
+    });
+
+    test('公网、伪装内网、非配套二维码与过期二维码直接拒绝，不回退云端', () async {
+      final api = FakeApi();
+      for (final relay in [
+        for (final host in [
+          '8.8.8.8',
+          '172.15.0.1',
+          '172.32.0.1',
+          '169.254.169.254',
+          '10.0.0.256',
+          '10.0.1',
+          '010.0.0.1',
+          'localhost.example',
+          '127.0.0.1.example',
+          '192.168.0.1@public.example',
+          'public.example@localhost',
+          '10.1.2.3%2Eexample',
+          'localhost:0',
+          'localhost:65536',
+        ])
+          'ws://$host/v1/bridge/ws',
+        'ws://localhost/v1/bridge/ws?host=other',
+        'ws://localhost/v1/bridge/ws#extra',
+        'ws://localhost/other',
+      ]) {
+        final raw = make(code: null, relay: relay);
+        final offer = findOffer(encodeOffer(raw), now: _now);
+        await expectLater(
+          pairWithOffer(offer, '手机', api, now: _now),
+          throwsA(isA<PairException>()),
+          reason: relay,
+        );
+      }
+      final raw = make(code: null, relay: 'ws://localhost:9080/v1/bridge/ws');
+      final mismatched = findOffer(encodeOffer(raw, web), now: _now);
+      await expectLater(
+        pairWithOffer(mismatched, '手机', api, now: _now),
+        throwsA(isA<PairException>()),
+      );
+      final offer = findOffer(encodeOffer(raw), now: _now);
+      await expectLater(
+        pairWithOffer(
+          offer,
+          '手机',
+          api,
+          now: _now.add(const Duration(hours: 1)),
+        ),
+        throwsA(isA<PairException>()),
+      );
+      expect(api.gets, isEmpty);
+      expect(api.posts, isEmpty);
     });
   });
 

@@ -1,5 +1,10 @@
 import { ONE_SHOT_TIMEOUT, OneShotError, type ApprovalReviewResult, type EngineHost } from '@pixelsky/engine'
-import type { ApprovalRequest, AutoReviewTarget, SessionRecord } from '@pixelsky/protocol'
+import {
+  resolveModelCapabilities,
+  type ApprovalRequest,
+  type AutoReviewTarget,
+  type SessionRecord,
+} from '@pixelsky/protocol'
 import { platformModelApi } from '../../../shared/platform-models'
 
 export const REVIEW_SYSTEM = 'Review permissions conservatively. Do not perform the requested operation.'
@@ -36,11 +41,27 @@ export async function reviewToolApproval(
     call: (target: AutoReviewTarget, prompt: string, signal: AbortSignal) => Promise<ReviewReply>
   },
 ): Promise<ApprovalReviewResult> {
-  if (session.permissionMode !== 'auto') return null
-  const config = engine.engineConfig().codex
-  const target = review ? await Promise.resolve(review.target()).catch(() => null) : null
-  const configured = config.autoReviewModel
-  if (!target && !configured && session.engine !== 'claude') return null
+  if (
+    session.permissionMode !== 'auto' ||
+    request.kind === 'plan' ||
+    request.kind === 'question' ||
+    request.formSchema != null
+  )
+    return null
+  const { review: strategy } = resolveModelCapabilities(session)
+  if (strategy === 'none') return null
+  let target: AutoReviewTarget | null
+  let configured: string | null
+  try {
+    const config = engine.engineConfig().codex
+    configured = config.autoReviewModel
+    target = review ? await review.target() : config.autoReviewTarget
+  } catch {
+    return { manualReason: '无法读取自动审核目标，请手动确认。' }
+  }
+  if ((!target && session.delegationParentId) || (target && !review))
+    return { manualReason: '自动审核目标不可用，请手动确认。' }
+  if (!target && (strategy === 'native' || (!configured && session.engine !== 'claude'))) return null
   // Claude 的展示卡片会重复正文（newText 和 diff），也会省略部分参数。审核传回 CLI 的完整工具输入。
   const operation = JSON.stringify(
     session.engine === 'claude' && request.toolName && request.input
@@ -89,8 +110,10 @@ export async function reviewToolApproval(
     signal.throwIfAborted()
     const fenced = /^```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```$/i.exec(text.trim())
     // 回复里只有一个 JSON 对象但前后带了说明（或回复被截断在对象之后）时，取出那个对象
-    const embedded = fenced ? null : /\{[^{}]*"decision"\s*:\s*"(?:allow|deny)"[^{}]*\}/.exec(text)
-    const parsed = JSON.parse(fenced?.[1] ?? embedded?.[0] ?? text) as { decision?: unknown } | null
+    const embedded = fenced ? null : /^[^{}]*(\{[^{}]*\})[^{}]*$/.exec(text)
+    if (text.match(/"decision"\s*:/g)?.length !== 1)
+      return { manualReason: '自动审核模型没有返回有效决定，请手动确认。' }
+    const parsed = JSON.parse(fenced?.[1] ?? embedded?.[1] ?? text) as { decision?: unknown } | null
     if (parsed?.decision === 'allow' || parsed?.decision === 'deny') return parsed.decision
     return { manualReason: '自动审核模型没有返回有效决定，请手动确认。' }
   } catch (err) {

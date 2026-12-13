@@ -17,10 +17,17 @@ import type {
   PendingMerge,
   TaskOutput,
 } from '@pixelsky/protocol'
-import { GOAL_NO_ENGINE, GOAL_NO_PROCESS, codedError, sourceKey, viaGateway } from '@pixelsky/protocol'
+import {
+  GOAL_NO_ENGINE,
+  GOAL_NO_PROCESS,
+  codedError,
+  resolveModelCapabilities,
+  sourceKey,
+  viaGateway,
+} from '@pixelsky/protocol'
 import { queueSettings, sameQueueSettings } from '../queue'
 import type { EngineAdapter, EngineSession } from '../adapter'
-import type { HostContext } from './context'
+import type { HostContext, TurnTrack } from './context'
 import { mergeContext } from './branch'
 import { nextQueued, reconnectedCount } from './queue'
 import { NEW_TITLE, titleFrom } from './title'
@@ -28,6 +35,7 @@ import { reportedMode } from './plan-return'
 
 export class HostTurn {
   private readonly answering = new Map<string, Promise<void>>()
+  readonly nativeReviewTurns = new WeakSet<TurnTrack>()
   constructor(private readonly ctx: HostContext) {}
 
   async pump(id: string): Promise<void> {
@@ -72,6 +80,7 @@ export class HostTurn {
     try {
       // 自动重连的项（不管等了多久、中间换没换过模型 / 额度来源）一律用会话现在的设置，不用入队时存的那份
       const settings = item.reconnect ? queueSettings(rt.snapshot.record) : item.settings
+      m.sessions.checkDelegationSettings(rt.snapshot.record, settings)
       // 派发前校验自动重连发什么（queue.ts reconnectPlan）：只发「继续」/ 原样重发 / 原消息没了就不发
       const plan = m.queue.reconnectPlan(id, item)
       if (plan.kind === 'fail') throw new Error(plan.error)
@@ -100,6 +109,8 @@ export class HostTurn {
       const maxRetries = m.settings.file.maxRetries
       // 在换引擎之后准备：新引擎的第一条消息就带上按新记录（engineSessions 等）决定的扩展
       const extensions = (preparedExtensions = await ctx.opts.extensions?.(record))
+      const autoTarget =
+        record.delegationParentId && record.permissionMode === 'auto' ? m.settings.autoReviewTarget() : null
       const launch =
         m.settings.launchKey(record.engine, record.engine === 'dot' ? record.dot?.account : undefined) +
         m.settings.modelLaunchKey(record) +
@@ -118,6 +129,7 @@ export class HostTurn {
         await m.sessions.closeForSwitch(id, old, rt.sessionSource !== source ? 'source' : 'restart')
       }
       if (!stillCurrent()) return
+      m.sessions.checkDelegationSettings(rt.snapshot.record, settings)
       // 执行设置里的引擎就是正在用的这个，nextEngine（还没生效的选择）不带进来
       rt.execution = { ...rt.snapshot.record, ...settings, nextEngine: null }
       if (!rt.session) {
@@ -151,11 +163,24 @@ export class HostTurn {
       // 新引擎没看过的对话整理成交接材料，放在用户消息前面发给它；用户消息条目里仍是用户原文
       // 当前模型能不能看图要问目录（异步），所以先问好再算交接
       const sees = await m.handoff.modelSees(id, record)
+      const audio = files?.length && record.engine === 'codex' ? await m.handoff.nativeAudio(record, files) : undefined
       if (!stillCurrent()) return
       // 对话检查点（docs/ui/undo-changes.md §2）：发给引擎之前给工作目录拍快照；「继续」接着原来那一轮，不另拍
       if (!resume) {
         await m.checkpoints.beforeTurn(id, userItemId)
         if (!stillCurrent()) return
+      }
+      let nativeReview = false
+      if (rt.execution.delegationParentId) {
+        m.sessions.checkDelegationSettings(rt.snapshot.record, rt.execution)
+        if (rt.execution.permissionMode === 'auto') {
+          if (JSON.stringify(autoTarget) !== JSON.stringify(m.settings.autoReviewTarget()))
+            throw new Error('自动审核目标已变更，请重新发送')
+          if (resolveModelCapabilities(rt.execution).review === 'native') {
+            nativeReview = ctx.opts.codexReviewPlan?.(rt.execution)?.kind === 'native'
+            if (!ctx.opts.reviewApproval && !nativeReview) throw new Error('子会话自动审核不可用')
+          }
+        }
       }
       const handoff = m.handoff.plan(
         id,
@@ -164,6 +189,7 @@ export class HostTurn {
         files,
         attachments,
         sees,
+        !!audio,
         plan.kind === 'resend' ? userItemId : undefined,
       )
       rt.holdCursor = handoff.hold ? turnId : undefined
@@ -177,6 +203,7 @@ export class HostTurn {
         progressed: false,
         engineRetried: false,
       }
+      if (nativeReview) this.nativeReviewTurns.add(rt.turn)
       // 整条发送（正常 / 重试 / 原样重发）先记「引擎还没收到」，收到确认再写 true；「继续」不动
       m.queue.changeQueue(id, item.id, {
         status: 'running',
@@ -223,6 +250,7 @@ export class HostTurn {
       if (!resume) rt.session.newRound?.()
       if (record.engine === 'dot')
         rt.session.send(text, turnId, userItemId, attachments, handoff.seed, handoff.attachments, files)
+      else if (audio) rt.session.send(sent, turnId, userItemId, attachments, handoff.seed, handoff.attachments, audio)
       else rt.session.send(sent, turnId, userItemId, attachments, handoff.seed, handoff.attachments)
     } catch (err) {
       if (ctx.runtimes.get(id) !== rt) return
@@ -290,11 +318,20 @@ export class HostTurn {
       extensions,
       maxRetries,
       record: () => ({ ...m.sessions.runtime(id).snapshot.record, ...(m.sessions.runtime(id).execution ?? {}) }),
-      reviewApproval: request => {
+      reviewApproval: async request => {
         const review = this.ctx.opts.reviewApproval
-        if (!review) return Promise.resolve(null)
+        if (!review) return null
+        const record = { ...rt.snapshot.record, ...(rt.execution ?? {}) }
+        const { delegationParentId, engine, model } = record
+        const allowed = () =>
+          rt.snapshot.record.permissionMode === 'auto' &&
+          (!delegationParentId || m.sessions.canDelegateAuto(delegationParentId, engine, model))
+        if (record.permissionMode !== 'auto' || resolveModelCapabilities(record).review === 'none' || !allowed())
+          return null
+        const target = m.settings.autoReviewTarget()
         const task = rt.snapshot.queue.find(q => q.id === rt.activeId)?.text ?? ''
-        return review({ ...rt.snapshot.record, ...(rt.execution ?? {}) }, request, task)
+        const result = await review(record, request, task)
+        return allowed() && JSON.stringify(target) === JSON.stringify(m.settings.autoReviewTarget()) ? result : null
       },
       emit: e => m.events.onEngineEvent(id, e),
       runs: () => rt.snapshot.runs,
@@ -318,15 +355,26 @@ export class HostTurn {
       },
       setPermissionMode: (reported, chosen) => {
         // 计划批准后引擎自己退回的档（Claude 回 default 等）换成进计划前那档，再推回引擎（docs/ui/plan-mode-split.md §7）
-        const { permissionMode, planReturn, push } = reportedMode(
-          rt.snapshot.record,
-          reported,
-          chosen === true,
-          rt.planApproved,
-        )
+        const current = rt.snapshot.record
+        const returning = current.permissionMode === 'plan' && current.planReturn === 'auto' && reported === 'auto'
+        let { permissionMode, planReturn, push } =
+          current.delegationParentId && reported !== 'ask' && reported !== 'plan' && !returning
+            ? { permissionMode: current.permissionMode, planReturn: current.planReturn, push: true }
+            : reportedMode(current, reported, chosen === true, rt.planApproved)
+        if (
+          current.delegationParentId &&
+          (permissionMode === 'auto' || planReturn === 'auto') &&
+          !m.sessions.canDelegateAuto(current.delegationParentId, current.engine, current.model)
+        ) {
+          if (permissionMode === 'plan') planReturn = 'ask'
+          else permissionMode = 'ask'
+          push = permissionMode !== reported
+        }
         rt.planApproved = false
-        if (rt.execution) rt.execution.permissionMode = permissionMode
+        if (rt.execution) Object.assign(rt.execution, { permissionMode, planReturn })
         m.events.patchRecord(id, { permissionMode, planReturn })
+        if (current.permissionMode === 'auto' && permissionMode !== 'auto' && !current.delegationParentId)
+          m.sessions.stopNativeChildren(id)
         const session = rt.session
         if (push && session)
           void Promise.resolve()
@@ -483,6 +531,7 @@ export class HostTurn {
     }
     const rt = this.ctx.runtimes.get(id)
     if (!rt?.session) return
+    if (rt.snapshot.record.delegationParentId && decision.type === 'allow_all') throw new Error('子会话不能提升权限')
     const request = rt.snapshot.pending.find(p => p.requestId === requestId)
     rt.planApproved = request?.kind === 'plan' && decision.type !== 'deny'
     rt.session.answer(requestId, decision)

@@ -158,6 +158,55 @@ describe('本机引擎详情设置', () => {
     )
   })
 
+  it('Codex 只把 persistent 继承给 6.3 Astra，切换默认型号不会悄悄恢复', async () => {
+    const host = makeHost()
+    const projectId = project(host).id
+    const model = 'gpt-6.3-astra'
+    await host.setEngineConfig('codex', { defaults: { model, effort: 'persistent' } })
+    const create = (choice?: string | null) => host.createSession({ projectId, engine: 'codex', model: choice })
+    expect(create()).toMatchObject({ model, effort: 'persistent' })
+    expect(create(`openai/${model}`).effort).toBe('persistent')
+    expect(create('gpt-6').effort).toBeNull()
+    expect(create(null).effort).toBeNull()
+    expect(host.createSession({ projectId, engine: 'claude', model, effort: 'persistent' }).effort).toBeNull()
+    expect(host.defaults()).toMatchObject({ engine: 'claude', effort: 'high' })
+    host.setDefaults({ engine: 'codex', model: 'gpt-6' })
+    expect(host.engineDefaults('codex').effort).toBeNull()
+    expect(() => host.setDefaults({ engine: 'codex', effort: 'persistent' })).toThrow('默认推理强度不对')
+    await host.setEngineConfig('codex', { defaults: { model } })
+    expect(create().effort).toBeNull()
+    await expect(host.setEngineConfig('claude', { defaults: { model, effort: 'persistent' } })).rejects.toThrow(
+      '默认推理强度不对',
+    )
+    await expect(host.setEngineConfig('codex', { subagentEffort: 'persistent' })).rejects.toThrow(
+      '子智能体推理强度不对',
+    )
+    await host.setEngineConfig('codex', { subagentEffort: 'ultra', defaults: { model: 'gpt-6', effort: 'ultra' } })
+    expect(host.engineConfig().codex.subagentEffort).toBe('ultra')
+    expect(create().effort).toBe('ultra')
+  })
+
+  it('记住创建或只改强度时选中的 Astra，换来源和型号按新目标清掉 persistent', async () => {
+    const host = makeHost()
+    const projectId = project(host).id
+    const model = 'openai/gpt-6.3-astra'
+    await host.setEngineConfig('codex', { rememberChoices: true, defaults: { model: 'gpt-6' } })
+    const session = host.createSession({ projectId, engine: 'codex', model, effort: 'persistent' })
+    expect(host.createSession({ projectId, engine: 'codex', model: 'gpt-6' }).effort).toBeNull()
+    expect(host.engineDefaults('codex')).toMatchObject({ model, effort: 'persistent' })
+    host.setDefaults({ engine: 'codex', model: 'gpt-6' })
+    await host.update(session.id, { effort: 'persistent' })
+    expect(makeHost().engineDefaults('codex')).toMatchObject({ model, effort: 'persistent' })
+    expect((await host.update(session.id, { provider: { id: 'proxy' } })).effort).toBe('persistent')
+    const switched = await host.update(session.id, { platform: { groupId: '1', account: 'me' }, model: 'gpt-6' })
+    expect(switched.effort).toBeNull()
+    expect(host.engineDefaults('codex')).toMatchObject({ model: 'gpt-6', effort: null })
+    await host.update(session.id, { model, effort: 'persistent' })
+    await host.setEngineConfig('claude', { rememberChoices: true, defaults: { effort: 'max' } })
+    expect((await host.update(session.id, { engine: 'claude' })).effort).toBeNull()
+    expect(host.engineDefaults('claude').effort).toBe('max')
+  })
+
   it('引擎级选项传给 Claude Code：输出风格、禁用提问、压缩触发点', async () => {
     const host = makeHost()
     await host.setEngineConfig('claude', {
@@ -235,6 +284,30 @@ describe('本机引擎详情设置', () => {
     expect(host.engineConfig().codex).toMatchObject({ subagentModel: null, subagentEffort: null })
     await expect(host.setEngineConfig('codex', { subagentModel: 'a b' })).rejects.toThrow('子智能体模型不对')
     await expect(host.setEngineConfig('codex', { subagentEffort: 'ultra-x' as 'low' })).rejects.toThrow('推理强度不对')
+  })
+
+  it('Codex 原生子模型只有明确指定 Astra 才可保存和读回 persistent，换型号清档但不改 ultra', async () => {
+    const host = makeHost()
+    const subagentModel = 'openai/gpt-6.3-astra'
+    const subagentEffort = 'persistent'
+    await host.setEngineConfig('codex', { subagentModel, subagentEffort })
+    const restored = makeHost()
+    expect(restored.launchOptions('codex')).toMatchObject({ subagentModel, subagentEffort })
+    await restored.setEngineConfig('codex', { subagentModel: 'gpt-6-sol' })
+    expect(restored.engineConfig().codex.subagentEffort).toBeNull()
+    await expect(restored.setEngineConfig('codex', { subagentEffort })).rejects.toThrow('子智能体推理强度不对')
+    await restored.setEngineConfig('codex', { subagentModel: 'gpt-6.3-astra' })
+    expect(restored.engineConfig().codex.subagentEffort).toBeNull()
+    await restored.setEngineConfig('codex', { subagentEffort })
+    expect(restored.engineConfig().codex.subagentEffort).toBe(subagentEffort)
+    await restored.setEngineConfig('codex', { subagentModel: null })
+    expect(restored.engineConfig().codex.subagentEffort).toBeNull()
+    await expect(restored.setEngineConfig('claude', { subagentModel, subagentEffort })).rejects.toThrow(
+      '子智能体推理强度不对',
+    )
+    await restored.setEngineConfig('codex', { subagentModel, subagentEffort: 'ultra' })
+    await restored.setEngineConfig('codex', { subagentModel: 'gpt-6-sol' })
+    expect(restored.engineConfig().codex.subagentEffort).toBe('ultra')
   })
 
   it('Codex 自动审核模型单独保存，清空后回到跟随会话', async () => {

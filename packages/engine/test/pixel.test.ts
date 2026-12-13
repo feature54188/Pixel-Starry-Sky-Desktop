@@ -828,6 +828,48 @@ describe('Pixel 接手带图片的聊天', () => {
     return { session, prompt }
   }
 
+  it('自定义模型的模态为空：发送和引导都按引擎能力带图', async () => {
+    const { session, messages } = setup(60_000, {
+      sessionEnv: () => ({
+        PIXELSKY_PIXEL_BASE_URL: 'http://127.0.0.1:9/v1',
+        PIXELSKY_PIXEL_MODELS: JSON.stringify([{ id: 'unknown-input', input: [] }]),
+      }),
+    })
+    const { id } = session
+    await host!.update(id, { provider: { id: 'custom' }, model: 'unknown-input' })
+    const image = png('photo.png')
+    const images = [{ type: 'image', data: image.dataBase64, mimeType: image.mediaType }]
+    await host!.send(id, { text: '慢', clientMessageId: 'start', attachments: [image] })
+    await wait(() => snap(id).flags.steerAvailable === true && snap(id).items.some(item => item.kind === 'assistant'))
+    expect(messages().find(message => message.type === 'prompt' && message.message === '慢')).toMatchObject({ images })
+    const receipt = await host!.send(id, { text: '再看', clientMessageId: 'guide', attachments: [image] })
+    await host!.steerQueued(id, receipt.queueId, snap(id).turnId!)
+    expect(messages().find(message => message.type === 'steer')).toMatchObject({ message: '再看', images })
+  })
+
+  it('明确只收文字：带图的消息失败，不发送 prompt', async () => {
+    const { session, messages } = setup()
+    const { id } = session
+    await host!.update(id, { model: 'fake/fake-small' })
+    await host!.send(id, { text: '看图', clientMessageId: 'start', attachments: [png('photo.png')] })
+    await wait(() => idle(id) && snap(id).record.lastOutcome === 'failed')
+    expect(snap(id).record.lastError).toContain('This model does not support images')
+    expect(messages().some(message => message.type === 'prompt' && message.message === '看图')).toBe(false)
+  })
+
+  it('明确只收文字：拒绝带图引导，不发送 steer', async () => {
+    const { session, messages } = setup()
+    const { id } = session
+    await host!.update(id, { model: 'fake/fake-small' })
+    await host!.send(id, '慢')
+    await wait(() => snap(id).flags.steerAvailable === true && snap(id).items.some(item => item.kind === 'assistant'))
+    const receipt = await host!.send(id, { text: '看图', clientMessageId: 'guide', attachments: [png('photo.png')] })
+    await expect(host!.steerQueued(id, receipt.queueId, snap(id).turnId!)).rejects.toThrow(
+      'This model does not support images',
+    )
+    expect(messages().some(message => message.type === 'steer')).toBe(false)
+  })
+
   it('文字交接：更早消息的图片排在消息自己的图片前面一起发', async () => {
     const { prompt } = await handoff('fake/fake-pixel', true)
     expect(prompt.message).toContain('下面第 1 张图是之前「看这个」那条消息附的 old.png')

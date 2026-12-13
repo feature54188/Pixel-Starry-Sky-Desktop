@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useSyncExternalStore } from 'react'
-import { validateFiles, validateImages, type FileAttachment, type ImageAttachment } from '@pixelsky/protocol'
+import { validateImages, type FileAttachment, type ImageAttachment } from '@pixelsky/protocol'
 import { tr, type TranslationKey } from '@/i18n/core'
+import { validateDraftFiles } from './media'
 
 type Draft<T> = { items: T[]; loading: boolean; error: string | null }
 
@@ -113,7 +114,7 @@ const images = draftStore<ImageAttachment>('pixelsky-image-drafts', validateImag
   save: 'composer.attachment.saveError',
   restore: 'composer.attachment.restoreError',
 })
-const files = draftStore<FileAttachment>('pixelsky-file-drafts', validateFiles, {
+const files = draftStore<FileAttachment>('pixelsky-file-drafts', validateDraftFiles, {
   save: 'composer.file.saveError',
   restore: 'composer.file.restoreError',
 })

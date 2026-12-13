@@ -27,6 +27,7 @@ import {
   codedError,
   looksVisual,
   parseGoalCommand,
+  resolveModelCapabilities,
   viaGateway,
   pixelSpeedCapability,
   pixelSpeedOf,
@@ -1043,6 +1044,14 @@ export class PixelSession implements EngineSession {
     })
   }
 
+  private modelSees(): boolean {
+    return resolveModelCapabilities({
+      engine: this.omp ? 'omp' : 'pixel',
+      model: string(this.modelInfo.id),
+      inputModalities: array(this.modelInfo.input).map(string).filter(Boolean),
+    }).imageInput
+  }
+
   private async run(
     active: ActiveTurn,
     text: string,
@@ -1054,7 +1063,7 @@ export class PixelSession implements EngineSession {
     if (this.active !== active || this.closed) return
     await this.syncSpeed(this.proc!, true)
     if (this.active !== active || this.closed) return
-    const sees = array(this.modelInfo.input).includes('image')
+    const sees = this.modelSees()
     if (attachments.length && !sees) throw new Error('This model does not support images')
     // 原来的会话没接上：之前的聊天做成交接材料放在最前面（宿主已经带上的不再带）
     const recovered = this.recoverLost(text, userItemId, sees)
@@ -1224,8 +1233,7 @@ export class PixelSession implements EngineSession {
 
   async steer(text: string, id: string, attachments: ImageAttachment[] = []): Promise<void> {
     if (!this.active || !this.proc?.alive || !this.ready) throw new Error('Pixel active turn cannot accept guidance')
-    if (attachments.length && !array(this.modelInfo.input).includes('image'))
-      throw new Error('This model does not support images')
+    if (attachments.length && !this.modelSees()) throw new Error('This model does not support images')
     this.guidance.push(id)
     try {
       const response = await this.proc.request('steer', {

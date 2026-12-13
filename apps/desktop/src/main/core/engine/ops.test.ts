@@ -33,6 +33,22 @@ describe('mobileChangeNotice', () => {
   })
 })
 
+describe('engine:createSession', () => {
+  it('父会话只能由宿主设置，普通创建不受影响', async () => {
+    const created: unknown[] = []
+    const context = {
+      host: { createSession: (options: unknown) => created.push(options) },
+    } as unknown as EngineOpContext
+    const create = ENGINE_OPS['engine:createSession']
+    const options = { projectId: 'project', engine: 'codex' }
+    for (const delegationParentId of ['parent', null, undefined, '']) {
+      await expect(create(context, { ...options, delegationParentId })).rejects.toThrow('父会话')
+    }
+    await create(context, options)
+    expect(created).toEqual([options])
+  })
+})
+
 describe('engine:updateSession', () => {
   function context() {
     const calls: unknown[][] = []

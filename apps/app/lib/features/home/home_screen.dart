@@ -13,6 +13,7 @@ import '../../ui/widgets.dart';
 import '../drawer/app_drawer.dart';
 import '../pairing/texts.dart';
 import '../new_session/new_session_screen.dart';
+import '../phone/phone_screen.dart';
 import '../session/session_screen.dart';
 
 class HomeScreen extends StatelessWidget {
@@ -59,14 +60,21 @@ class HomeScreen extends StatelessWidget {
                   StateBanner(deviceId: active.deviceId, state: state),
                 Padding(
                   padding: const EdgeInsets.fromLTRB(8, 4, 8, 8),
-                  child: Text(
-                    L('会话', 'Sessions'),
-                    style: TextStyle(
-                      fontSize: Fs.title,
-                      fontWeight: FontWeight.w600,
-                      letterSpacing: -0.56,
-                      color: c.text,
-                    ),
+                  child: Wrap(
+                    alignment: WrapAlignment.spaceBetween,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      Text(
+                        L('会话', 'Sessions'),
+                        style: TextStyle(
+                          fontSize: Fs.title,
+                          fontWeight: FontWeight.w600,
+                          letterSpacing: -0.56,
+                          color: c.text,
+                        ),
+                      ),
+                      const PhoneButton(),
+                    ],
                   ),
                 ),
                 if (!data.loaded && state == LinkState.ready)

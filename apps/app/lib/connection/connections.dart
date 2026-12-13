@@ -4,6 +4,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 
+import '../local/peer_access.dart';
 import 'desktop_link.dart';
 import 'pairing.dart';
 import 'route.dart';
@@ -19,7 +20,8 @@ class Connections extends ChangeNotifier {
     required this._connect,
     this._timings = const LinkTimings(),
     this._route,
-  }) {
+    PeerAccess? peerAccess,
+  }) : _peerAccess = peerAccess ?? PeerAccess() {
     // 线路后台试探通了（docs/mobile-app.md §20）：每台电脑空闲时重连到新线路
     _rerouted = _route?.improved.listen((_) {
       for (final l in _links.values) {
@@ -32,6 +34,7 @@ class Connections extends ChangeNotifier {
   StreamSubscription<RouteTier>? _rerouted;
 
   final PairingStore _store;
+  final PeerAccess _peerAccess;
   final SocketFactory _connect;
   final LinkTimings _timings;
   List<Pairing> _pairings = const [];
@@ -43,6 +46,7 @@ class Connections extends ChangeNotifier {
   bool _loaded = false;
 
   bool get loaded => _loaded;
+  PeerAccess get peerAccess => _peerAccess;
   Stream<DesktopEvent> get events => _events.stream;
   List<Pairing> get pairings => _pairings;
 
@@ -50,7 +54,11 @@ class Connections extends ChangeNotifier {
   Future<void> load() async {
     _pairings = await _store.load();
     _active = await _store.activeDevice();
+    await _peerAccess.ensureReady();
     for (final p in _pairings) {
+      if (p.status != PairingStatus.paired) {
+        await _peerAccess.setAccess(p.deviceId, 'off');
+      }
       _linkOf(p);
     }
     // 在前台时每 20 秒说一声：突然断网时电脑据此知道该推送了（gateway.ts 的 SILENT_AFTER）
@@ -93,6 +101,7 @@ class Connections extends ChangeNotifier {
         },
       ),
       connect: _connect,
+      peerAccess: _peerAccess,
       timings: _timings,
     );
     _links[p.deviceId] = link;
@@ -102,15 +111,26 @@ class Connections extends ChangeNotifier {
 
   /// 配对成功（等电脑上确认）：同一台电脑重新配对时旧记录换成新的，不留两条
   Future<void> add(Pairing p) async {
-    for (final old in _pairings.where(
-      (x) => x.desktopId == p.desktopId && x.deviceId != p.deviceId,
-    )) {
-      _links.remove(old.deviceId)?.stop();
+    final replaced = {
+      p.deviceId,
+      for (final old in _pairings)
+        if (old.desktopId == p.desktopId) old.deviceId,
+    };
+    for (final deviceId in replaced) {
+      _links.remove(deviceId)?.stop();
     }
-    _pairings = [..._pairings.where((x) => x.desktopId != p.desktopId), p];
+    _pairings = [
+      ..._pairings.where((old) => !replaced.contains(old.deviceId)),
+      p,
+    ];
     _active = p.deviceId;
+    await Future.wait([
+      for (final deviceId in replaced) _peerAccess.setAccess(deviceId, 'off'),
+    ]);
     await _store.save(_pairings);
+    if (!_pairings.contains(p)) return;
     await _store.setActiveDevice(p.deviceId);
+    if (!_pairings.contains(p)) return;
     _linkOf(p);
     notifyListeners();
   }
@@ -122,7 +142,10 @@ class Connections extends ChangeNotifier {
       for (final p in _pairings)
         if (p.deviceId != deviceId) p,
     ];
-    await _store.save(_pairings);
+    await Future.wait([
+      _peerAccess.setAccess(deviceId, 'off'),
+      _store.save(_pairings),
+    ]);
     if (_active == deviceId) {
       _active = _pairings.isEmpty ? null : _pairings.first.deviceId;
       await _store.setActiveDevice(_active);

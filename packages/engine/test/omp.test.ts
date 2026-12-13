@@ -51,7 +51,7 @@ const lines = (file: string) =>
         .filter(Boolean)
         .map(l => JSON.parse(l))
     : []
-function setup(permissionMode: 'ask' | 'edits' | 'full' | 'plan' = 'ask', extraEnv: Record<string, string> = {}) {
+function setup(permissionMode: SessionRecord['permissionMode'] = 'ask', extraEnv: Record<string, string> = {}) {
   const log = join(root, 'rpc.jsonl'),
     argv = join(root, 'argv.jsonl'),
     events: HostEvent[] = []
@@ -104,6 +104,16 @@ describe('oh-my-pi 适配器', () => {
     const items = snap(session.id).items
     expect(items.some(i => i.kind === 'assistant' && i.text === '好的')).toBe(true)
     expect(snap(session.id).record.engineSessionId).toMatch(/omp-\d+\.jsonl$/)
+  })
+
+  it('旧会话里的 auto 只能逐次询问，不能使用 write', async () => {
+    const { session, argvs } = setup('auto')
+    await host!.send(session.id, '工具')
+    await wait(() => snap(session.id).pending.length === 1)
+    expect(argvs()[0].argv).toEqual(expect.arrayContaining(['--approval-mode', 'always-ask']))
+    expect(ompApproval('plan', 'auto')).toBe('always-ask')
+    host!.answer(session.id, snap(session.id).pending[0].requestId, { type: 'deny' })
+    await wait(() => idle(session.id))
   })
 
   it('确认卡片：认出 omp 的英文三选一，按它的选项原文回', async () => {

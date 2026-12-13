@@ -32,6 +32,7 @@ class PhoneSources {
     : canPickSource = j['canPickSource'] == true,
       composer = j['composer'] == true,
       desktopPermissions = j['desktopPermissions'] == true,
+      _modelEfforts = obj(j['modelEfforts']),
       platform = j['platform'] is List
           ? [for (final g in objList(j['platform'])) SourceLine(g)]
           : null,
@@ -45,6 +46,26 @@ class PhoneSources {
   final bool desktopPermissions;
   final String? platformError;
   final List<SourceProvider> providers;
+  final Json _modelEfforts;
+
+  EngineModel _model(String id) => EngineModel({
+    'id': id,
+    'label': id,
+    if (_modelEfforts[id] is List) 'efforts': _modelEfforts[id],
+  });
+
+  List<String>? _ids(String key) {
+    if (key.startsWith('platform:')) return line(key.substring(9))?.models;
+    if (key.startsWith('provider:')) {
+      final models = provider(key.substring(9))?.models;
+      return models == null || models.isEmpty ? null : models;
+    }
+    return null;
+  }
+
+  List<EngineModel> catalog(String key) => [
+    for (final id in _ids(key) ?? const <String>[]) _model(id),
+  ];
 
   SourceLine? line(String? id) {
     for (final g in platform ?? const <SourceLine>[]) {
@@ -146,13 +167,23 @@ String? sourceConfirm(PhoneSources s, Json record, String key) {
 }
 
 /// 平台 / 自定义接口的会话能选哪些模型（来自那条线路 / 那个接口）；自己的账号或接口没列模型时为 null（用引擎目录 / 不能改）
-List<String>? sourceModels(PhoneSources? s, Json record) {
-  if (s == null) return null;
-  final key = sourceKey(record);
-  if (key.startsWith('platform:')) return s.line(key.substring(9))?.models;
-  if (key.startsWith('provider:')) {
-    final models = s.provider(key.substring(9))?.models;
-    return models == null || models.isEmpty ? null : models;
+List<String>? sourceModels(PhoneSources? sources, Json record) =>
+    sources?._ids(sourceKey(record));
+
+EngineModel? effortModel(
+  PhoneSources? sources,
+  List<String>? routeModels,
+  List<EngineModel>? catalog,
+  String? id,
+) {
+  if (id == null || id.isEmpty) return null;
+  if (routeModels != null && !routeModels.contains(id)) return null;
+  for (final model in catalog ?? const <EngineModel>[]) {
+    if (model.id == id && (routeModels == null || model['efforts'] is List)) {
+      return model;
+    }
   }
-  return null;
+  if (routeModels == null) return null;
+  final model = sources?._model(id);
+  return model?['efforts'] is List ? model : null;
 }

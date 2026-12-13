@@ -1,6 +1,7 @@
 // 输入框里的文本文件附件（日志、文本、代码、配置等，docs/ui/composer-file-attachments.md）：
 // 读成文字后跟消息一起发给引擎；太大的只带开头和结尾。
 import type { FileAttachment, FileSource } from './types'
+import { mediaMime } from './media'
 
 export const FILE_ENCODINGS = ['utf-8', 'utf-16le', 'utf-16be', 'gb18030'] as const
 /** 能提取文字的文件（docs/ui/composer-file-attachments.md §7） */
@@ -39,6 +40,7 @@ export const FILE_INLINE_BYTES = 100 * 1024
 export const FILE_HEAD_BYTES = 10 * 1024
 export const FILE_TAIL_BYTES = 90 * 1024
 export const MAX_FILE_COUNT = 10
+export const MAX_AUDIO_BYTES = 20 * 1024 * 1024
 /** 远程或无本机路径时，单个临时引用允许传输的最大大小 */
 export const MAX_STAGED_FILE_BYTES = 1024 * 1024 * 1024
 export const FILE_STAGE_CHUNK_BYTES = 8 * 1024 * 1024
@@ -55,6 +57,39 @@ export const MAX_FILE_TEXT_TOTAL = 300 * 1024
 const MAX_FILE_TEXT = FILE_INLINE_BYTES
 /** 原文件路径的长度上限（字符） */
 const MAX_FILE_PATH = 4096
+
+function validAudio(file: FileAttachment): boolean {
+  const { audio, path } = file
+  if (!audio || typeof audio !== 'object' || file.pathOnly !== true || typeof path !== 'string') return false
+  const mime = mediaMime(path)
+  return (
+    !!mime?.startsWith('audio/') &&
+    mime === mediaMime(file.name) &&
+    Number.isFinite(audio.durationMs) &&
+    audio.durationMs >= 0 &&
+    Array.isArray(audio.peaks) &&
+    audio.peaks.length <= 64 &&
+    Array.from(audio.peaks).every(peak => Number.isFinite(peak) && peak >= 0 && peak <= 1)
+  )
+}
+
+export function isNativeAudioPath(path: string): boolean {
+  return /\.(wav|mp3|m4a)$/i.test(path)
+}
+
+function directAudio(file: FileAttachment): boolean {
+  return (
+    Number.isInteger(file.bytes) &&
+    file.bytes > 0 &&
+    file.bytes <= MAX_AUDIO_BYTES &&
+    validAudio(file) &&
+    isNativeAudioPath(file.path!)
+  )
+}
+
+export function audioFiles(files: readonly FileAttachment[] | undefined): FileAttachment[] {
+  return files?.filter(directAudio) ?? []
+}
 
 /** 共用校验：草稿恢复、IPC 入队和重启后读队列时再检查一次 */
 export function validateFiles(value: unknown): FileAttachment[] {
@@ -94,6 +129,7 @@ export function validateFiles(value: unknown): FileAttachment[] {
           file.source !== undefined)) ||
       // staged：path 指向应用暂存的临时副本（只发路径，或远程的大文本文件内联开头结尾、全文在这个路径）
       (file.staged === true && !file.path) ||
+      (file.audio !== undefined && !validAudio(file)) ||
       (file.source !== undefined && !FILE_SOURCES.includes(file.source)) ||
       (file.path !== undefined &&
         (typeof file.path !== 'string' ||
@@ -123,6 +159,7 @@ export function validateFiles(value: unknown): FileAttachment[] {
       ...(file.path ? { path: file.path } : {}),
       ...(pathOnly ? { pathOnly: true } : {}),
       ...(file.staged ? { staged: true } : {}),
+      ...(file.audio ? { audio: { durationMs: file.audio.durationMs, peaks: [...file.audio.peaks] } } : {}),
     }
   })
 }
@@ -194,7 +231,8 @@ export function fileAttachmentBlock(file: FileAttachment): string {
 }
 
 /** 消息正文加上文件：先是用户写的话（开头的 /命令、$技能 照常生效），后面接各个文件 */
-export function messageWithFiles(text: string, files: FileAttachment[] | undefined): string {
-  if (!files?.length) return text
-  return [text.trim(), ...files.map(fileAttachmentBlock)].filter(Boolean).join('\n\n')
+export function messageWithFiles(text: string, files: FileAttachment[] | undefined, audioInput = false): string {
+  const listed = audioInput ? files?.filter(file => !directAudio(file)) : files
+  if (!listed?.length) return text
+  return [text.trim(), ...listed.map(fileAttachmentBlock)].filter(Boolean).join('\n\n')
 }

@@ -230,6 +230,7 @@ export function initMobile(ctx: AppContext): void {
     codec: zlibCodec,
     cloud,
     changed,
+    peerChanged: change => ctx.events.broadcast('mobile:peerChanged', change),
     local: {
       defaultEngine: () => ctx.engine?.defaults().engine ?? 'claude',
       sessionChoice: engine => {
@@ -396,6 +397,24 @@ export function initMobile(ctx: AppContext): void {
   }
 
   ipc.handle('mobile:state', () => state())
+  ipc.handle('mobile:peerHosts', () => gateway.peerHosts())
+  ipc.handle('mobile:peerCreate', (_event, hostId: string, ...extra: unknown[]) => {
+    if (extra.length) throw new Error('MOBILE_BAD_ARGUMENT')
+    return gateway.peerClient(hostId).create()
+  })
+  ipc.handle('mobile:peerList', (_event, hostId: string) => gateway.peerClient(hostId).list())
+  ipc.handle('mobile:peerRead', (_event, hostId: string, sessionId: string, before?: string) =>
+    gateway.peerClient(hostId).read(sessionId, before),
+  )
+  ipc.handle('mobile:peerSend', (_event, hostId: string, sessionId: string, text: string, clientMessageId: string) =>
+    gateway.peerClient(hostId).send(sessionId, text, clientMessageId),
+  )
+  ipc.handle('mobile:peerStop', (_event, hostId: string, sessionId: string, turnId: string) =>
+    gateway.peerClient(hostId).stop(sessionId, turnId),
+  )
+  ipc.handle('mobile:peerUnwatch', (_event, hostId: string, sessionId: string) =>
+    gateway.peerClient(hostId).unwatch(sessionId),
+  )
   ipc.handle('mobile:setSessionChoices', (_event, choices) => store.setSessionChoices(choices))
   ipc.handle('mobile:setPrefs', (_e, patch: Partial<MobilePrefs>) => {
     const wasEnabled = store.prefs.enabled

@@ -7,6 +7,24 @@ import { MAX_OUTPUT, clip } from '../output'
 import { codexCommandParts } from './command'
 import { codexGeneratedImage, codexGenerationFailure, codexViewedImage } from './images'
 
+function toolOutput(raw: Message): string {
+  if (raw.type !== 'mcpToolCall' || raw.tool !== 'read_audio')
+    return raw.error ? JSON.stringify(raw.error) : raw.result ? JSON.stringify(raw.result) : string(raw.output)
+  if (raw.error) return string(object(raw.error).message) || string(raw.error) || 'read_audio failed'
+  if (!raw.result) return raw.output ? 'Audio' : ''
+  const content = Array.isArray(raw.result) ? raw.result : array(object(raw.result).content)
+  const summary: string[] = []
+  for (const block of content) {
+    const part = object(block)
+    if (part.type === 'text' && string(part.text)) summary.push(string(part.text))
+    if (part.type === 'audio') {
+      const mime = string(part.mimeType ?? part.mime_type)
+      summary.push(/^audio\/[\w.+-]+$/.test(mime) ? mime : 'Audio')
+    }
+  }
+  return summary.join('\n') || 'Audio'
+}
+
 export function codexChanges(value: unknown): FileChange[] {
   return array(value)
     .map((raw): FileChange => {
@@ -249,9 +267,7 @@ export class CodexTranslator {
           (spawns ? stripAgnesTag(string(raw.prompt)) : string(raw.command || raw.query || raw.prompt || raw.path)) ||
           string(raw.tool || raw.name) ||
           type,
-        output: clip(
-          raw.error ? JSON.stringify(raw.error) : raw.result ? JSON.stringify(raw.result) : string(raw.output),
-        ),
+        output: clip(toolOutput(raw)),
         status,
         ...(image ? { images: [image] } : {}),
       }

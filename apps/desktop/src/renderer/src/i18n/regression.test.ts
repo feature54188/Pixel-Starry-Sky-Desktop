@@ -34,6 +34,7 @@ import { feedbackMessages } from '../../../shared/i18n/feedbackMessages'
 import { quotaEstimateMessages } from '../../../shared/i18n/quotaEstimateMessages'
 import { trayMessages } from '../../../shared/i18n/trayMessages'
 import { mobileMessages } from '../../../shared/i18n/mobileMessages'
+import { peerMessages } from '../../../shared/i18n/peerMessages'
 import { imMessages } from '../../../shared/i18n/imMessages'
 import { editorMessages } from '../../../shared/i18n/editorMessages'
 import { codingDictionaries } from '../../../shared/i18n/codingMessages'
@@ -140,6 +141,7 @@ const dictionaries: Record<string, Record<string, unknown>> = {
   quotaEstimateMessages,
   trayMessages,
   mobileMessages,
+  peerMessages,
   imMessages,
   editorMessages,
   ...codingDictionaries,

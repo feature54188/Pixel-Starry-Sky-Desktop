@@ -12,6 +12,7 @@ export interface InterruptOptions {
 export interface EngineCaps {
   /** 可直接发送图片内容块；缺省表示未接入。 */
   imageInput?: boolean
+  audioInput?: boolean
   /** 能中断当前这一轮 */
   interrupt: boolean
   /** 能恢复以前的会话 */

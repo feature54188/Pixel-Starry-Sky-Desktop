@@ -1,6 +1,6 @@
 import { ENGINE_ORDER } from '@pixelsky/protocol'
 import { connections } from '@/connection'
-import type { PhoneModelChoice, PhoneSource, PhoneSources, SessionRecord } from '@pixelsky/protocol'
+import type { EngineModel, PhoneModelChoice, PhoneSource, PhoneSources, SessionRecord } from '@pixelsky/protocol'
 import { L } from '@/i18n'
 import type { ModeOption } from './mode'
 
@@ -32,6 +32,19 @@ export function sourceModels(s: PhoneSources | null, key: string): string[] | nu
   if (key.startsWith('platform:')) return s?.platform?.find(p => p.id === key.slice(9))?.models ?? []
   if (key.startsWith('provider:')) return s?.providers.find(p => p.id === key.slice(9))?.models ?? []
   return null
+}
+
+export function effortModel(
+  sources: PhoneSources | null,
+  routeModels: readonly string[] | null,
+  catalog: readonly EngineModel[] | null,
+  id: string | null,
+) {
+  if (!id) return
+  if (routeModels === null) return catalog?.find(model => model.id === id)
+  if (!routeModels.includes(id)) return
+  const efforts = sources?.modelEfforts?.[id]
+  if (Array.isArray(efforts)) return { id, efforts }
 }
 
 export function confirmSource(s: PhoneSources, from: string, to: string): boolean {

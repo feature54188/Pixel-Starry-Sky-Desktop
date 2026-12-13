@@ -16,6 +16,57 @@ import 'fake_desktop.dart';
 const _ws426 = WebSocketException('not upgraded');
 
 void main() {
+  test('本地令牌只发到指定局域网 WebSocket，不经正式站线路', () async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+    final accepted = Completer<WebSocket>();
+    server.listen((request) async {
+      expect(request.uri.toString(), '/v1/bridge/ws?role=phone');
+      final protocols = request.headers['sec-websocket-protocol']!.join(',');
+      expect(protocols, contains('bearer.local.test'));
+      accepted.complete(await WebSocketTransformer.upgrade(request));
+    });
+    final url = Uri.parse(
+      'ws://localhost:${server.port}/v1/bridge/ws?role=phone',
+    );
+    final socket = await connectRouted(url, bridgeProtocols('local.test'));
+    final peer = await accepted.future;
+    final received = Completer<Object>();
+    final closed = Completer<void>();
+    socket.listen(received.complete, onDone: (_) => closed.complete());
+    peer.add('{"type":"desktop_online"}');
+    expect(await received.future, '{"type":"desktop_online"}');
+    await peer.close();
+    await closed.future.timeout(const Duration(seconds: 5));
+    socket.close();
+  });
+
+  test('本地令牌拒绝公网目标和中转重定向', () async {
+    final protocols = bridgeProtocols('local.test');
+    await expectLater(
+      connectRouted(
+        Uri.parse('wss://$cdnHost/v1/bridge/ws?role=phone'),
+        protocols,
+      ),
+      throwsA(isA<WebSocketException>()),
+    );
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+    var requests = 0;
+    server.listen((request) async {
+      requests++;
+      await request.response.redirect(Uri.parse('/other'));
+    });
+    final url = Uri.parse(
+      'ws://127.0.0.1:${server.port}/v1/bridge/ws?role=phone',
+    );
+    await expectLater(
+      connectRouted(url, protocols),
+      throwsA(isA<WebSocketException>()),
+    );
+    expect(requests, 1);
+  });
+
   test('三档顺序从当前档起、绕回前面；只认正式站的两个域名', () {
     expect(tierOrder(RouteTier.cdn), [
       RouteTier.cdn,

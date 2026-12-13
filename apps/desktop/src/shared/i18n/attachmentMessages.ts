@@ -1,6 +1,23 @@
 // 输入框里的文本文件附件（docs/ui/composer-file-attachments.md）；宿主报的错（protocol/files.ts）也在这里翻译
 export const attachmentMessages = {
-  'composer.file.add': { zh: '图片或文件', en: 'Image or file' },
+  'composer.file.add': { zh: '图片、音视频或文件', en: 'Media or files' },
+  'composer.media.drop': { zh: '松开以添加图片、音视频或文件', en: 'Drop to add images, audio, video or files' },
+  'composer.media.native': { zh: '原生音频', en: 'Native audio' },
+  'composer.media.eligible': { zh: 'Astra 可直传', en: 'Astra compatible' },
+  'composer.media.routing': {
+    zh: '仅 Codex 的 GPT-6.3 Astra 接收原生音频，其他情况只接收路径引用。',
+    en: 'Only GPT-6.3 Astra in Codex receives native audio. Otherwise only the path is sent.',
+  },
+  'composer.media.playAudio': { zh: '试听音频 {p0}', en: 'Play audio: {p0}' },
+  'composer.media.playVideo': { zh: '播放视频 {p0}', en: 'Play video: {p0}' },
+  'composer.media.unavailable': {
+    zh: '无法从本机读取预览。文件可能已移动、变更或未经授权，请重新添加原文件。',
+    en: 'No local preview. The file may have moved, changed or not been authorized. Add the original file again.',
+  },
+  'composer.media.reselect': {
+    zh: '请重新添加原文件以恢复试听或播放，已有引用仍可发送。',
+    en: 'Add the original file again to preview it. You can still send the existing reference.',
+  },
   'composer.file.drop': { zh: '松开以添加图片或文件', en: 'Drop to add images or files' },
   'composer.file.tooLarge': {
     zh: '{p0} 太大，文件不能超过 50 MB',

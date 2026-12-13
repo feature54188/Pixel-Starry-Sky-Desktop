@@ -1,5 +1,18 @@
-import type { MessageInput, QueuedMessage, QueueSettings, SendReceipt, SessionRecord } from '@pixelsky/protocol'
-import { EFFORTS, ENGINES, PROVIDER_ID, validateFiles, validateImages } from '@pixelsky/protocol'
+import {
+  EFFORTS,
+  ENGINES,
+  PROVIDER_ID,
+  supportsPersistentEffort,
+  validateFiles,
+  validateImages,
+  type Effort,
+  type EngineId,
+  type MessageInput,
+  type QueuedMessage,
+  type QueueSettings,
+  type SendReceipt,
+  type SessionRecord,
+} from '@pixelsky/protocol'
 
 export interface QueueFile {
   items: QueuedMessage[]
@@ -7,9 +20,21 @@ export interface QueueFile {
   receipts: SendReceipt[]
 }
 
+export function effortForModel(
+  engine: EngineId,
+  model: string | null,
+  effort: Effort | null | undefined,
+  inherited?: Pick<SessionRecord, 'model' | 'effort'>,
+): Effort | null {
+  const value = effort === undefined ? (inherited?.effort ?? null) : effort
+  if (value !== 'persistent') return value
+  if (engine === 'codex' && model === null && (effort !== undefined || inherited?.model === null)) return value
+  return supportsPersistentEffort(engine, model) ? value : null
+}
+
 export const queueSettings = (r: SessionRecord): QueueSettings => ({
   model: r.model,
-  effort: r.effort,
+  effort: effortForModel(r.nextEngine ?? r.engine, r.model, r.effort),
   platform: r.platform ? { ...r.platform } : null,
   provider: r.provider ? { id: r.provider.id } : null,
   // 选了别的引擎还没生效时（运行中改的），新消息按新引擎算
@@ -63,7 +88,7 @@ export function messageInput(
     ...(files.length ? { files } : {}),
     settings: {
       model: s.model,
-      effort: s.effort,
+      effort: effortForModel(engine, s.model, s.effort),
       platform: p ? { groupId: p.groupId, account: p.account } : null,
       provider: c ? { id: c.id } : null,
       ...(engine ? { engine } : {}),

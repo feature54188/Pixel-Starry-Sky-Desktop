@@ -12,6 +12,7 @@ import { providersFor, useProviders } from '@/features/account/providers'
 import { savedTypes, setSubagentSettings, useSubagentSettings } from './subagents'
 import { SubagentTypeCard, TYPE_ICONS, minutesLabel, typeName, type SiteContext } from './SubagentTypeCard'
 import { AgnesAdvisorCard } from './AgnesAdvisorCard'
+import { DelegationSettings } from './DelegationSettings'
 import { useUnsavedCheck } from './unsavedEdits'
 import {
   SUBAGENT_TEMPLATES,
@@ -130,6 +131,8 @@ export function SubagentsSection({ openChannels }: { openChannels: () => void })
         </span>
       </div>
       <p className="mt-2 text-meta text-fg-faint @3xl:hidden">{tr('subagentRoute.scope')}</p>
+
+      <DelegationSettings />
 
       <div className="mt-6 grid items-start gap-6 @4xl:grid-cols-[minmax(0,1fr)_20rem]">
         <section className="min-w-0">

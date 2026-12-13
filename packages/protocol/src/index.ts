@@ -185,6 +185,7 @@ export {
   FILE_INLINE_BYTES,
   FILE_TAIL_BYTES,
   FILE_STAGE_CHUNK_BYTES,
+  MAX_AUDIO_BYTES,
   MAX_FILE_BYTES,
   MAX_FILE_COUNT,
   MAX_PATH_REFERENCE_BYTES,
@@ -193,8 +194,10 @@ export {
   STAGE_IDLE_MS,
   MAX_FILE_TEXT_TOTAL,
   STAGED_FILE_TTL_MS,
+  audioFiles,
   fileAttachmentBlock,
   fileShownLines,
+  isNativeAudioPath,
   messageWithFiles,
   validateFiles,
 } from './files'
@@ -232,7 +235,7 @@ export type {
   DeliveryType,
 } from './artifacts'
 export { deliveryType } from './artifacts'
-export { mediaMime, MEDIA_CHUNK_BYTES, type MediaPreview } from './media'
+export { isAstraAudioModel, mediaMime, MEDIA_CHUNK_BYTES, type MediaPreview } from './media'
 export type {
   UsageBucket,
   UsageDimension,
@@ -334,6 +337,7 @@ export type { IpcChannelName, IpcChannelSpec, IpcKind, IpcRoute, IpcSpecial, Ipc
 export { IPC_CONTRACT, REMOTE_PROTOCOL } from './ipc/contract'
 export type { EngineDescriptor } from './engines'
 export { ENGINES, ENGINE_ORDER, isNewerVersion } from './engines'
+export { modelEfforts, resolveModelCapabilities, supportsPersistentEffort } from './model-capabilities'
 export type { PhoneModelChoice, PhoneSource, PhoneSources } from './types/mobile-sources'
 export { joinArgs, splitArgs } from './launchArgs'
 export type { CodedErrorInfo, ErrorParams } from './errors'

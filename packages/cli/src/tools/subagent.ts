@@ -22,7 +22,7 @@ import {
   isPermissionMode,
   ruleKey,
 } from '../extensions/approval.ts'
-import { mcpChildEnv } from '../extensions/mcp.ts'
+import { MCP_FILE_ENV, mcpChildEnv } from '../extensions/mcp.ts'
 
 export const SUBAGENT_TOOL = 'task'
 export const SUBAGENT_ENV = 'PIXELSKY_SUBAGENT'
@@ -836,6 +836,7 @@ export function createSubagentExtension(options: SubagentOptions): ExtensionFact
               : `${progress.label}: working…`
           onUpdate?.({ content: [{ type: 'text', text: line }], details: { ...progress } })
         }
+        let childMcp: ReturnType<typeof mcpChildEnv> | undefined
         // 起一个子进程跑完这个任务；model 为 null 时用子进程自己的默认模型
         const attempt = async (model: { provider: string; id: string } | null): Promise<void> => {
           const readOnly = type.tools === 'read'
@@ -847,9 +848,10 @@ export function createSubagentExtension(options: SubagentOptions): ExtensionFact
             instructions: type.instructions,
           })
           // 只读的关了 MCP，不给桌面端的服务器文件：不然 mcp.ts 照样注册，Pi 报「no loaded extension connects MCP servers」
+          const { [MCP_FILE_ENV]: _parentFile, ...inherited } = env
           const childEnv = {
-            ...env,
-            ...(readOnly ? {} : mcpChildEnv()),
+            ...inherited,
+            ...childMcp?.env,
             [SUBAGENT_ENV]: '1',
             [SUBAGENT_TYPE_ENV]: type.id,
             ...(routed && routeSecret
@@ -973,6 +975,7 @@ ${progress.result}`
         progress.queued = false
         progress.startedAt = Date.now()
         try {
+          if (type.tools !== 'read') childMcp = mcpChildEnv()
           await attempt(routed ? { provider: SUBAGENT_PROVIDER, id: text(routed.model.id) } : selectedModel)
           // 单独的站点出错、子智能体还没动手（没有工具调用）：改走主会话的模型重来一次，结果里写明
           if (routed && fallback && parent && progress.state === 'failed' && progress.toolCalls === 0) {
@@ -992,6 +995,7 @@ ${progress.result}`
           }
         } finally {
           release()
+          childMcp?.dispose?.()
           progress.durationMs = Date.now() - progress.startedAt
           pi.appendEntry(SUBAGENT_ENTRY, { ...progress, toolCallId })
         }

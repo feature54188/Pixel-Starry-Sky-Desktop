@@ -1,4 +1,4 @@
-import { PanelsTopLeft } from 'lucide-react'
+import { PanelsTopLeft, Smartphone } from 'lucide-react'
 import { useI18n } from '@/i18n/I18nProvider'
 import { tr } from '@/i18n/core'
 import { CountBadge, useComingSoon } from '@/ui'
@@ -112,6 +112,14 @@ export function SidebarNav({
       </SidebarRow>
       <BoardEntry />
       <ChannelsEntry />
+      <SidebarRow
+        selected={page === 'peers'}
+        onClick={() => setPage('peers')}
+        aria-current={page === 'peers' ? 'page' : undefined}
+      >
+        <Smartphone size={16} strokeWidth={1.5} className="shrink-0 text-fg-muted" />
+        <span className="min-w-0 flex-1 truncate">{tr('peer.title')}</span>
+      </SidebarRow>
       <SidebarRow
         selected={page === 'templates'}
         onClick={() => setPage('templates')}

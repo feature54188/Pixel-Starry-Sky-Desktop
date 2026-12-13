@@ -48,6 +48,7 @@ import { showWorkbench, usePage } from '../features/layout/page'
 import { TeamTemplatesPage } from '../features/channels/TeamTemplatesPage'
 import { ChannelsPage } from '../features/channels/ChannelsPage'
 import { TaskBoardPage } from '../features/board/TaskBoardPage'
+import { PeerSessionsPage } from '../features/mobile/peers/PeerSessionsPage'
 import { useTheme } from '../features/appearance/ThemeProvider'
 
 /** 各栏宽度，需与对应组件的 class 保持一致（docs/ui/workbench.md §2.1） */
@@ -239,7 +240,7 @@ export function App() {
   // 窄窗口下侧边栏和右侧面板不同时打开：打开一个时如果放不下，就收起另一个
   const togglePanel = () => {
     // 任务看板没有右侧面板（docs/ui/task-board.md §2）
-    if (page === 'board' || page === 'templates') return
+    if (page === 'board' || page === 'templates' || page === 'peers') return
     // 频道页：面板开关和 Ctrl+Alt+B 开合成员面板，放不下时先收起侧栏
     if (!onWorkbench) {
       const next = !membersShown
@@ -406,6 +407,7 @@ export function App() {
               {page === 'channels' && <ChannelsPage membersShown={membersShown} onToggleMembers={togglePanel} />}
               {page === 'templates' && <TeamTemplatesPage />}
               {page === 'board' && <TaskBoardPage />}
+              {page === 'peers' && <PeerSessionsPage />}
             </div>
           </div>
         </>

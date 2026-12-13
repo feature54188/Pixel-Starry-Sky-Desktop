@@ -2,6 +2,8 @@
 
 **像素星空**：一个桌面端 AI 编程工作台。在一个窗口里管理本机和云端机器、项目、会话，让 Claude Code、Codex 或像素星空自带的引擎（Pixel）帮你写代码。
 
+让主模型派发任务、转交本轮选中的图文或音频，见[本机跨引擎调度与审批](DELEGATION.md)。
+
 ## 下载
 
 到 [Releases](https://github.com/feature54188/Pixel-Starry-Sky-Desktop/releases) 下载。正式版和带 `-beta` 的测试版均由 GitHub Actions 打包 Windows（安装版 exe）、macOS（dmg，Intel 和 Apple 芯片）和 Linux（AppImage 和 deb）。
@@ -10,6 +12,20 @@
 
 - Windows 第一次运行会提示「未知发布者」，点「更多信息 → 仍要运行」。
 - macOS 第一次打开会被系统拦住，到「系统设置 › 隐私与安全性」里点「仍要打开」。macOS 上不能自动更新，有新版时会提示去下载。
+
+## 手机与电脑双向会话
+
+手机可独立聊天，也可让已配对的电脑查看、接着聊或新建会话。两个方向[分别授权](PEER_SESSIONS.md)。[手机本机工具](PEER_SESSIONS.md#手机本机工具)每轮默认关闭，只能在手机上启用并逐项确认，电脑不能调用。
+
+## 预览音视频，让 Astra 听音频
+
+在本机 Codex 会话里选 `gpt-6.3-astra`。客户端只对 Codex 的这个模型强制开启原生音频输入，不按模型来源屏蔽；服务端是否接收取决于所用线路。
+
+- **附件**：把 WAV、MP3 或 M4A（每个不超过 20 MiB）拖进输入框，确认卡片显示「原生音频」再发送。点音视频附件卡片可预览；视频只发路径引用，不会把画面发给模型。
+- **本机工具**：例如工作目录里有 `demo.wav`，可直接发给主会话：“请调用 `pixelsky_audio.read_audio({"path":"demo.wav","start":10,"duration":15})`，描述从第 10 秒开始的 15 秒里有哪些声音。”
+- 工具只读当前工作目录或已授权附加目录内的文件（最多 512 MiB）。默认从第 0 秒读 30 秒，每次最多 60 秒。常规单声道或双声道 PCM16 WAV 可直接读取，MP3 等其他支持的格式需要本机 `ffmpeg`。
+
+**隐私提醒**：原生音频附件和工具截取的声音都会发给当前模型，不是纯本地处理或先转成文字。调度时若主模型明确选中本轮音频附件，还会发给支持原生音频的子模型。
 
 ## 批量导入项目
 
@@ -55,6 +71,8 @@ pnpm dist          # 打包 Windows 安装包到 apps/desktop/release/
 ```
 
 macOS、Linux 的安装包要在对应系统上打：`pnpm --filter @pixelsky/desktop dist:mac`、`pnpm --filter @pixelsky/desktop dist:linux`。
+
+如需通过 SSH 连接自己在 Linux 上启动的常驻会话 Host，见[启用方式与限制](HEADLESS.md)。
 
 **Electron 下载失败（`fetch failed`）**：电脑走代理时，Node 默认不使用系统代理。设置 `NODE_USE_ENV_PROXY=1` 后重装：
 

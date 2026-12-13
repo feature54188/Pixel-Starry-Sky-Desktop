@@ -408,12 +408,15 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
       })
       break
     case 'model/list':
-      response(m, { data: models, nextCursor: null })
+      response(m, {
+        data: process.env.FAKE_CODEX_MODELS ? JSON.parse(process.env.FAKE_CODEX_MODELS) : models,
+        nextCursor: null,
+      })
       break
     case 'config/read':
       response(m, {
         config: {
-          ...(process.env.FAKE_CODEX_NO_MODEL ? {} : { model: 'fake-codex' }),
+          ...(process.env.FAKE_CODEX_NO_MODEL ? {} : { model: process.env.FAKE_CODEX_CURRENT_MODEL ?? 'fake-codex' }),
           model_provider: process.env.FAKE_CODEX_PROVIDER ?? 'fake',
           windows: { sandbox: 'elevated' },
           ...(process.env.FAKE_CODEX_ADVISOR

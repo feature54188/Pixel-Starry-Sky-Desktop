@@ -8,6 +8,7 @@ import type { AppInfoBridge } from './app-info'
 import type { UpdateBridge } from './update'
 import type { UpdateState } from '../shared/types/update'
 import type { EngineBridge } from './engine'
+import { delegationBridge } from './delegation'
 import type { FilesBridge, EditorBridge } from './workspace'
 import type { WindowState } from '../shared/types/window'
 import type { WindowBridge } from './window'
@@ -21,11 +22,13 @@ import type { ProjectToolsBridge } from './project-tools'
 import type { NotificationClick } from '../shared/types/notifications'
 import type { NotificationsBridge } from './notifications'
 import type { ArtifactsBridge } from './artifacts'
+import { attachmentMediaBridge, sendWithMedia } from './attachment-media'
 import type { ExportBridge } from './export'
 import type { LogBridge } from './log'
 import type { TrayBridge } from './tray'
 import type { MobileBridge } from './mobile'
 import type { MobileState } from '../shared/types/mobile'
+import type { PeerChange } from '../shared/types/peer-sessions'
 import type { ImBridgeApi } from './im'
 import type { ImState } from '../shared/types/im'
 import type { SettingsSyncBridge } from './settings-sync'
@@ -154,7 +157,7 @@ const engine: EngineBridge = {
   openSession: id => call('engine:openSession', id),
   image: (id, itemId, imageId) => call('engine:image', id, itemId, imageId),
   item: (id, itemId) => call('engine:item', id, itemId),
-  send: (id, text) => call('engine:send', id, text),
+  send: (id, input) => sendWithMedia(call, id, input),
   context: (id, detail) => call('engine:context', id, detail),
   compact: id => call('engine:compact', id),
   cancelQueued: (id, queueId) => call('engine:cancelQueued', id, queueId),
@@ -638,6 +641,22 @@ const mobile: MobileBridge = {
   setAccess: (id, access, desktopPermissions) => call('mobile:setAccess', id, access, desktopPermissions),
   seats: () => call('mobile:seats'),
   removeCloudDevice: id => call('mobile:removeCloudDevice', id),
+  peerHosts: () => call('mobile:peerHosts'),
+  peerCreate: async (hostId, ...extra: unknown[]): Promise<string> => {
+    if (extra.length) throw new Error('MOBILE_BAD_ARGUMENT')
+    return call('mobile:peerCreate', hostId)
+  },
+  peerList: hostId => call('mobile:peerList', hostId),
+  peerRead: (hostId, sessionId, before) => call('mobile:peerRead', hostId, sessionId, before),
+  peerSend: (hostId, sessionId, text, clientMessageId) =>
+    call('mobile:peerSend', hostId, sessionId, text, clientMessageId),
+  peerStop: (hostId, sessionId, turnId) => call('mobile:peerStop', hostId, sessionId, turnId),
+  peerUnwatch: (hostId, sessionId) => call('mobile:peerUnwatch', hostId, sessionId),
+  onPeerChange: cb => {
+    const listener = (_event: Electron.IpcRendererEvent, change: PeerChange): void => cb(change)
+    on('mobile:peerChanged', listener)
+    return () => ipcRenderer.removeListener('mobile:peerChanged', listener)
+  },
   onChange: cb => {
     const listener = (_event: Electron.IpcRendererEvent, value: MobileState): void => cb(value)
     on('mobile:changed', listener)
@@ -797,6 +816,7 @@ contextBridge.exposeInMainWorld('pixelsky', {
       return () => ipcRenderer.removeListener('subagents:changed', listener)
     },
   } satisfies import('../shared/types/subagents').SubagentsBridge,
+  delegation: delegationBridge(call),
   sessionStatus: {
     get: () => call('sessionStatus:get'),
     refresh: sessionId => call('sessionStatus:refresh', sessionId),
@@ -875,6 +895,7 @@ contextBridge.exposeInMainWorld('pixelsky', {
   terminal,
   notifications,
   artifacts,
+  attachmentMedia: attachmentMediaBridge(call),
   conversationExport,
   extensions: {
     state: ref => call('extensions:state', ref),

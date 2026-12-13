@@ -13,13 +13,14 @@ const model = (id: string, inputModalities: string[]) => ({
 const catalog: EngineCatalog = {
   outputStyles: [],
   currentOutputStyle: null,
-  models: [model('gpt-6.1-sol', ['text', 'image']), model('text-only', ['text'])],
+  models: [model('gpt-6.1-sol', ['text', 'image']), model('text-only', ['text']), model('unknown-input', [])],
   currentModel: 'gpt-6.1-sol',
 }
 
 describe('codexModelSees', () => {
-  it('自己登录的会话按 Codex 目录', () => {
+  it('自己登录的会话按 Codex 目录，空模态按引擎能力，明确纯文本则拦截', () => {
     expect(codexModelSees(catalog, 'gpt-6.1-sol', false)).toBe(true)
+    expect(codexModelSees(catalog, 'unknown-input', false)).toBe(true)
     expect(codexModelSees(catalog, 'text-only', false)).toBe(false)
   })
 

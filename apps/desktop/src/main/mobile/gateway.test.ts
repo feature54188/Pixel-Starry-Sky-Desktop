@@ -17,11 +17,13 @@ import {
   pairRequest,
   type Codec,
   type Keypair,
+  type RpcHandler,
 } from '@pixelsky/link'
 import {
   type AccountQuota,
   codedError,
   ENGINES,
+  IPC_CONTRACT,
   type ImageAttachment,
   type Item,
   type SearchResult,
@@ -67,6 +69,7 @@ class Phone {
   readonly key: Keypair = generateKeypair()
   readonly results: unknown[] = []
   readonly events: unknown[] = []
+  readonly handle = vi.fn<RpcHandler>()
   rpc: RpcCore | null = null
   private channel: SecureChannel | null = null
   private handshake: ((body: Uint8Array) => void) | null = null
@@ -100,7 +103,7 @@ class Phone {
           () => rpc?.close(),
           codec,
         )
-        rpc = new RpcCore(m => void channel.send(m))
+        rpc = new RpcCore(message => void channel.send(message), this.handle)
         rpc.onEvent = (_c, data) => this.events.push(data)
         this.channel = channel
         this.rpc = rpc
@@ -255,6 +258,349 @@ describe('MobileGateway pairing', () => {
   })
 })
 
+describe('MobileGateway peer-sessions v1', () => {
+  const features = { batch: true, peerSessions: 1 }
+  const offline = { id: 'p1', name: '测试手机', online: false, access: 'view' }
+  const session = { id: 'same', title: '本地会话', model: 'model', state: 'running', updatedAt: 1200, turnId: 'turn' }
+  const page = {
+    session,
+    messages: [{ id: 'first', role: 'user', text: '你好', createdAt: 1100 }],
+    before: 'cursor',
+    seq: 1,
+  }
+
+  it('uses the encrypted RpcCore in reverse with the paired identity and independent grant', async () => {
+    const peerChanged = vi.fn()
+    const fixture = setup({ peerChanged })
+    const { gateway, devices } = fixture
+    gateways.push(gateway)
+    const phone = await paired(fixture)
+    devices[0].access = 'view'
+    phone.handle.mockImplementation((method, args) => {
+      if (method === 'peer:info') return { access: 'act', id: 'other', name: '冒充' }
+      if (method === 'peer:list') return [session]
+      if (method === 'peer:read') return args[1] === null ? page : { ...page, before: null, messages: [] }
+      return null
+    })
+    expect(await gateway.peerHosts()).toEqual([])
+    expect(await phone.call('hello', features)).toMatchObject({ peerSessions: 1, access: 'view' })
+    expect(await gateway.peerHosts()).toEqual([{ id: 'p1', name: '测试手机', online: true, access: 'act' }])
+    const client = gateway.peerClient('p1')
+    expect(await client.list()).toEqual([session])
+    expect(await client.read('same')).toEqual(page)
+    expect(await client.read('same', 'cursor')).toEqual({ ...page, before: null, messages: [] })
+    phone.rpc!.event('peer:changed', { offline: true })
+    phone.rpc!.event('peer:changed', { hostId: 'other', sessionId: 'same', offline: true, text: '不转发' })
+    await client.send('same', '  消息  ', 'client-id')
+    await client.stop('same', 'turn')
+    await client.unwatch('same')
+    expect(phone.handle.mock.calls).toEqual([
+      ['peer:info', []],
+      ['peer:list', []],
+      ['peer:read', ['same', null]],
+      ['peer:read', ['same', 'cursor']],
+      ['peer:send', ['same', '  消息  ', 'client-id']],
+      ['peer:stop', ['same', 'turn']],
+      ['peer:unwatch', ['same']],
+    ])
+    expect(peerChanged.mock.calls).toEqual([[{ hostId: 'p1' }], [{ hostId: 'p1', sessionId: 'same' }]])
+    await expect(phone.call('engine:send', 'same', 'hi')).rejects.toThrow('MOBILE_FORBIDDEN')
+    expect(fixture.calls).toEqual([])
+  })
+
+  it('never calls legacy or web peers back and exposes no peer IPC or RPC methods to phones', async () => {
+    const peerChanged = vi.fn()
+    const fixture = setup({ peerChanged })
+    const { gateway } = fixture
+    gateways.push(gateway)
+    const phone = await paired(fixture)
+    for (const offer of [{ batch: true }, { peerSessions: true }, { peerSessions: '1' }, { peerSessions: 2 }]) {
+      await phone.call('hello', offer)
+      expect(await gateway.peerHosts()).toEqual([])
+      expect(() => gateway.peerClient('p1')).toThrow('MOBILE_UNSUPPORTED')
+    }
+    phone.rpc!.event('peer:changed', { revoked: true })
+    const channels = Object.entries(IPC_CONTRACT).filter(([name]) => name.startsWith('mobile:peer'))
+    expect(channels).toHaveLength(8)
+    for (const [name, spec] of channels) {
+      expect(spec).toEqual(
+        name === 'mobile:peerChanged'
+          ? { kind: 'push', route: 'push', trust: 'none' }
+          : { kind: 'invoke', route: 'local', trust: 'sender' },
+      )
+      await expect(phone.call(name, 'p1')).rejects.toThrow('MOBILE_UNSUPPORTED')
+    }
+    await expect(phone.call('peer:info')).rejects.toThrow('MOBILE_UNSUPPORTED')
+    await expect(phone.call('peer:create')).rejects.toThrow('MOBILE_UNSUPPORTED')
+    expect(phone.handle).not.toHaveBeenCalled()
+    expect(peerChanged).not.toHaveBeenCalled()
+    expect(fixture.calls).toEqual([])
+  })
+
+  it('creates only with act, sends no configuration and propagates phone configuration errors', async () => {
+    const fixture = setup()
+    const { gateway } = fixture
+    gateways.push(gateway)
+    const phone = await paired(fixture)
+    await phone.call('hello', features)
+    const client = gateway.peerClient('p1')
+    phone.handle.mockReturnValueOnce({ access: 'view' })
+    await expect(client.create()).rejects.toThrow('MOBILE_FORBIDDEN')
+    expect(phone.handle.mock.calls).toEqual([['peer:info', []]])
+    phone.rpc!.event('peer:changed', {})
+    await phone.call('away', false)
+    phone.handle
+      .mockReturnValueOnce({ access: 'act' })
+      .mockReturnValueOnce('phone-session')
+      .mockRejectedValueOnce(new Error('PEER_NOT_CONFIGURED'))
+      .mockRejectedValueOnce(new Error('MOBILE_UNSUPPORTED'))
+      .mockReturnValueOnce([session])
+    expect(await client.create()).toBe('phone-session')
+    await expect(client.create()).rejects.toThrow('PEER_NOT_CONFIGURED')
+    await expect(client.create()).rejects.toThrow('MOBILE_UNSUPPORTED')
+    expect(await client.list()).toEqual([session])
+    expect(phone.handle.mock.calls.slice(1)).toEqual([
+      ['peer:info', []],
+      ['peer:create', []],
+      ['peer:create', []],
+      ['peer:create', []],
+      ['peer:list', []],
+    ])
+    expect(fixture.calls).toEqual([])
+  })
+
+  it('remembers only paired, authorized hosts as read-only offline and revokes an offline removal once', async () => {
+    const peerChanged = vi.fn()
+    const fixture = setup({ peerChanged })
+    const { gateway } = fixture
+    gateways.push(gateway)
+    const phone = await paired(fixture)
+    const legacy = await paired(fixture, 'legacy')
+    const denied = await paired(fixture, 'denied')
+    const unknown = await paired(fixture, 'unknown')
+    phone.handle.mockReturnValue({ access: 'act' })
+    denied.handle.mockReturnValue({ access: 'off' })
+    unknown.handle.mockReturnValue({ access: 'invalid' })
+    await phone.call('hello', features)
+    await legacy.call('hello')
+    await denied.call('hello', features)
+    await unknown.call('hello', features)
+    expect(await gateway.peerHosts()).toHaveLength(2)
+    expect(legacy.handle).not.toHaveBeenCalled()
+    const client = gateway.peerClient('p1')
+    peerChanged.mockClear()
+    gateway.phoneLeft('p1')
+    gateway.phoneLeft('p1')
+    expect(peerChanged).toHaveBeenCalledExactlyOnceWith({ hostId: 'p1', offline: true })
+    gateway.dropAll()
+    expect(await gateway.peerHosts()).toEqual([offline])
+    expect(() => gateway.peerClient('p1')).toThrow('MOBILE_DISCONNECTED')
+    await expect(client.create()).rejects.toThrow('MOBILE_DISCONNECTED')
+    expect(phone.handle.mock.calls).toEqual([['peer:info', []]])
+    peerChanged.mockClear()
+    fixture.devices.splice(0, 1)
+    gateway.revoke('p1')
+    gateway.revoke('p1')
+    expect(await gateway.peerHosts()).toEqual([])
+    expect(peerChanged).toHaveBeenCalledExactlyOnceWith({ hostId: 'p1', revoked: true })
+  })
+
+  it.each(['legacy', 'off'])('invalidates offline eligibility immediately on %s reconnect', async mode => {
+    const peerChanged = vi.fn()
+    const fixture = setup({ peerChanged })
+    const { gateway } = fixture
+    gateways.push(gateway)
+    const phone = await paired(fixture)
+    phone.handle.mockReturnValue({ access: 'view' })
+    await phone.call('hello', features)
+    await gateway.peerHosts()
+    gateway.phoneLeft('p1')
+    expect(await gateway.peerHosts()).toEqual([offline])
+    peerChanged.mockClear()
+    phone.handle.mockClear().mockReturnValue({ access: 'off' })
+    expect(await phone.connect(fixture.desktop.publicKey)).toBe(true)
+    await phone.call('hello', mode === 'legacy' ? { batch: true } : features)
+    await vi.waitFor(() => expect(peerChanged).toHaveBeenCalledWith({ hostId: 'p1', revoked: true }))
+    expect(peerChanged.mock.calls.filter(([change]) => change.revoked)).toHaveLength(1)
+    if (mode === 'legacy') {
+      expect(phone.handle).not.toHaveBeenCalled()
+      expect(await gateway.peerHosts()).toEqual([])
+    } else {
+      expect(await gateway.peerHosts()).toEqual([{ ...offline, online: true, access: 'off' }])
+    }
+    gateway.phoneLeft('p1')
+    expect(await gateway.peerHosts()).toEqual([])
+  })
+
+  it('does not restore a revoked host on disconnect or retain offline grants after an account change', async () => {
+    const peerChanged = vi.fn()
+    const fixture = setup({ peerChanged })
+    const { gateway } = fixture
+    gateways.push(gateway)
+    const first = await paired(fixture)
+    const second = await paired(fixture, 'second')
+    for (const phone of [first, second]) {
+      phone.handle.mockReturnValue({ access: 'act' })
+      await phone.call('hello', features)
+    }
+    await gateway.peerHosts()
+    first.rpc!.event('peer:changed', { revoked: true })
+    await first.call('away', false)
+    gateway.dropAll()
+    expect(await gateway.peerHosts()).toEqual([{ ...offline, id: 'second' }])
+    peerChanged.mockClear()
+    fixture.devices.splice(0)
+    gateway.dropAll()
+    expect(peerChanged).toHaveBeenCalledExactlyOnceWith({ hostId: 'second', revoked: true })
+    expect(await gateway.peerHosts()).toEqual([])
+  })
+
+  it('finishes tail reads across post-hello, directory and session events during encrypted calls', async () => {
+    const peerChanged = vi.fn()
+    const fixture = setup({ peerChanged })
+    const { gateway } = fixture
+    gateways.push(gateway)
+    const phone = await paired(fixture)
+    let seq = 0
+    phone.handle.mockImplementation(method => {
+      phone.rpc!.event('peer:changed', {})
+      phone.rpc!.event('peer:changed', { sessionId: 'same' })
+      if (method === 'peer:info') return { access: 'view' }
+      return { ...page, seq: ++seq }
+    })
+    await phone.call('hello', features)
+    phone.rpc!.event('peer:changed', {})
+    const client = gateway.peerClient('p1')
+    const [hosts, tail] = await Promise.all([gateway.peerHosts(), client.read('same')])
+    expect(hosts).toEqual([{ id: 'p1', name: '测试手机', online: true, access: 'view' }])
+    expect(tail.seq).toBe(1)
+    expect((await client.read('same')).seq).toBe(2)
+    expect(phone.handle.mock.calls.map(([method]) => method)).toEqual([
+      'peer:info',
+      'peer:read',
+      'peer:info',
+      'peer:read',
+    ])
+    expect(peerChanged).toHaveBeenCalledTimes(10)
+  })
+
+  it('isolates equal session IDs and grants between phones and only lists local live pairings', async () => {
+    const peerChanged = vi.fn()
+    const fixture = setup({ peerChanged })
+    const { gateway } = fixture
+    gateways.push(gateway)
+    const first = await paired(fixture, 'first')
+    const second = await paired(fixture, 'second')
+    first.handle.mockImplementation(method => (method === 'peer:info' ? { access: 'view' } : page))
+    second.handle.mockImplementation(method =>
+      method === 'peer:info' ? { access: 'act' } : { ...page, session: { ...session, title: '另一部手机' } },
+    )
+    await first.call('hello', features)
+    await second.call('hello', features)
+    expect(await gateway.peerHosts()).toHaveLength(2)
+    expect((await gateway.peerClient('first').read('same')).session.title).toBe('本地会话')
+    expect((await gateway.peerClient('second').read('same')).session.title).toBe('另一部手机')
+    await expect(gateway.peerClient('first').send('same', 'hi', 'id')).rejects.toThrow('MOBILE_FORBIDDEN')
+    first.handle.mockReturnValue({ access: 'off' })
+    peerChanged.mockClear()
+    first.rpc!.event('peer:changed', {})
+    first.rpc!.event('peer:changed', { hostId: 'second', revoked: true })
+    await first.call('away', false)
+    expect(peerChanged.mock.calls).toEqual([[{ hostId: 'first' }], [{ hostId: 'first', revoked: true }]])
+    await expect(gateway.peerClient('first').list()).rejects.toThrow('MOBILE_FORBIDDEN')
+    expect((await gateway.peerClient('second').read('same')).session.title).toBe('另一部手机')
+    fixture.devices.splice(0, 1)
+    expect(() => gateway.peerClient('first')).toThrow('MOBILE_DISCONNECTED')
+    expect(await gateway.peerHosts()).toEqual([{ id: 'second', name: '测试手机', online: true, access: 'act' }])
+    expect(() => gateway.peerClient('cloud-only')).toThrow('MOBILE_DISCONNECTED')
+    expect(() => gateway.peerClient('')).toThrow('MOBILE_BAD_ARGUMENT')
+  })
+
+  it('omits failed info and does not reuse a connection for a replacement pairing with the same ID', async () => {
+    const peerChanged = vi.fn()
+    const fixture = setup({ peerChanged })
+    const { gateway } = fixture
+    gateways.push(gateway)
+    const first = await paired(fixture, 'first')
+    const second = await paired(fixture, 'second')
+    first.handle.mockReturnValue({ access: 'act' })
+    second.handle.mockReturnValue({ access: 'bad' })
+    await first.call('hello', features)
+    await second.call('hello', features)
+    expect(await gateway.peerHosts()).toEqual([{ id: 'first', name: '测试手机', online: true, access: 'act' }])
+    const previous = gateway.peerClient('first')
+    fixture.devices[0] = { ...fixture.devices[0], publicKey: fixture.devices[1].publicKey }
+    peerChanged.mockClear()
+    first.rpc!.event('peer:changed', { sessionId: 'same' })
+    await first.call('away', false)
+    expect(await gateway.peerHosts()).toEqual([])
+    expect(() => gateway.peerClient('first')).toThrow('MOBILE_DISCONNECTED')
+    await expect(previous.send('same', 'hi', 'id')).rejects.toThrow('MOBILE_DISCONNECTED')
+    expect(first.handle.mock.calls).toEqual([['peer:info', []]])
+    expect(peerChanged).toHaveBeenCalledExactlyOnceWith({ hostId: 'first', revoked: true })
+  })
+
+  it('does not publish an old host when an encrypted info reply races a disconnect', async () => {
+    const fixture = setup()
+    const { gateway } = fixture
+    gateways.push(gateway)
+    const first = await paired(fixture, 'first')
+    const second = await paired(fixture, 'second')
+    let resolveInfo!: (value: unknown) => void
+    const delayed = new Promise(resolve => {
+      resolveInfo = resolve
+    })
+    first.handle.mockReturnValue({ access: 'act' })
+    second.handle.mockReturnValue(delayed)
+    await first.call('hello', features)
+    await second.call('hello', features)
+    const hosts = gateway.peerHosts()
+    await vi.waitFor(() => expect(gateway.peerClient('first').access).toBe('act'))
+    gateway.revoke('first')
+    resolveInfo({ access: 'off' })
+    expect(await hosts).toEqual([{ id: 'second', name: '测试手机', online: true, access: 'off' }])
+  })
+
+  it('retires the exact previous connection once, rejects its pending read and renegotiates from scratch', async () => {
+    const peerChanged = vi.fn()
+    const fixture = setup({ peerChanged })
+    const { gateway } = fixture
+    gateways.push(gateway)
+    const phone = await paired(fixture)
+    phone.handle.mockImplementation(method => (method === 'peer:info' ? { access: 'act' } : new Promise(() => {})))
+    await phone.call('hello', features)
+    await phone.call('hello', features)
+    const previous = gateway.peerClient('p1')
+    const pending = expect(previous.read('same')).rejects.toThrow('LINK_CLOSED')
+    await vi.waitFor(() => expect(phone.handle).toHaveBeenCalledWith('peer:read', ['same', null]))
+    expect(await phone.connect(fixture.desktop.publicKey)).toBe(true)
+    await pending
+    expect(await gateway.peerHosts()).toEqual([])
+    await expect(previous.list()).rejects.toThrow('MOBILE_DISCONNECTED')
+    previous.changed({ sessionId: 'same' })
+    previous.close()
+    phone.handle.mockImplementation(method => (method === 'peer:info' ? { access: 'view' } : page))
+    await phone.call('hello', features)
+    expect(await gateway.peerClient('p1').read('same')).toEqual(page)
+    previous.close('revoked')
+    previous.changed({ revoked: true })
+    expect(await gateway.peerHosts()).toEqual([{ ...offline, online: true }])
+    phone.rpc!.event('peer:changed', { sessionId: 'same' })
+    await phone.call('away', false)
+    gateway.phoneLeft('p1')
+    gateway.phoneLeft('p1')
+    gateway.dropAll()
+    expect(await gateway.peerHosts()).toEqual([offline])
+    expect(peerChanged.mock.calls).toEqual([
+      [{ hostId: 'p1' }],
+      [{ hostId: 'p1', offline: true }],
+      [{ hostId: 'p1' }],
+      [{ hostId: 'p1', sessionId: 'same' }],
+      [{ hostId: 'p1', offline: true }],
+    ])
+  })
+})
+
 describe('MobileGateway calls', () => {
   it('serves allowed calls over the encrypted channel', async () => {
     const t = setup()
@@ -267,6 +613,7 @@ describe('MobileGateway calls', () => {
       access: 'act',
       tools: true,
       queueMoveBefore: true,
+      peerSessions: 1,
     })
     const sessions = (await p.call('engine:sessions')) as SessionSummary[]
     expect(sessions.map(s => s.record.id)).toEqual(['new', 'old'])
@@ -1483,6 +1830,8 @@ describe('MobileGateway session settings', () => {
           return [
             record('cc', 'claude'),
             record('cx', 'codex'),
+            { record: { ...record('astra', 'codex').record, model: 'gpt-6.3-astra' }, state: 'idle' },
+            { record: { ...record('away', 'codex', 'ask', 'pixel').record, model: 'gpt-6.3-astra' }, state: 'running' },
             record('open', 'claude', 'full'),
             // 运行中选了像素星空、还没生效
             record('next', 'claude', 'ask', 'pixel'),
@@ -1589,6 +1938,164 @@ describe('MobileGateway session settings', () => {
     // Pixel 支持速度设置，具体模型 / 通道由适配器核对。
     await p.call('engine:updateSession', 'next', { fast: true })
     expect(mutations().at(-1)).toEqual(['engine:updateSession', ['next', { fast: true }, 'mobile']])
+  })
+
+  it('sources 只为新会话和输入框返回当前 Codex 线路与接口的 Astra 档位，不带账号和其它模型', async () => {
+    const sources = desktopSources()
+    const astra = 'gpt-6.3-astra'
+    const prefixed = `openai/${astra}`
+    sources.platform![0].models.push(astra, `${astra}-mini`)
+    sources.providers[0].models.push(prefixed, astra, `/${astra}`)
+    sources.modelEfforts = { hidden: ['persistent'] }
+    const phone = await paired(settingsSetup(sources).t)
+    const efforts = [...ENGINES.codex.caps.efforts, 'persistent']
+    for (const mode of ['composer', 'newSession']) {
+      const response = (await phone.call('sources', 'codex', mode)) as Record<string, unknown>
+      expect(response.modelEfforts).toEqual({ [astra]: efforts, [prefixed]: efforts })
+      expect(response).not.toHaveProperty('account')
+      expect(response).toMatchObject({ platform: sources.platform, providers: sources.providers })
+    }
+    expect(await phone.call('sources', 'codex')).not.toHaveProperty('modelEfforts')
+    expect(await phone.call('sources', 'pixel', 'composer')).not.toHaveProperty('modelEfforts')
+    const withoutAstra = await paired(settingsSetup().t)
+    expect(await withoutAstra.call('sources', 'codex', 'newSession')).not.toHaveProperty('modelEfforts')
+  })
+
+  it('已有 Astra 只改强度即可；换来源按新模型和下一轮引擎核对 persistent', async () => {
+    const sources = desktopSources()
+    const model = 'openai/gpt-6.3-astra'
+    sources.providers[0].models.unshift(model)
+    const { t: gateway, mutations } = settingsSetup(sources)
+    const phone = await paired(gateway)
+    const effort = 'persistent'
+    await phone.call('engine:updateSession', 'astra', { effort })
+    expect(mutations().at(-1)).toEqual(['engine:updateSession', ['astra', { effort }, 'mobile']])
+    const source = { kind: 'provider', id: 'p1' }
+    await phone.call('engine:updateSession', 'cx', { source, effort })
+    expect(mutations().at(-1)?.[1][1]).toMatchObject({ provider: { id: 'p1' }, model, effort })
+    await phone.call('engine:updateSession', 'cc', { source, model, effort, engine: 'codex' }, 'modelChoice')
+    expect(mutations().at(-1)?.[1][1]).toMatchObject({ engine: 'codex', model, effort })
+    const reject = (session: string, patch: Record<string, unknown>) =>
+      expect(phone.call('engine:updateSession', session, { ...patch, effort })).rejects.toThrow('MOBILE_BAD_ARGUMENT')
+    await reject('away', {})
+    await reject('astra', { model: 'opus' })
+    await reject('astra', { model: null })
+    await reject('astra', { source: { kind: 'platform', groupId: '34' } })
+    await reject('cc', { source, model })
+    expect(mutations()).toHaveLength(3)
+  })
+
+  it('自有 Astra 按最终型号核对目录：只改强度和显式传模型一致，每次请求只读一次', async () => {
+    const model = 'gpt-6.3-astra'
+    const efforts = ['ultra']
+    const catalog = vi.fn(() => ({
+      authType: 'chatgpt',
+      currentModel: 'gpt-5.5',
+      models: [{ id: model, efforts, ultrafast: true }],
+    }))
+    const writes: unknown[] = []
+    const gateway = setup({
+      call: async (channel, args) => {
+        if (channel === 'engine:catalog') return catalog()
+        if (channel === 'engine:sessions')
+          return [
+            { record: { id: 'own', engine: 'codex', model } },
+            { record: { id: 'proxy', engine: 'codex', model, provider: { id: 'p1' } } },
+          ]
+        writes.push(args)
+        return {}
+      },
+      local: {
+        defaultEngine: () => 'codex',
+        search: async () => ({}) as never,
+        sessionChoice: () => ({ kind: 'self', model }),
+        sources: async () => desktopSources(),
+      },
+    })
+    gateways.push(gateway.gateway)
+    const phone = await paired(gateway)
+    const effort = 'persistent'
+    const update = (id: string, patch: Record<string, unknown>) => phone.call('engine:updateSession', id, patch)
+    for (const request of [
+      () => update('own', { effort }),
+      () => update('own', { model, effort }),
+      () => update('proxy', { source: { kind: 'self' }, effort }),
+      () => phone.call('engine:createSession', { projectId: 'proj', effort }),
+    ]) {
+      catalog.mockClear()
+      await expect(request()).rejects.toThrow('MOBILE_BAD_ARGUMENT')
+      expect(catalog).toHaveBeenCalledTimes(1)
+    }
+    expect(writes).toHaveLength(0)
+    catalog.mockClear()
+    await update('own', { effort: 'ultra' })
+    await update('proxy', { effort })
+    expect(catalog).not.toHaveBeenCalled()
+    efforts.push(effort)
+    await update('own', { effort })
+    expect(catalog).toHaveBeenCalledTimes(1)
+    catalog.mockClear()
+    await update('own', { model, effort, fast: true, ultrafast: true })
+    expect(catalog).toHaveBeenCalledTimes(1)
+    expect(writes).toHaveLength(4)
+  })
+
+  it('新会话的合成目录和最终选定的来源都按模型提供 persistent', async () => {
+    const sources = desktopSources()
+    const model = 'proxy/openai/gpt-6.3-astra'
+    sources.providers[0].models = [model, 'gpt-6']
+    sources.platform![0].models = [model, 'gpt-6']
+    const { t: gateway, calls, mutations } = settingsSetup(sources, { kind: 'provider', id: 'p1', model })
+    const phone = await paired(gateway)
+    expect(await phone.call('engine:catalog', 'codex', 'newSession')).toMatchObject({
+      models: [
+        { id: model, efforts: [...ENGINES.codex.caps.efforts, 'persistent'] },
+        { id: 'gpt-6', efforts: ENGINES.codex.caps.efforts },
+      ],
+    })
+    const create = (patch: Record<string, unknown>) =>
+      phone.call('engine:createSession', { projectId: 'proj', effort: 'persistent', ...patch })
+    await create({})
+    expect(mutations().at(-1)?.[1][0]).toMatchObject({ model, effort: 'persistent', provider: { id: 'p1' } })
+    const source = { kind: 'platform', groupId: '34' }
+    await create({ source })
+    expect(mutations().at(-1)?.[1][0]).toMatchObject({ model, effort: 'persistent', platform: { groupId: '34' } })
+    await expect(create({ model: 'gpt-6' })).rejects.toThrow('MOBILE_BAD_ARGUMENT')
+    await expect(create({ source, model: 'gpt-6' })).rejects.toThrow('MOBILE_BAD_ARGUMENT')
+    await expect(create({ source, model, engine: 'claude' })).rejects.toThrow('MOBILE_BAD_ARGUMENT')
+    expect(mutations()).toHaveLength(2)
+    expect(calls.some(([channel]) => channel === 'engine:catalog')).toBe(false)
+    expect(ENGINES.codex.caps.efforts).not.toContain('persistent')
+  })
+
+  it('用电脑的实际默认型号核对 persistent，不能在 effortDefaults 伪造型号', async () => {
+    const model = 'gpt-6.3-astra'
+    const defaults = { model: null as string | null, effort: 'high' }
+    const reported = ['persistent']
+    const writes: unknown[] = []
+    const gateway = setup({
+      call: async (channel, args) => {
+        if (channel === 'engine:config') return { codex: { defaults } }
+        if (channel === 'engine:catalog') return { currentModel: model, models: [{ id: model, efforts: reported }] }
+        writes.push([channel, args])
+        if (channel === 'engine:setConfig') Object.assign(defaults, (args[1] as { defaults: object }).defaults)
+        return {}
+      },
+    })
+    gateways.push(gateway.gateway)
+    const phone = await paired(gateway)
+    const effort = 'persistent'
+    const create = () => phone.call('engine:createSession', { projectId: 'proj', engine: 'codex', effort })
+    const explicit = () => phone.call('engine:createSession', { projectId: 'proj', engine: 'codex', model, effort })
+    await create()
+    await explicit()
+    expect(await phone.call('effortDefaults', 'codex', { effort })).toMatchObject({ effort })
+    reported.length = 0
+    await expect(create()).rejects.toThrow('MOBILE_BAD_ARGUMENT')
+    await expect(explicit()).rejects.toThrow('MOBILE_BAD_ARGUMENT')
+    defaults.model = 'gpt-6'
+    await expect(phone.call('effortDefaults', 'codex', { model, effort })).rejects.toThrow('MOBILE_BAD_ARGUMENT')
+    expect(writes).toHaveLength(3)
   })
 
   it('给手机电脑上配好的来源，不带平台账号；旧电脑没有这个方法', async () => {

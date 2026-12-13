@@ -59,6 +59,7 @@ class _EffortDefaultsButtonsState extends State<EffortDefaultsButtons> {
       final changed = widget.patch.entries.any(
         (e) => defaults[e.key] != e.value,
       );
+      final sessionOnly = widget.patch['effort'] == 'persistent';
       return Wrap(
         children: [
           TextButton(
@@ -68,16 +69,18 @@ class _EffortDefaultsButtonsState extends State<EffortDefaultsButtons> {
             child: Text(L('恢复默认', 'Restore defaults')),
           ),
           TextButton(
-            onPressed: changed && widget.enabled
-                ? () => setState(
-                    () => current = widget.desktop.effortDefaults(
+            onPressed: changed && widget.enabled && !sessionOnly
+                ? () => setState(() {
+                    current = widget.desktop.effortDefaults(
                       widget.engine,
                       widget.patch,
-                    ),
-                  )
+                    );
+                  })
                 : null,
             child: Text(
-              changed
+              sessionOnly
+                  ? L('持久仅用于当前会话', 'Persistent: this conversation only')
+                  : changed
                   ? L('设为引擎默认', 'Save engine defaults')
                   : L('已是默认', 'Using defaults'),
             ),
@@ -591,10 +594,10 @@ class _SessionModeSheetState extends State<SessionModeSheet> {
         // 计划中：档位那组显示、改的是批准后回到哪一档
         final planning = inPlan(record);
         final level = planning ? planReturnOf(record) : permission;
-        EngineModel? current;
-        for (final m in _models ?? const <EngineModel>[]) {
-          if (m.id == model) current = m;
-        }
+        EngineModel? findModel(String? id) =>
+            effortModel(sources, sourceList, custom ? null : _models, id);
+        final current = findModel(model);
+        final canPersist = persistentAvailable(engine, current);
         final flags = objOrNull(widget.session.view.snapshot?['flags']);
         final fast = fastStatus(flags);
         if (sources?.composer == true) {
@@ -647,13 +650,18 @@ class _SessionModeSheetState extends State<SessionModeSheet> {
                   engine: engine,
                   enabled: canAct && !_busy,
                   patch: {
-                    if (caps?.efforts.isNotEmpty == true) 'effort': effort,
+                    if (caps?.efforts.isNotEmpty == true ||
+                        effort == 'persistent')
+                      'effort': effort,
                     if (caps?.fast == true) 'fast': record['fast'] == true,
                     if (caps?.thinkingSummaries == true)
                       'thinkingSummaries': record['thinkingSummaries'] == true,
                   },
                   reset: (d) => _apply({
-                    if (caps?.efforts.isNotEmpty == true) 'effort': d['effort'],
+                    if (caps?.efforts.isNotEmpty == true)
+                      'effort': d['effort'] == 'persistent' && !canPersist
+                          ? null
+                          : d['effort'],
                     if (caps?.fast == true) ...{
                       'fast': d['fast'],
                       'ultrafast': false,
@@ -715,7 +723,10 @@ class _SessionModeSheetState extends State<SessionModeSheet> {
                 onPick: (v) async {
                   final ask = sourceConfirm(sources, record, v);
                   if (ask != null && !await confirm(context, ask)) return;
-                  await _apply(sourcePatch(v));
+                  await _apply({
+                    ...sourcePatch(v),
+                    if (effort == 'persistent') 'effort': null,
+                  });
                 },
               ),
             ModeGroup(
@@ -788,18 +799,10 @@ class _SessionModeSheetState extends State<SessionModeSheet> {
                 // 线路 / 接口的模型由电脑对着那份列表核对；接口没列模型时在电脑上改
                 if (sourceList == null && custom) return;
                 // 新模型不支持现在的强度：一起退回默认（线路上的模型在引擎目录里查得到时也一样）
-                EngineModel? next;
-                for (final m in _models ?? const <EngineModel>[]) {
-                  if (m.id == v) next = m;
-                }
-                final drop =
-                    effort != null &&
-                    next != null &&
-                    next.efforts.isNotEmpty &&
-                    !next.efforts.contains(effort);
+                final next = findModel(v);
                 _apply({
                   'model': v.isEmpty ? null : v,
-                  if (drop) 'effort': null,
+                  if (!canKeepEffort(engine, next, effort)) 'effort': null,
                 });
               },
             ),

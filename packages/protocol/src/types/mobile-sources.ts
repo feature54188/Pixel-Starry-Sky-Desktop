@@ -12,6 +12,7 @@ export interface PhoneSources {
   platform: { id: string; name: string; rate: number; billing?: string; models: string[] }[] | null
   platformError: string | null
   providers: { id: string; name: string; models: string[] }[]
+  modelEfforts?: Record<string, import('./base').Effort[]>
   canPickSource?: boolean
   composer?: boolean
   desktopPermissions?: boolean

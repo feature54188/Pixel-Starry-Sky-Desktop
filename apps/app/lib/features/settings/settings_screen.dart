@@ -21,6 +21,7 @@ import '../feedback/feedback_screen.dart';
 import 'log_screen.dart';
 import '../pairing/add_computer_screen.dart';
 import '../pairing/texts.dart';
+import '../phone/phone_screen.dart';
 import '../session/approval_card.dart' show confirm;
 import '../../connection/route.dart';
 
@@ -176,8 +177,9 @@ class _SettingsScreenState extends State<SettingsScreen>
               // 有新版本（§16.1）
               UpdateBanner(s.updater),
               Section(
-                title: L('电脑', 'Computers'),
+                title: L('设备', 'Devices'),
                 children: [
+                  PhoneRow(onTap: () => openPhone(context)),
                   for (final p in s.connections.pairings)
                     _ComputerRow(
                       pairing: p,

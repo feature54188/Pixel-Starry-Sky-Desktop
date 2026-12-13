@@ -14,6 +14,7 @@ import {
   Puzzle,
   Search,
   Settings,
+  Smartphone,
   SquareKanban,
   SquareTerminal,
   UserRound,
@@ -135,6 +136,13 @@ function LeftStripe() {
         label={tr('coding.shell.board')}
         active={page === 'board'}
         onClick={() => setPage(page === 'board' ? 'workbench' : 'board')}
+      />
+      <StripeButton
+        data="peers"
+        icon={Smartphone}
+        label={tr('peer.title')}
+        active={page === 'peers'}
+        onClick={() => setPage(page === 'peers' ? 'workbench' : 'peers')}
       />
       <StripeButton
         data="templates"

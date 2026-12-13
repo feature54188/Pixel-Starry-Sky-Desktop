@@ -27,6 +27,14 @@ export const nodeScript = (script: string): string =>
   `node -e "eval(Buffer.from('${Buffer.from(script, 'utf8').toString('base64')}','base64').toString())"`
 /** 能连的远端系统：helper 和引擎都是纯 Node，这几个平台本机也都支持 */
 const SUPPORTED_PLATFORMS = new Set(['linux', 'darwin', 'win32'])
+export function headlessTarget(namespace: string, platform: string, setting?: string): string | null {
+  if (!setting) return null
+  const match = /^(ssh-[a-f0-9-]+):([a-z0-9][a-z0-9-]{0,23})$/.exec(setting)
+  if (!match) throw new Error('SSH_INVALID_CONFIG')
+  if (match[1] !== namespace) return null
+  if (platform !== 'linux') throw new Error('SSH_PLATFORM_UNSUPPORTED')
+  return match[2]
+}
 /** 远端路径用远端系统的规则拼（Windows 是反斜杠） */
 export const remotePath = (platform: string) => (platform === 'win32' ? win32 : posix)
 /** 命令输出的最后一个非空行：远端 shell 的启动文件（.bashrc 等）可能在前面打印东西，我们的脚本只输出一行 */
@@ -141,8 +149,9 @@ export class SshConnection implements RemoteLink {
       throw new Error('SSH_HELPER_PATH_INVALID')
     const namespace = input.id ?? 'default'
     if (!/^((ssh|wsl)-[a-f0-9-]+|default)$/.test(namespace)) throw new Error('SSH_INVALID_CONFIG')
-    const cliPath = await this.installCli(info)
-    const args = [helperFile, namespace, ...(cliPath ? [cliPath] : [])]
+    const target = headlessTarget(namespace, info.platform, process.env.PIXELSKY_HEADLESS_SSH)
+    const cliPath = target ? undefined : await this.installCli(info)
+    const args = target ? [helperFile, 'attach', target] : [helperFile, namespace, ...(cliPath ? [cliPath] : [])]
     // Windows 上路径交给 cmd / PowerShell 转义不可靠：改由 node -e 设好 argv 再加载 helper（Windows 没有 /proc，
     // remote-entry 也不靠命令行认旧进程）；其他系统照旧直接跑，命令行里带 helper 路径
     const channel = await this.channel(
@@ -165,6 +174,7 @@ export class SshConnection implements RemoteLink {
       this.hello = await this.peer.call<RemoteHello>('hello', [], 20_000)
     } catch (error) {
       if (diagnostic.includes('SSH_ALREADY_CONNECTED')) throw new Error('SSH_ALREADY_CONNECTED')
+      if (diagnostic.includes('HEADLESS_UNAVAILABLE')) throw new Error('HEADLESS_UNAVAILABLE')
       throw error
     }
     if (this.hello.protocol !== REMOTE_PROTOCOL || this.hello.platform !== info.platform)

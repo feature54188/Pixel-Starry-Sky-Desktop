@@ -14,7 +14,9 @@ import { randomUUID } from 'node:crypto'
 import {
   EFFORTS,
   ENGINES,
+  modelEfforts,
   platformUltrafastModel,
+  supportsPersistentEffort,
   ultrafastEligible,
   platformUltrafastMultiplier,
   type PermissionMode,
@@ -62,6 +64,7 @@ import {
 import type { EngineCall } from '../app/context'
 import type { PhoneModelChoice, PhoneSource, PhoneSources } from '@pixelsky/protocol'
 import type { MobileSessionChoice } from '../../shared/types/mobile'
+import type { PeerChange, PeerHost } from '../../shared/types/peer-sessions'
 import type { DirectoryChoices } from '../core/directories'
 import { slimForPhone } from '../core/engine/tail'
 import type { AccountInfo } from '../../shared/types/account'
@@ -90,6 +93,7 @@ import type { FileDocument, WorkspaceTarget } from '../../shared/types/workspace
 import { phoneImagePath } from './image-path'
 import { phoneDiff, PHONE_DIFF_LIMIT, type PhoneDiff } from './diff'
 import { PushScheduler, pushChanges, waitingCount, type PushPayload } from './push'
+import { PeerSessionClient } from './peer-sessions'
 import type { MobileStore } from './store'
 
 const contract: Readonly<Record<string, IpcChannelSpec>> = IPC_CONTRACT
@@ -144,6 +148,7 @@ export interface GatewayDeps {
   cloud: CloudDevices | null
   /** 配对状态、在线状态变了（设置页刷新） */
   changed(): void
+  peerChanged?(change: PeerChange): void
   now?(): number
   /** 推送提醒攒多久合成一条、两条至少隔多久（测试改短），默认 PUSH_DELAY / PUSH_GAP */
   pushTiming?: { delay: number; gap: number }
@@ -293,8 +298,10 @@ export interface LocalRelay {
 
 interface Peer {
   phone: string
+  paired(): boolean
   channel: SecureChannel
   rpc: RpcCore
+  sessions?: PeerSessionClient
   watching: string[]
   /** 进行中的搜索：新的搜索来了就取消它 */
   search?: AbortController
@@ -741,6 +748,7 @@ function cutText(text: string, limit: number): string {
 /** 手机能选的权限模式：不含 full（完全放行只能在电脑上开，docs/mobile-remote.md §21.5） */
 const PHONE_MODES = ['ask', 'edits', 'plan'] as const
 type PhoneMode = PermissionMode
+type CatalogReader = (engine: EngineId) => Promise<EngineCatalog | null>
 
 export type { PhoneSource, PhoneSources } from '@pixelsky/protocol'
 
@@ -1018,6 +1026,7 @@ export function sanitize(method: string, args: unknown[], desktopPermissions = f
 
 export class MobileGateway {
   private readonly peers = new Map<string, Peer>()
+  private readonly sessionGrants = new Map<string, string>()
   private pairing: Pairing | null = null
   private sessionsTimer: ReturnType<typeof setTimeout> | null = null
   private latestSessions: SessionSummary[] | null = null
@@ -1049,6 +1058,74 @@ export class MobileGateway {
 
   online(phone: string): boolean {
     return this.peers.has(phone)
+  }
+
+  private forgetGrant(phone: string): void {
+    if (this.sessionGrants.delete(phone)) this.d.peerChanged?.({ hostId: phone, revoked: true })
+  }
+
+  private pruneGrants(): void {
+    for (const [phone, publicKey] of this.sessionGrants) {
+      if (this.d.store.device(phone)?.publicKey !== publicKey) this.forgetGrant(phone)
+    }
+  }
+
+  private negotiateSessions(peer: Peer, supported: boolean, publicKey: string): void {
+    const phone = peer.phone
+    if (this.peers.get(phone) !== peer) return
+    if (!supported || !peer.paired()) {
+      const client = peer.sessions
+      peer.sessions = undefined
+      if (client) client.close('revoked')
+      else this.forgetGrant(phone)
+      return
+    }
+    if (peer.sessions) return
+    peer.sessions = new PeerSessionClient(
+      phone,
+      peer.rpc,
+      peer.paired,
+      change => {
+        const current = this.peers.get(phone)
+        if (current && current !== peer) return
+        if (change.revoked) this.sessionGrants.delete(phone)
+        this.d.peerChanged?.(change)
+      },
+      access => {
+        if (this.peers.get(phone) !== peer) return
+        if (access === 'off') this.forgetGrant(phone)
+        else this.sessionGrants.set(phone, publicKey)
+      },
+    )
+    if (this.sessionGrants.has(phone)) {
+      const client = peer.sessions
+      setImmediate(() => {
+        if (this.peers.get(phone)?.sessions === client && this.sessionGrants.has(phone) && client.access === null)
+          void client.info().catch(() => {})
+      })
+    }
+    this.d.peerChanged?.({ hostId: phone })
+  }
+
+  async peerHosts(): Promise<PeerHost[]> {
+    await Promise.allSettled([...this.peers.values()].map(peer => peer.sessions?.info()))
+    this.pruneGrants()
+    const hosts: PeerHost[] = []
+    for (const { id, name, publicKey } of this.d.store.devices) {
+      const peer = this.peers.get(id)
+      const access = peer?.sessions?.access
+      if (access) hosts.push({ id, name, online: true, access })
+      else if (!peer && this.sessionGrants.get(id) === publicKey)
+        hosts.push({ id, name, online: false, access: 'view' })
+    }
+    return hosts
+  }
+
+  peerClient(hostId: string): PeerSessionClient {
+    const peer = this.peers.get(asString(hostId))
+    if (!peer?.paired()) throw new Error('MOBILE_DISCONNECTED')
+    if (!peer.sessions) throw new Error('MOBILE_UNSUPPORTED')
+    return peer.sessions
   }
 
   // -------------------------------------------------------------------------
@@ -1128,6 +1205,7 @@ export class MobileGateway {
         access: 'act',
         pairedAt: this.now(),
       })
+      this.pruneGrants()
       p.status = 'accepted'
     }
     this.pairResult(phone, 'accepted')
@@ -1231,7 +1309,18 @@ export class MobileGateway {
       },
       (method, args) => this.handle(peer, method, args),
     )
-    const peer: Peer = { phone, channel, rpc, watching: [], heardAt: this.now() }
+    const pairedKey = device.publicKey
+    const peer: Peer = {
+      phone,
+      paired: () => this.d.store.device(phone)?.publicKey === pairedKey,
+      channel,
+      rpc,
+      watching: [],
+      heardAt: this.now(),
+    }
+    rpc.onEvent = (channel, data) => {
+      if (channel === 'peer:changed') peer.sessions?.changed(data)
+    }
     rpc.onClose = () => this.drop(phone, peer)
     this.peers.set(phone, peer)
     try {
@@ -1253,7 +1342,9 @@ export class MobileGateway {
     // tools：这台电脑能给手机用工具和加项目（§18.4），旧版没有这个字段；
     // queueMoveBefore：认得队列调序的 { before }，旧版没有，手机据此决定发对象还是数字下标
     if (method === 'hello') {
-      peer.batch = (args[0] as { batch?: unknown } | undefined)?.batch === true
+      const features = args[0] as { batch?: unknown; peerSessions?: unknown } | undefined
+      peer.batch = features?.batch === true
+      this.negotiateSessions(peer, features?.peerSessions === 1, device.publicKey)
       // 新连上的页面在前台：断开时排上的提醒不用推了（在后台连上的手机会接着说 away）
       this.pushes.cancel(peer.phone)
       return {
@@ -1263,6 +1354,7 @@ export class MobileGateway {
         ...(device.desktopPermissions === true && device.access === 'act' ? { desktopPermissions: true } : {}),
         tools: true,
         queueMoveBefore: true,
+        peerSessions: 1,
       }
     }
     // 页面切到后台 / 回到前台（§22.2）：后台时照样推送提醒；旧版电脑不认这个方法，手机不管报错
@@ -1291,14 +1383,21 @@ export class MobileGateway {
     if (method === 'sources') {
       // 这个引擎在电脑上配好的额度来源（docs/mobile-app.md §14.4）；平台账号不给手机
       if (!this.d.local?.sources) throw new Error('MOBILE_UNSUPPORTED')
-      const { account: _account, ...forPhone } = await this.d.local.sources(asAnyEngine(args[0]))
-      if (args[1] === 'newSession' || args[1] === 'composer')
+      const engine = asAnyEngine(args[0])
+      const { account: _account, modelEfforts: _efforts, ...forPhone } = await this.d.local.sources(engine)
+      if (args[1] === 'newSession' || args[1] === 'composer') {
+        const efforts: Record<string, Effort[]> = {}
+        for (const source of [...(forPhone.platform ?? []), ...forPhone.providers])
+          for (const model of source.models)
+            if (supportsPersistentEffort(engine, model)) efforts[model] ??= modelEfforts(engine, model)
         return {
           ...forPhone,
+          ...(Object.keys(efforts).length ? { modelEfforts: efforts } : {}),
           canPickSource: true,
           composer: true,
           desktopPermissions: device.access === 'act' && device.desktopPermissions === true,
         }
+      }
       return forPhone
     }
     if (method === 'search') return this.search(peer, args)
@@ -1310,7 +1409,7 @@ export class MobileGateway {
         const raw = args[1] as Record<string, unknown>
         if (!raw || typeof raw !== 'object') throw new Error('MOBILE_BAD_ARGUMENT')
         const defaults = phoneSettings({ effort: raw.effort, fast: raw.fast, thinkingSummaries: raw.thinkingSummaries })
-        checkSettings(ENGINES[engine].caps, defaults)
+        await this.checkModelSettings(engine, defaults, owner, this.catalogReader(owner))
         if (!Object.keys(defaults).length) throw new Error('MOBILE_BAD_ARGUMENT')
         await this.d.call('engine:setConfig', [engine, { defaults }], owner)
       }
@@ -1360,7 +1459,7 @@ export class MobileGateway {
               : 'self'
           : phoneSource(args[1]).kind
       const model = args[2] == null ? (selection?.patch.model ?? null) : asString(args[2])
-      return this.speedOption(engine, source, model, 'mobile:' + peer.phone)
+      return this.speedOption(engine, source, model, this.catalogReader('mobile:' + peer.phone))
     }
     if (method === 'image') return this.image(peer, args)
     if (method === 'fileImage') return this.fileImage(peer, args)
@@ -1392,7 +1491,7 @@ export class MobileGateway {
           models: selection.models.map(id => ({
             id,
             label: id,
-            efforts: ENGINES[engine].caps.efforts,
+            efforts: modelEfforts(engine, id),
             defaultEffort: null,
             inputModalities: [],
             isDefault: id === selection.patch.model,
@@ -1404,7 +1503,8 @@ export class MobileGateway {
       }
     }
     if (method === 'engine:updateSession' || method === 'engine:createSession') {
-      const previous = await this.vet(method, clean, owner)
+      const readCatalog = this.catalogReader(owner)
+      const previous = await this.vet(method, clean, owner, readCatalog)
       const patch = clean[method === 'engine:createSession' ? 0 : 1] as PhoneSettings &
         SourcePatch & { engine?: EngineId }
       if (patch.ultrafast) {
@@ -1412,7 +1512,7 @@ export class MobileGateway {
         const engine = patch.engine ?? previous?.nextEngine ?? previous?.engine
         const kind = effective.platform ? 'platform' : effective.provider ? 'provider' : 'self'
         if (!engine) throw new Error('MOBILE_BAD_ARGUMENT')
-        const speed = await this.speedOption(engine, kind, effective.model ?? null, owner)
+        const speed = await this.speedOption(engine, kind, effective.model ?? null, readCatalog)
         if (!speed.allowed) {
           if (
             engine !== 'pixel' ||
@@ -1459,7 +1559,12 @@ export class MobileGateway {
    * 手机要改 / 新建时带的设置，对着这个会话（新会话是将要用的）引擎的能力表和模型目录再核一遍：
    * 不支持的权限模式、强度、思考摘要，不在目录里的模型，整条拒绝。sanitize 已经拦掉了 full
    */
-  private async vet(method: string, clean: unknown[], owner: string): Promise<SessionSummary['record'] | undefined> {
+  private async vet(
+    method: string,
+    clean: unknown[],
+    owner: string,
+    readCatalog: CatalogReader,
+  ): Promise<SessionSummary['record'] | undefined> {
     let previous: SessionSummary['record'] | undefined
     let engine: EngineId, settings: PhoneSettings
     if (method === 'engine:updateSession') {
@@ -1480,7 +1585,7 @@ export class MobileGateway {
         const prefix = ENGINES[engine].nativeModelPrefix
         const selfModels = toSelf
           ? [
-              ...(await this.catalogIds(engine, owner, true)),
+              ...this.catalogIds(await readCatalog(engine), true),
               ...(record.model && prefix && record.model.startsWith(prefix) ? [record.model] : []),
             ]
           : null
@@ -1488,7 +1593,7 @@ export class MobileGateway {
         delete settings.source
         Object.assign(settings, patch)
         if (label) clean[3] = label
-        checkSettings(ENGINES[engine].caps, settings)
+        await this.checkModelSettings(engine, settings, owner, readCatalog, record)
         return previous
       }
     } else {
@@ -1499,39 +1604,70 @@ export class MobileGateway {
       create.engine = engine
       if (settings.source) {
         if (!this.d.local?.sources) throw new Error('MOBILE_UNSUPPORTED')
-        checkSettings(ENGINES[engine].caps, settings)
         const sources = await this.d.local.sources(engine, settings.source.kind === 'platform')
         const selfModels =
-          settings.source.kind === 'self' && settings.model ? await this.catalogIds(engine, owner, true) : null
+          settings.source.kind === 'self' && settings.model ? this.catalogIds(await readCatalog(engine), true) : null
         const { patch } = resolvePhoneSource({}, settings, sources, selfModels)
         delete create.source
         Object.assign(create, patch)
+        await this.checkModelSettings(engine, create, owner, readCatalog)
         return
       }
       const selection = await this.newSessionSelection(engine)
       if (selection) {
-        checkSettings(ENGINES[engine].caps, settings)
         if (typeof settings.model === 'string') {
-          const models = selection.models ?? (await this.catalogIds(engine, owner, true))
+          const models = selection.models ?? this.catalogIds(await readCatalog(engine), true)
           if (!models.includes(settings.model) && !selection.openModel) throw new Error('MOBILE_BAD_ARGUMENT')
         }
         Object.assign(create, selection.patch, { model: settings.model ?? selection.patch.model })
+        await this.checkModelSettings(engine, create, owner, readCatalog)
         return
       }
     }
-    checkSettings(ENGINES[engine].caps, settings)
-    if (typeof settings.model === 'string' && !(await this.catalogIds(engine, owner)).includes(settings.model))
+    await this.checkModelSettings(engine, settings, owner, readCatalog, previous)
+    if (typeof settings.model === 'string' && !this.catalogIds(await readCatalog(engine)).includes(settings.model))
       throw new Error('MOBILE_BAD_ARGUMENT')
     return previous
   }
 
-  private async speedOption(engine: EngineId, kind: PhoneSource['kind'], model: string | null, owner: string) {
+  private async checkModelSettings(
+    engine: EngineId,
+    settings: PhoneSettings & SourcePatch,
+    owner: string,
+    readCatalog: CatalogReader,
+    previous?: SessionSummary['record'],
+  ): Promise<void> {
+    const caps = ENGINES[engine].caps
+    if (settings.effort !== 'persistent' || engine !== 'codex') return checkSettings(caps, settings)
+    const effective = { ...previous, ...settings }
+    let model = effective.model
+    if (model === undefined && !previous) {
+      const config = (await this.d.call('engine:config', [], owner)) as EngineConfig
+      model = config[engine]?.defaults?.model
+    }
+    let reported: Effort[] | undefined
+    if (!effective.platform && !effective.provider && (model === null || supportsPersistentEffort(engine, model))) {
+      const catalog = await readCatalog(engine)
+      model ??= catalog?.currentModel ?? catalog?.models?.find(entry => entry.isDefault)?.id
+      const selected =
+        catalog?.models?.find(entry => entry.id === model) ?? catalog?.models?.find(entry => entry.resolved === model)
+      reported = selected?.efforts
+    }
+    checkSettings({ ...caps, efforts: modelEfforts(engine, model, reported) }, settings)
+  }
+
+  private async speedOption(
+    engine: EngineId,
+    kind: PhoneSource['kind'],
+    model: string | null,
+    readCatalog: CatalogReader,
+  ) {
     if (engine === 'codex' && kind === 'platform') {
       const allowed = platformUltrafastModel(model)
       return { allowed, multiplier: allowed ? platformUltrafastMultiplier(model) : null }
     }
     if (kind !== 'self' || (engine !== 'pixel' && engine !== 'codex')) return { allowed: false, multiplier: null }
-    const catalog = (await this.d.call('engine:catalog', [engine], owner)) as EngineCatalog
+    const catalog = await readCatalog(engine)
     const allowed =
       engine === 'codex'
         ? ultrafastEligible(catalog, model)
@@ -1576,9 +1712,14 @@ export class MobileGateway {
     }
   }
 
+  private catalogReader(owner: string): CatalogReader {
+    const catalogs: Partial<Record<EngineId, Promise<EngineCatalog | null>>> = {}
+    return engine =>
+      (catalogs[engine] ??= this.d.call('engine:catalog', [engine], owner) as Promise<EngineCatalog | null>)
+  }
+
   /** 引擎目录里的模型 id；resolved 为 true 时连别名指向的型号一起 */
-  private async catalogIds(engine: EngineId, owner: string, resolved = false): Promise<string[]> {
-    const catalog = (await this.d.call('engine:catalog', [engine], owner)) as EngineCatalog | null
+  private catalogIds(catalog: EngineCatalog | null, resolved = false): string[] {
     return (catalog?.models ?? []).flatMap(m => (resolved && m.resolved ? [m.id, m.resolved] : [m.id]))
   }
 
@@ -2266,13 +2407,17 @@ export class MobileGateway {
   /** 到中转的连接断了：所有加密会话作废，手机重连后重新握手 */
   dropAll(): void {
     for (const phone of [...this.peers.keys()]) this.drop(phone)
+    this.pruneGrants()
     if (this.pairing?.status === 'confirm') this.pairing = null
   }
 
   /** 电脑上移除了这部手机：告诉它（手机显示「已被电脑移除」、不再自动重连），再断开 */
   revoke(phone: string): void {
     this.reject(phone)
+    const peer = this.peers.get(phone)
+    if (peer) peer.revoked = true
     this.drop(phone)
+    this.forgetGrant(phone)
   }
 
   /** 断开这部手机的加密会话（手机可以重新握手） */
@@ -2284,6 +2429,7 @@ export class MobileGateway {
     peer.search?.abort()
     peer.channel.fail(new Error('MOBILE_DISCONNECTED'))
     peer.rpc.close()
+    peer.sessions?.close(peer.revoked || !peer.paired() ? 'revoked' : 'offline')
     this.d.changed()
   }
 
@@ -2296,6 +2442,7 @@ export class MobileGateway {
     this.channelsTimer = null
     this.pushes.close()
     this.dropAll()
+    this.sessionGrants.clear()
     this.pairing = null
   }
 }

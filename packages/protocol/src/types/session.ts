@@ -115,6 +115,7 @@ export interface FileAttachment {
   pathOnly?: boolean
   /** 路径指向应用临时副本，30 天后清理。 */
   staged?: boolean
+  audio?: { durationMs: number; peaks: number[] }
 }
 
 export type FileSource = 'docx' | 'xlsx' | 'pptx' | 'odt' | 'ods' | 'odp' | 'pdf' | 'rtf' | 'epub' | 'html' | 'ipynb'
@@ -213,6 +214,7 @@ export interface SessionRecord extends SessionSettings {
   archivedAt?: number | null
   id: string
   projectId: string
+  delegationParentId?: string
   /** 工作目录（创建时从项目复制，项目路径以后变了也不影响已有会话） */
   cwd: string
   /** 项目的附加文件夹（创建时从项目复制，之后给项目加减文件夹不影响已有会话；docs/ui/multi-root-projects.md §3.2） */

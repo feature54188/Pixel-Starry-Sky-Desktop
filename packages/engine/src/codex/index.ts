@@ -81,6 +81,7 @@ export class CodexAdapter implements EngineAdapter {
   private cached: { info: EngineInfo; launcher: Launcher | null } | null = null
   private readonly detection = new Rerun(() => this.detect())
   private catalogCache: EngineCatalog | null = null
+  private configuredCatalog: string | null = null
   /** Codex 带着 Default 模式提问开关起不来过：之后的会话不再带（重新检测时清掉，升级后可能就认得了） */
   private askRejected = false
   /** Codex 报过的各模型窗口（GitHub #20）：设了自动压缩、没填窗口时按它算 token 数 */
@@ -293,6 +294,7 @@ export class CodexAdapter implements EngineAdapter {
   }
   private async detect(): Promise<EngineInfo> {
     this.askRejected = false
+    this.configuredCatalog = null
     const before = this.cached?.info.path
     const result = this.opts.launcher
       ? {
@@ -329,7 +331,7 @@ export class CodexAdapter implements EngineAdapter {
     )
     try {
       await proc.initialize()
-      this.catalogCache = await codexCatalog(proc)
+      this.catalogCache = await codexCatalog(proc, path => (this.configuredCatalog = path))
       // 目录那边已经读账号失败（连 ChatGPT 超时）：不再等第二次；引擎照常算可用，不然消息发不出去
       const auth =
         this.catalogCache.authType === undefined ? null : await proc.request('account/read', { refreshToken: false })
@@ -472,6 +474,7 @@ export class CodexAdapter implements EngineAdapter {
       rejectAsk: () => (this.askRejected = true),
       ...(this.opts.launchOptions?.() ?? { askQuestions: true }),
       defaultModel: () => this.catalogCache?.currentModel ?? null,
+      configuredCatalog: this.configuredCatalog,
       knownWindows: this.knownWindows,
       modelCatalog: (model, window, auto, extras) =>
         this.modelCatalog.file(

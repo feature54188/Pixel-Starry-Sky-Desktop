@@ -44,7 +44,7 @@ describe('Claude 动态模型目录', () => {
     const models = claudeModels([
       { displayName: '没有 value' },
       null,
-      { value: 'sonnet', supportedEffortLevels: ['low', 'bogus', 'ultra'] },
+      { value: 'sonnet', supportedEffortLevels: ['low', 'bogus', 'ultra', 'persistent'] },
     ])
     expect(models).toHaveLength(1)
     expect(models[0]).toMatchObject({ id: 'sonnet', label: 'sonnet', efforts: ['low', 'ultra'], resolved: undefined })

@@ -168,6 +168,7 @@ export function EngineDetail({
             <Select
               label={tr('settings.engines.EngineDetail.defaultReasoningEffort')}
               value={d.effort ?? ''}
+              placeholder={e.id === 'codex' && d.effort === 'persistent' ? EFFORT_LABEL.persistent : undefined}
               onChange={v => run({ defaults: { effort: (v || null) as Effort | null } })}
               options={[
                 { value: '', label: tr('settings.engines.EngineDetail.default', { p0: e.name }) },

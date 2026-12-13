@@ -14,7 +14,10 @@ import {
   GOAL_NO_ENGINE,
   GOAL_NO_PROCESS,
   isChatProject,
+  modelEfforts,
   parseCodedError,
+  resolveModelCapabilities,
+  supportsPersistentEffort,
   type Effort,
   type EffortPanelDefaults,
   type EngineId,
@@ -72,7 +75,7 @@ import {
 import { providersFor, resolveCustomModel, useProviders } from '@/features/account/providers'
 import { channelOf, pixelSelfMissing, type ChannelChoice, type ChannelId } from '@/features/model-channels/channelModel'
 import { getChannelPrefs, useChannelPrefs } from '@/features/model-channels/channelPrefs'
-import { rememberNewTask, writeChoiceDefault } from '@/features/model-channels/newTaskDefault'
+import { currentNewTaskChoice, rememberNewTask, writeChoiceDefault } from '@/features/model-channels/newTaskDefault'
 import {
   addProject,
   bridge,
@@ -519,7 +522,12 @@ export function useComposerController(
   if (!isLive || !bridge) return undefined
   const b = bridge
 
-  const panelDefaults = (id: EngineId): EffortPanelDefaults => effortDefaultsFor(config, defaults, id)
+  const panelDefaults = (id: EngineId, target?: string | null): EffortPanelDefaults => {
+    const panel = effortDefaultsFor(config, defaults, id)
+    return panel.effort === 'persistent' && target != null && !supportsPersistentEffort(id, target)
+      ? { ...panel, effort: null }
+      : panel
+  }
   const baseEngine = defaults?.engine ?? 'claude'
   const base: Draft = draft ?? {
     engine: baseEngine,
@@ -651,6 +659,7 @@ export function useComposerController(
               platform: exec.platform ?? null,
               provider: exec.provider ?? null,
               model: exec.model ?? null,
+              ...persistentPatchFor(exec.model ?? null),
             })
           },
         }
@@ -686,20 +695,24 @@ export function useComposerController(
   const setSource = async (next: CreditSource): Promise<void> => {
     if (!started || !record) {
       setDefaultSource(next, engineId)
+      syncDraftEffort()
       return
     }
     if (next === source) return
     if (next === 'self') {
-      await b.updateSession(record.id, { platform: null, provider: null, model: selfModelFrom(record.model) })
+      const model = selfModelFrom(record.model)
+      await b.updateSession(record.id, { platform: null, provider: null, model, ...persistentPatchFor(model) })
       return
     }
     if (next === 'custom') {
       const pick = endpoints.find(p => p.id === platform.providerId) ?? endpoints[0]
       if (!pick) throw new Error(tr('customApi.noEndpointForEngine'))
+      const model = resolveCustomModel(pick, platform.customModel)
       await b.updateSession(record.id, {
         platform: null,
         provider: { id: pick.id },
-        model: resolveCustomModel(pick, record.model === platform.customModel ? record.model : platform.customModel),
+        model,
+        ...persistentPatchFor(model),
       })
       return
     }
@@ -709,6 +722,7 @@ export function useComposerController(
       platform: { groupId: pick.groupId, account: platform.email },
       provider: null,
       model: pick.model,
+      ...persistentPatchFor(pick.model),
     })
   }
 
@@ -717,20 +731,27 @@ export function useComposerController(
     if (!p) return
     if (!started || !record) {
       setDefaultCustom(id, resolveCustomModel(p, platform.customModel), engineId)
+      syncDraftEffort()
       return
     }
-    await b.updateSession(record.id, { platform: null, provider: { id }, model: resolveCustomModel(p, record.model) })
+    const model = resolveCustomModel(p, record.model)
+    await b.updateSession(record.id, { platform: null, provider: { id }, model, ...persistentPatchFor(model) })
   }
 
   const setGroup = async (id: string): Promise<void> => {
     if (!started || !record) {
       setDefaultGroup(id, engineId)
+      syncDraftEffort()
       return
     }
     const group = platform.groups.find(g => g.id === id)
     if (!record.platform || !group || group.models.length === 0) return
     const m = record.model && group.models.includes(record.model) ? record.model : group.models[0]
-    await b.updateSession(record.id, { platform: { groupId: id, account: record.platform.account }, model: m })
+    await b.updateSession(record.id, {
+      platform: { groupId: id, account: record.platform.account },
+      model: m,
+      ...persistentPatchFor(m),
+    })
     if (getChannelPrefs().newTask.mode === 'last') saveDefault({ source: 'platform', groupId: id, model: m }, engineId)
   }
 
@@ -763,21 +784,50 @@ export function useComposerController(
       (engineId === 'pixel' &&
         (pixelLiveSpeed?.ultrafast ?? (source === 'self' && catalogModel(model)?.ultrafast === true))))
   const ultrafast = ultrafastAvailable && (record ? record.ultrafast : base.ultrafast) === true
+  const storedEffort = record ? record.effort : base.effort
+  const effortOptions = (requested: string | null) => {
+    const key =
+      requested ??
+      catalog?.currentModel ??
+      (engineId === 'codex' ? catalog?.models?.find(entry => entry.isDefault)?.id : null)
+    const selected =
+      catalogModel(key ?? null) ??
+      (key?.includes('/') && supportsPersistentEffort(engineId, key)
+        ? catalog?.models?.find(entry => entry.id === key.split('/').at(-1))
+        : undefined)
+    const live = liveFlags?.efforts
+    const reported = live && (live.model === requested || live.model === key) ? live.efforts : selected?.efforts
+    const efforts = modelEfforts(engineId, key, reported, engine?.caps.efforts)
+    const preset = selected?.defaultEffort
+    return { key, efforts, selected, defaultEffort: preset && efforts.includes(preset) ? preset : null }
+  }
+  const options = effortOptions(model)
+  const forCurrentModel = (value: Effort | null) =>
+    value === 'persistent' && !options.efforts.includes(value) ? options.defaultEffort : value
+  const effort = forCurrentModel(storedEffort)
+  const panel = panelDefaults(engineId)
+  const effortDefaults = { ...panel, effort: forCurrentModel(panel.effort) }
   /** 换模型后推理强度不在新模型的档位里时，改成新模型的默认档 */
-  const effortPatchFor = (m: string | null): { effort?: Effort | null } => {
-    const selected = catalogModel(m)
-    const previousEffort = record?.effort ?? base.effort
-    const effort =
-      selected && previousEffort && !selected.efforts.includes(previousEffort) ? selected.defaultEffort : previousEffort
-    return effort !== previousEffort ? { effort } : {}
+  const effortPatchFor = (nextModel: string | null): { effort?: Effort | null } => {
+    const next = effortOptions(nextModel)
+    if (!storedEffort || next.efforts.includes(storedEffort) || (!next.selected && storedEffort !== 'persistent'))
+      return {}
+    return { effort: next.defaultEffort }
+  }
+  const persistentPatchFor = (nextModel: string | null) =>
+    storedEffort === 'persistent' ? effortPatchFor(nextModel) : {}
+  const syncDraftEffort = () => {
+    if (storedEffort !== 'persistent') return
+    const change = effortPatchFor(currentNewTaskChoice(engineId).model)
+    if (change.effort !== undefined) patch(change)
   }
 
   /** 换到别的引擎时的面板默认值；权限模式沿用，目标引擎没有这一档时用它自己的默认 */
-  const enginePanelPatch = (target: EngineId): Partial<Draft> => {
+  const enginePanelPatch = (target: EngineId, model: string | null): Partial<Draft> => {
     const modes = engines.find(e => e.id === target)?.caps.permissionModes ?? ENGINES[target].caps.permissionModes
     const mode = record?.permissionMode ?? base.permissionMode
     return {
-      ...panelDefaults(target),
+      ...panelDefaults(target, model),
       ...(modes.includes(mode)
         ? {}
         : {
@@ -813,7 +863,7 @@ export function useComposerController(
   const applyChoice = async (c: ChannelChoice): Promise<void> => {
     const last = getChannelPrefs().newTask.mode === 'last'
     if (!started || !record) {
-      if (c.engine !== engineId) patch({ engine: c.engine, ...panelDefaults(c.engine) })
+      if (c.engine !== engineId) patch({ engine: c.engine, ...panelDefaults(c.engine, c.model) })
       else {
         const effortPatch = effortPatchFor(c.model)
         if (effortPatch.effort !== undefined) patch(effortPatch)
@@ -826,7 +876,7 @@ export function useComposerController(
     if (!sourcePatch) return
     // 换引擎：一次改好引擎和它的来源 / 模型 / 面板默认（推理强度档位按新引擎的来）；
     // 空闲时马上换，运行中或有排队时记为「下一条消息起用」（后端 nextEngine）
-    const effortPatch = c.engine !== engineId ? enginePanelPatch(c.engine) : effortPatchFor(c.model)
+    const effortPatch = c.engine !== engineId ? enginePanelPatch(c.engine, c.model) : effortPatchFor(c.model)
     await b.updateSession(record.id, {
       ...(c.engine !== engineId ? { engine: c.engine } : {}),
       ...sourcePatch,
@@ -845,7 +895,7 @@ export function useComposerController(
     if (engineId !== defaults?.engine) void b.setDefaultEngine(engineId).catch(() => undefined)
     // 推理强度也接着上次：这次新任务用的强度记成这个引擎新会话的默认（§2.6）
     // 会话记录已存在（工作区里打开、还没发过）时 base 是默认引擎的出厂草稿，要用记录里的强度
-    if (effort !== panelDefaults(engineId).effort)
+    if (effort !== 'persistent' && effort !== effortDefaults.effort)
       void b.setConfig(engineId, { defaults: { effort } }).catch(() => undefined)
   }
 
@@ -949,18 +999,19 @@ export function useComposerController(
           platform: keepPlatform ? record.platform : null,
           provider: keepProvider ? record.provider : null,
           model,
-          ...enginePanelPatch(id),
+          ...enginePanelPatch(id, model),
         })
         .catch(() => undefined)
     },
-    effort: record ? record.effort : base.effort,
+    effort,
     // 引擎进程报的当前模型实际支持的档位优先（像素星空经网关的模型不在目录里）；记录换了模型、进程还没跟上时按目录
-    efforts: (snap?.flags.efforts && snap.flags.efforts.model === model && engineId === record?.engine
-      ? snap.flags.efforts.efforts
-      : undefined) ??
-      catalogModel(model)?.efforts ??
-      engine?.caps.efforts ?? ['low', 'medium', 'high', 'xhigh', 'max'],
-    setEffort: effort => patch({ effort }),
+    efforts: options.efforts,
+    setEffort: effort => {
+      if (effort === 'persistent' && !options.efforts.includes(effort)) return
+      if (effort === 'persistent' && record && !started && record.model !== model)
+        void b.updateSession(record.id, { model, effort }).catch(updateFailed)
+      else patch({ effort })
+    },
     ultracodeSupported: engine?.caps.ultracode ?? false,
     ultracodeAvailable: liveFlags?.ultracodeAvailable ?? null,
     ultracode: record ? record.ultracode : base.ultracode,
@@ -994,13 +1045,14 @@ export function useComposerController(
     thinkingSupported: engine?.caps.thinkingSummaries ?? false,
     thinkingSummaries: record ? record.thinkingSummaries : base.thinkingSummaries,
     setThinkingSummaries: thinkingSummaries => patch({ thinkingSummaries }),
-    effortDefaults: panelDefaults(engineId),
+    effortDefaults,
     saveEffortDefaults: async () => {
       const current = record ?? base
       // 主进程会广播 engine_config，「默认」标记跟着更新
       await b.setConfig(engineId, {
         defaults: {
-          effort: current.effort,
+          ...(effort === 'persistent' ? { model: options.key } : {}),
+          effort,
           ultracode: current.ultracode,
           fast: current.fast,
           thinkingSummaries: current.thinkingSummaries,
@@ -1086,7 +1138,8 @@ export function useComposerController(
         ],
       })
       const panel = {
-        effort: record ? record.effort : base.effort,
+        effort,
+        ...persistentPatchFor(picked.model),
         permissionMode: mode,
         // 先出计划开着：新对话批准后同样回到这一档
         planReturn: planning ? level : null,
@@ -1119,11 +1172,11 @@ export function useComposerController(
           ? isolatedTarget(draftKey, draftWorkspace(draftKey)?.projectId ?? getEngineState().currentProjectId)
           : null
       const isolated = copyTarget && isolatedOn(copyTarget.projectId) ? copyTarget : null
-      if (
-        attachments.length &&
-        (engine ?? (await b.engines()).find(info => info.id === engineId))?.caps.imageInput !== true
-      )
-        throw new Error(tr('composer.attachment.unsupportedEngine'))
+      if (attachments.length) {
+        const selected = engine ?? (await b.engines()).find(info => info.id === engineId)
+        if (!selected || !resolveModelCapabilities({ engine: selected.id, model }).imageInput)
+          throw new Error(tr('composer.attachment.unsupportedEngine'))
+      }
       // 平台失败不改用自有（D023）：拦下来让用户自己选
       if (blocker?.kind === 'signin') throw new Error(tr('engine.hooks.signInToPixel2'))
       if (blocker?.kind === 'account')
@@ -1134,6 +1187,7 @@ export function useComposerController(
       const usePlatform = source === 'platform'
       const useCustom = source === 'custom'
       if (record && started) {
+        if (effort !== record.effort) await b.updateSession(record.id, { effort })
         await b.send(record.id, input)
         return
       }
@@ -1146,10 +1200,13 @@ export function useComposerController(
           ? { platform: null, provider: { id: providerId! }, model, engine: engineId }
           : { platform: null, provider: null, model }
       if (record) {
-        await b.updateSession(record.id, sourcePatch)
+        await b.updateSession(record.id, {
+          ...sourcePatch,
+          ...(effort === 'persistent' || effort !== record.effort ? { effort } : {}),
+        })
         await b.send(record.id, input)
         // 工作区选择里打开、还没发过的会话也算新任务
-        afterNewTask(record.effort)
+        afterNewTask(effort)
         return
       }
       // 欢迎页：先确认引擎可用、有项目，再创建会话
@@ -1195,6 +1252,7 @@ export function useComposerController(
           copyId: copy ? copy.id : workspace?.copyId,
           workspaceSessionId: copy ? undefined : workspace?.sessionId,
           ...base,
+          effort,
           ultrafast,
           ...sourcePatch,
         })
@@ -1213,7 +1271,7 @@ export function useComposerController(
       }
       setDraft(null)
       setDraftAutoCheck(false)
-      afterNewTask(base.effort)
+      afterNewTask(effort)
       onOpenSession?.(created.id)
     },
   }

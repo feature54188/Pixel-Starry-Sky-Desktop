@@ -18,14 +18,25 @@ import {
 import type { DesktopLink } from '@/connection'
 import { ModelPicker } from '@/ui/ModelPicker'
 import { useCatalog, useSources, usePhoneOption, usePanelDefaults } from '@/data/hooks'
-import { loadModelChoices, confirmSource, phoneSource, recordSource, sourceModels, sourceOptions } from '@/data/sources'
 import {
+  loadModelChoices,
+  confirmSource,
+  effortModel,
+  phoneSource,
+  recordSource,
+  sourceModels,
+  sourceOptions,
+} from '@/data/sources'
+import {
+  canKeepEffort,
   effortOptions,
   fastConfirm,
   fastStatus,
   modeChip,
   modelOptions,
   permissionOptions,
+  persistentAvailable,
+  saveEngineDefaults,
   confirmPermission,
 } from '@/data/mode'
 import { L } from '@/i18n'
@@ -89,7 +100,8 @@ export function ModeChip({
   const chip = modeChip(record)
   const modelText = [chip.model, chip.effort].filter(Boolean).join(' · ') || L('默认', 'Default')
   const caps = ENGINES[engine]?.caps
-  const model = routeModels === null ? catalog.models?.find(m => m.id === record.model) : undefined
+  const model = effortModel(sources.data, routeModels, catalog.models, record.model)
+  const canPersist = persistentAvailable(engine, model)
   const unsupported = routeModels === null && catalog.unsupported
   const fast = fastStatus(flags)
   const parity = sources.data?.composer === true
@@ -195,11 +207,13 @@ export function ModeChip({
             defaults.defaults
               ? {
                   changed: !!defaults.changed,
-                  save: defaults.save,
+                  save: () => saveEngineDefaults(record.effort, defaults.save),
                   reset: () => {
                     const d = defaults.defaults!
                     void apply({
-                      ...(caps.efforts.length ? { effort: d.effort } : {}),
+                      ...(caps.efforts.length
+                        ? { effort: d.effort === 'persistent' && !canPersist ? null : d.effort }
+                        : {}),
                       ...(caps.fast ? { fast: d.fast, ultrafast: false } : {}),
                       ...(caps.thinkingSummaries ? { thinkingSummaries: d.thinkingSummaries } : {}),
                     })
@@ -286,9 +300,9 @@ export function ModeChip({
               value: record.model ?? '',
               onPick: v => {
                 // 新模型不支持现在的强度：一起退回默认，免得留下一个新模型不认的强度
-                const next = routeModels === null ? catalog.models?.find(m => m.id === v) : undefined
-                const drop = !!record.effort && !!next?.efforts.length && !next.efforts.includes(record.effort)
-                void apply({ model: v || null, ...(drop ? { effort: null } : {}) })
+                const next = effortModel(sources.data, routeModels, catalog.models, v)
+                const keep = canKeepEffort(engine, next, record.effort)
+                void apply({ model: v || null, ...(keep ? {} : { effort: null }) })
               },
             },
             {

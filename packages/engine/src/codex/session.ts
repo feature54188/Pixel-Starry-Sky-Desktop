@@ -21,7 +21,7 @@ import type { AgnesAttribution } from './agnes-attribution'
 import { GenTimer } from '../genTimer'
 import { createHash, randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
-import { delimiter, join } from 'node:path'
+import { delimiter, join, resolve } from 'node:path'
 import type {
   ApprovalDecision,
   AgentRun,
@@ -29,6 +29,7 @@ import type {
   ContextWindows,
   Effort,
   EngineCatalog,
+  FileAttachment,
   ImageAttachment,
   McpOp,
   McpOpResult,
@@ -44,12 +45,17 @@ import type {
 import {
   AUTO_REVIEW_TEXT,
   CODEX_MCP_SUFFIX,
+  EFFORTS,
   EMPTY_FLAGS,
   GOAL_NO_PROCESS,
+  audioFiles,
   codedError,
   isQuietWarning,
+  modelEfforts,
   noticeErrorOf,
   parseGoalCommand,
+  resolveModelCapabilities,
+  supportsPersistentEffort,
   ULTRAFAST_DROPPED,
   autoImageInput,
   codexUltrafastAllowed,
@@ -74,7 +80,7 @@ import { NATIVE_TEXT } from '../native/text'
 import { codexCommandParts } from './command'
 import { codexQuotaPatch, parseCodexRateLimits } from './quota'
 import { codexChanges, CodexTranslator, tokenCounts, codexReview } from './translate'
-import { CODEX_WINDOW_ENV, codexContextConfig } from './context-config'
+import { CODEX_WINDOW_ENV, catalogArgs, codexConfigArg, codexContextConfig } from './context-config'
 import { pixelAutoWindow } from '../pixel/context-window'
 import type { CatalogExtras } from './model-catalog'
 import { codexGoal, goalUnsupported, sameGoal } from './goal'
@@ -124,6 +130,7 @@ export interface CodexLaunchOptions {
   rejectAsk?: () => void
   /** 会话用默认模型时，Codex 报的当前模型 */
   defaultModel?: () => string | null
+  configuredCatalog?: string | null
   /**
    * 经网关时要交给 model_catalog_json 的模型目录文件（docs/ui/context-settings-branch-switch.md §2.3.1）：放开 272K 上限、
    * 补上 Codex 没有资料的模型；window 是填的窗口，auto 是按系列自动定的。不需要时 null
@@ -157,13 +164,10 @@ export function cleanPrediction(text: string): string | null {
 
 /** 用户追加的参数里第一个由像素星空控制的（docs/ui/engine-launch.md §3）：--listen，改平台线路的 -c；都允许时返回 null */
 export function reservedCodexArg(args: readonly string[]): string | null {
-  for (let i = 0; i < args.length; i++) {
-    const arg = args[i]
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index]
     if (arg === '--listen' || arg.startsWith('--listen=')) return '--listen'
-    let value: string | undefined
-    if (arg === '-c' || arg === '--config') value = args[i + 1]
-    else if (arg.startsWith('--config=')) value = arg.slice('--config='.length)
-    else if (arg.startsWith('-c') && !arg.startsWith('--')) value = arg.slice(2).replace(/^=/, '')
+    const value = codexConfigArg(args, index)
     if (value === undefined) continue
     const key = value.split('=')[0].trim()
     if (key === 'model_provider' || key === 'model_providers' || key.startsWith('model_providers.pixelsky'))
@@ -382,6 +386,7 @@ export async function codexLaunchConfig(
     CodexLaunchOptions,
     | 'args'
     | 'defaultModel'
+    | 'configuredCatalog'
     | 'contextWindows'
     | 'autoCompactPct'
     | 'knownWindows'
@@ -400,6 +405,7 @@ export async function codexLaunchConfig(
   gatewayProvider: string | null
   ownAskFlag: boolean
   windowOverridden: boolean
+  audioModel: string | null
 }> {
   const environment = { ...baseEnv },
     // 用户追加的参数放在像素星空自己的 -c 前面：同一个配置项写两次时后写的生效
@@ -463,26 +469,43 @@ export async function codexLaunchConfig(
   // 经网关（云端线路、自定义 API）：Codex 把窗口限制在模型资料的上限内，没有资料的模型只有 272K。用户自己写了目录时不管。
   // 平台线路上能开 Ultrafast 的模型还要在目录里声明这一档，否则 Codex 会把它从请求里去掉（docs/codex-ultrafast-platform.md）；
   // 没资料的模型写上能不能看图（和 codexModelSees 同一个判断），不能看的 Codex 才会把历史里的图换成文字
+  const audio = resolveModelCapabilities({ engine: 'codex', model }).audioInput
+  let audioModel: string | null = null
   if (
-    gatewayProvider &&
     model &&
     options.modelCatalog &&
-    !(options.args ?? []).some(arg => arg.includes('model_catalog_json'))
+    (audio || (gatewayProvider && !args.some(arg => arg.includes('model_catalog_json'))))
   ) {
     const extras: CatalogExtras = record.platform
       ? { ultrafast: platformUltrafastModel(model), images: autoImageInput(model, 'responses').images, reviewModel }
       : { reviewModel }
+    const override = audio ? catalogArgs(args) : null
+    if (override) {
+      extras.gateway = !!gatewayProvider
+      const path = override.path ?? options.configuredCatalog
+      if (path) extras.catalogFile = resolve(record.cwd, path)
+    }
     const file = await options.modelCatalog(model, context.window, pixelAutoWindow(model), extras).catch(() => null)
-    if (file) config('model_catalog_json', file)
+    if (file) {
+      if (override) {
+        args.splice(0, args.length, ...override.rest)
+        audioModel = model
+      }
+      config('model_catalog_json', file)
+    }
   }
   if (context.limit) config('model_auto_compact_token_limit', context.limit)
   // 子智能体的默认模型 / 强度：Codex 0.166 的 agents.default_subagent_*（自带模型的角色如 explorer 不受影响）。
   // 模型名来自自己登录的 Codex 目录，平台线路 / 自定义接口里不一定有，经网关的不带
   if (!gatewayProvider && !options.subagentFollowAdvisor) {
     if (options.subagentModel) config('agents.default_subagent_model', options.subagentModel)
-    if (options.subagentEffort) config('agents.default_subagent_reasoning_effort', options.subagentEffort)
+    if (
+      options.subagentEffort &&
+      (options.subagentEffort !== 'persistent' || supportsPersistentEffort('codex', options.subagentModel))
+    )
+      config('agents.default_subagent_reasoning_effort', options.subagentEffort)
   }
-  return { args, env: environment, gatewayProvider, ownAskFlag, windowOverridden: !!context.window }
+  return { args, env: environment, gatewayProvider, ownAskFlag, windowOverridden: !!context.window, audioModel }
 }
 
 type Speed = 'off' | 'fast' | 'ultrafast'
@@ -582,6 +605,8 @@ export class CodexSession implements EngineSession {
   private mcpNames = new Set<string>()
   /** 当前进程启动时是不是走本机网关：额度的来源按它判断，不读当前记录（换通道要等下一条消息才换进程） */
   private procViaGateway = false
+  private readonly launchModel: string | null
+  private audioModel: string | null = null
   private opening: Promise<void> | null = null
   private closed = false
   private threadId: string | null = null
@@ -681,6 +706,7 @@ export class CodexSession implements EngineSession {
     private readonly options: CodexLaunchOptions,
   ) {
     this.settings = { ...ctx.record() }
+    this.launchModel = this.settings.model ?? options.defaultModel?.() ?? null
     this.mcpReporter = new McpReporter(
       e => ctx.emit(e),
       ['reconnect', 'login'],
@@ -773,6 +799,7 @@ export class CodexSession implements EngineSession {
     const ext = this.ctx.extensions,
       gatewayProvider = launched.gatewayProvider
     this.procViaGateway = !!gatewayProvider
+    this.audioModel = launched.audioModel
     this.ownAskFlag = launched.ownAskFlag
     this.windowOverridden = launched.windowOverridden
     const proc = new CodexProcess(
@@ -922,7 +949,7 @@ export class CodexSession implements EngineSession {
       const heldDefault = string(held.mode) === 'default' && !this.asks()
       this.modeSent = string(held.mode) === 'plan' ? 'plan' : heldDefault ? 'default' : null
       this.modeModel = heldDefault ? string(heldSettings.model) || null : null
-      this.modeEffort = heldDefault ? string(heldSettings.reasoning_effort) || null : null
+      this.modeEffort = string(heldSettings.reasoning_effort) || null
       if (!this.threadId) throw new Error('Codex did not return a thread ID')
       this.ctx.setEngineSessionId(this.threadId)
       this.own(this.threadId)
@@ -1128,16 +1155,41 @@ export class CodexSession implements EngineSession {
       )
     })
   }
-  private input(text: string, attachments: ImageAttachment[]): Message[] {
+  restartsForModel(model: string | null): boolean {
+    const next = model ?? this.options.defaultModel?.() ?? null
+    const audio = resolveModelCapabilities({ engine: 'codex', model: next }).audioInput
+    if (audio && this.proc?.alive && next !== this.audioModel) return true
+    return (
+      next !== this.launchModel &&
+      (audio || resolveModelCapabilities({ engine: 'codex', model: this.launchModel }).audioInput)
+    )
+  }
+  private checkAudio(audio: readonly FileAttachment[]): void {
+    if (!audio.length) return
+    if (!this.audioModel || this.active?.model !== this.audioModel)
+      throw new Error('Codex audio was not sent: the active model has no audio-enabled catalog entry')
+    if (audioFiles(audio).length !== audio.length)
+      throw new Error('Codex audio was not sent: expected valid WAV, MP3, or M4A file attachments')
+  }
+  private input(text: string, attachments: ImageAttachment[], audio: readonly FileAttachment[]): Message[] {
     const input: Message[] = text ? [{ type: 'text', text, text_elements: [] }] : []
     for (const image of attachments)
       input.push({ type: 'image', url: `data:${image.mediaType};base64,${image.dataBase64}` })
+    for (const file of audio) input.push({ type: 'localAudio', path: file.path })
     const match = /^\$([^\s]+)(?:\s|$)/.exec(text)
     const skill = this.skills.find(s => s.name === match?.[1])
     if (skill?.path) input.push({ type: 'skill', name: skill.name, path: skill.path })
     return input
   }
-  send(text: string, turnId: string, userItemId: string, attachments: ImageAttachment[] = [], seed?: ChatSeed): void {
+  send(
+    text: string,
+    turnId: string,
+    userItemId: string,
+    attachments: ImageAttachment[] = [],
+    seed?: ChatSeed,
+    _handoffImages?: ImageAttachment[],
+    audio: FileAttachment[] = [],
+  ): void {
     this.cancelPrediction()
     if (this.active?.auto && this.nativeTurnId) {
       // 目标模式下 Codex 自己开的一轮还在跑（宿主派发这条时它刚开始）：这条消息接管那一轮，不另报它的结束
@@ -1149,7 +1201,7 @@ export class CodexSession implements EngineSession {
       this.reportedError = null
       this.blocked = null
       const active = this.active
-      void this.run(text, userItemId, attachments, seed).catch(error => {
+      void this.run(text, userItemId, attachments, seed, audio).catch(error => {
         if (this.active === active) this.finish('failed', (error as Error).message)
       })
       return
@@ -1163,7 +1215,7 @@ export class CodexSession implements EngineSession {
     // 上次停掉的压缩一直没报 turn/started：不能把这一轮的当成它去中断
     this.stoppedCompaction = false
     const active = this.active
-    void this.run(text, userItemId, attachments, seed).catch(error => {
+    void this.run(text, userItemId, attachments, seed, audio).catch(error => {
       if (this.active === active) this.finish('failed', (error as Error).message)
     })
   }
@@ -1197,13 +1249,31 @@ export class CodexSession implements EngineSession {
     this.blocked = null
     this.retryShown = false
   }
-  private async run(text: string, userItemId: string, attachments: ImageAttachment[], given?: ChatSeed): Promise<void> {
+  private async run(
+    text: string,
+    userItemId: string,
+    attachments: ImageAttachment[],
+    given: ChatSeed | undefined,
+    audio: FileAttachment[],
+  ): Promise<void> {
     let replay = given
     const active = this.active
     await this.open()
     if (!this.active || this.active !== active || this.closed) return
+    const effort = this.settings.effort ?? this.threadEffort
+    const modelId =
+      effort === 'persistent'
+        ? (this.settings.model ??
+          this.threadModel ??
+          this.catalog?.currentModel ??
+          this.catalog?.models?.find(entry => entry.isDefault)?.id ??
+          null)
+        : (this.settings.model ?? this.catalog?.currentModel ?? (audio.length ? this.threadModel : null))
+    if (!this.adopting) active.model = modelId ?? 'Codex'
+    this.checkAudio(audio)
     // 目标模式的命令：不发给模型（docs/ui/codex-goal.md §2）
     const goal = parseGoalCommand(text)
+    if (audio.length && (goal || text === '/compact')) throw new Error('Codex commands cannot accept audio attachments')
     if (goal) return this.runGoal(goal, active, userItemId, attachments)
     if (this.adopting) {
       const native = this.adopting
@@ -1213,7 +1283,7 @@ export class CodexSession implements EngineSession {
           threadId: this.threadId,
           expectedTurnId: native,
           clientUserMessageId: userItemId,
-          input: this.input(text, attachments),
+          input: this.input(text, attachments, audio),
         })
         joined = string(result.turnId) === native && this.nativeTurnId === native
       } catch (error) {
@@ -1231,7 +1301,6 @@ export class CodexSession implements EngineSession {
       this.adopting = null
       if (this.active !== active || this.closed) return
     }
-    const modelId = this.settings.model ?? this.catalog?.currentModel ?? null
     const selected = this.catalog?.models?.find(m => m.id === modelId)
     this.active.baseline = { ...this.totals }
     const sees = codexModelSees(this.catalog, modelId, !!this.ctx.record().platform)
@@ -1258,9 +1327,11 @@ export class CodexSession implements EngineSession {
       lostNotice = null
     }
     if (attachments.length && !sees) throw new Error('This Codex model does not support images')
-    if (this.settings.effort && selected && !selected.efforts.includes(this.settings.effort))
+    const efforts =
+      effort === 'persistent' ? modelEfforts('codex', modelId, selected?.efforts) : (selected?.efforts ?? EFFORTS)
+    if (this.settings.effort && !efforts.includes(this.settings.effort))
       throw new Error('This Codex model does not support the selected effort')
-    this.active.model = this.settings.model ?? this.catalog?.currentModel ?? 'Codex'
+    const modeEffort = effort === 'persistent' && !efforts.includes(effort) ? null : effort
     if (text === '/compact') {
       // 原来的线程接不上、新线程是空的：先把之前的聊天注进去再压缩，压缩出的摘要才有内容
       if (lostNotice && replay) {
@@ -1322,6 +1393,7 @@ export class CodexSession implements EngineSession {
       const body = injected ? text : `${seed.fallback}\n\n${text}`
       // 退回文字交接时，材料里说明过的更早消息的图片排在消息自己的图片前面；模型不能看图就不带
       const images = !injected && sees ? [...(seed.fallbackImages ?? []), ...attachments] : attachments
+      const hasAttachments = images.length > 0 || audio.length > 0 || text.includes('<attached_file ')
       // 模型不能看图：host 以为带上的图片被丢掉了，告诉用户
       if (seed && !sees) this.droppedImages(injected ? seedImageCount(seed) : (seed.fallbackImages?.length ?? 0))
       if (!this.active || this.active !== active || this.closed) return
@@ -1367,7 +1439,7 @@ export class CodexSession implements EngineSession {
         ? '未选择评估模型'
         : !available.includes(advisor.evaluator)
           ? '当前 Codex 目录找不到所选评估模型'
-          : attachments.length
+          : hasAttachments
             ? '带附件的消息不发送给独立评估模型'
             : !routeSupportsAdvice
               ? '当前线路不支持独立评估'
@@ -1385,12 +1457,12 @@ export class CodexSession implements EngineSession {
           latest.models.every((model, index) => model === advisor.models[index]) &&
           (latest.extraModels?.length ?? 0) === (advisor.extraModels?.length ?? 0) &&
           (latest.extraModels ?? []).every((model, index) => model === advisor.extraModels?.[index])
-        const localTier = localDifficulty(text, attachments.length > 0)
+        const localTier = localDifficulty(text, hasAttachments)
         let estimate: Awaited<ReturnType<typeof evaluateAdvisor>> = null
         const evaluate = this.options.evaluateSubagent
         // Keep custom/platform prompts on their chosen route, and don't send attachments to the assessor.
         if (
-          !attachments.length &&
+          !hasAttachments &&
           routeSupportsAdvice &&
           advisor.evaluator &&
           evaluate &&
@@ -1516,7 +1588,7 @@ export class CodexSession implements EngineSession {
           },
         })
       }
-      const collab = this.collaboration()
+      const collab = this.collaboration(modelId ?? this.threadModel, modeEffort)
       const tier = this.serviceTier()
       log.info('Codex 这一轮的服务档位', {
         threadId: this.threadId,
@@ -1528,10 +1600,10 @@ export class CodexSession implements EngineSession {
       const result = await this.proc!.request('turn/start', {
         threadId: this.threadId,
         clientUserMessageId: userItemId,
-        input: this.input(body, images),
+        input: this.input(body, images, audio),
         ...codexPermission(this.settings.permissionMode, this.ctx.record().cwd, this.ctx.record().extraDirs),
         ...this.reviewer(),
-        ...(this.settings.model ? { model: this.settings.model } : {}),
+        ...(this.settings.model || audio.length ? { model: modelId } : {}),
         ...(this.settings.effort ? { effort: this.settings.effort } : {}),
         summary: this.settings.thinkingSummaries ? 'concise' : 'none',
         ...collab.params,
@@ -1659,12 +1731,9 @@ export class CodexSession implements EngineSession {
    * 不然线程还按旧的跑。developer_instructions 为 null 时用 Codex 内置的指令。
    * 带过什么要等 turn/start 成功后才记（commit），被拒绝的下一轮照样重带
    */
-  private collaboration(): { params: Message; commit: () => void } {
+  private collaboration(model: string | null, effort: string | null): { params: Message; commit: () => void } {
     const none = { params: {}, commit: () => {} }
     const mode = this.settings.permissionMode === 'plan' ? 'plan' : 'default'
-    const model = this.settings.model ?? this.catalog?.currentModel ?? this.threadModel
-    // 会话跟随引擎默认时用 thread/start 报的实际强度（含 config.toml 里的），带 null 不知道会不会冲成模型默认
-    const effort = this.settings.effort ?? this.threadEffort
     if (mode === 'default') {
       // 从计划切回来必须带；其余只在提问指令还没带过、或带过的模型 / 强度和现在的不一样时带
       const first = !this.modeSent && this.asks()
@@ -1675,7 +1744,7 @@ export class CodexSession implements EngineSession {
       // 强度不知道、模型又有强度可选时也不带，宁可没有提问指令，也不带 null 去冲掉用户配置的强度；
       // 模型没有强度可选（目录里 efforts 为空）时 null 就是实际情况
       const supported = this.catalog?.models?.find(m => m.id === model)?.efforts.length
-      if (effort === null && supported && this.modeSent !== 'plan') return none
+      if (effort === null && supported && this.modeSent !== 'plan' && this.modeEffort !== 'persistent') return none
     }
     if (!model) throw new Error('Codex plan mode needs a model')
     return {
@@ -1705,16 +1774,22 @@ export class CodexSession implements EngineSession {
       .request('thread/settings/update', { threadId: this.threadId, ...this.serviceTier(speed) })
       .catch(error => log.info('线程的服务档位没改成', { error: describeError(error) }))
   }
-  async steer(text: string, id: string, attachments: ImageAttachment[] = []): Promise<void> {
+  async steer(
+    text: string,
+    id: string,
+    attachments: ImageAttachment[] = [],
+    audio: FileAttachment[] = [],
+  ): Promise<void> {
     if (!this.active || !this.nativeTurnId || !this.options.steeringValidated)
       throw new Error('Codex active turn cannot accept guidance')
+    this.checkAudio(audio)
     this.guidance.set(id, { text, attachments, accepted: false, observed: false })
     try {
       const result = await this.proc!.request('turn/steer', {
         threadId: this.threadId,
         expectedTurnId: this.nativeTurnId,
         clientUserMessageId: id,
-        input: this.input(text, attachments),
+        input: this.input(text, attachments, audio),
       })
       if (string(result.turnId) !== this.nativeTurnId && this.active) throw new Error('Codex guidance turn mismatch')
       const pending = this.guidance.get(id)

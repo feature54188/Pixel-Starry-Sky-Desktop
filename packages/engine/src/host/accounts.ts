@@ -24,6 +24,7 @@ import {
 } from '@pixelsky/protocol'
 import type { AccountProbe } from '../adapter'
 import { logger } from '../log'
+import { effortForModel } from '../queue'
 import type { HostContext, PlatformRouteResult } from './context'
 import { providerOfEngine } from './quota'
 
@@ -643,6 +644,7 @@ export class HostAccounts {
    */
   afterTurn(engine: EngineId, sessionId?: string): void {
     if (!(ENGINES as readonly string[]).includes(engine)) return
+    if (sessionId && this.ctx.records.get(sessionId)?.delegationParentId) return
     if (sessionId) this.fallbackBack(sessionId)
     const e = engine as AccountEngine
     const s = this.engineState(e)
@@ -697,7 +699,7 @@ export class HostAccounts {
    */
   autoSwitch(sessionId: string, queueId: string): NoticeAccountSwitch | null {
     const rt = this.ctx.runtimes.get(sessionId)
-    if (!rt) return null
+    if (!rt || rt.snapshot.record.delegationParentId) return null
     const record = rt.execution ?? rt.snapshot.record
     if (!(ENGINES as readonly string[]).includes(record.engine) || viaGateway(record)) return null
     const e = record.engine as AccountEngine
@@ -788,7 +790,7 @@ export class HostAccounts {
   platformFallback(sessionId: string, queueId: string): PlatformFallbackPlan | null {
     if (!this.ctx.opts.platformRoute) return null
     const rt = this.ctx.runtimes.get(sessionId)
-    if (!rt) return null
+    if (!rt || rt.snapshot.record.delegationParentId) return null
     const record = rt.execution ?? rt.snapshot.record
     if (!(ENGINES as readonly string[]).includes(record.engine) || viaGateway(record)) return null
     const e = record.engine as AccountEngine
@@ -870,9 +872,7 @@ export class HostAccounts {
     }
     const platform = { groupId: picked.groupId, account: picked.account }
     m.events.patchRecord(sessionId, {
-      platform,
-      provider: null,
-      model: picked.model,
+      ...switchedSource(plan.engine, picked.model, platform, record),
       platformFallback: { account: plan.from, model: plan.model, resetsAt: plan.resetsAt },
       updatedAt: Date.now(),
     })
@@ -880,7 +880,7 @@ export class HostAccounts {
       ...rt.snapshot,
       queue: rt.snapshot.queue.map(q =>
         q.id !== queueId && queuedOn(q, null, plan.model, plan.engine)
-          ? { ...q, settings: { ...q.settings, platform, provider: null, model: picked.model } }
+          ? { ...q, settings: { ...q.settings, ...switchedSource(plan.engine, picked.model, platform, q.settings) } }
           : q,
       ),
     }
@@ -974,9 +974,7 @@ export class HostAccounts {
     const rt = m.sessions.runtime(sessionId)
     const fb = record.platformFallback!
     m.events.patchRecord(sessionId, {
-      platform: null,
-      provider: null,
-      model: fb.model,
+      ...switchedSource(engine, fb.model, null, record),
       platformFallback: null,
       updatedAt: Date.now(),
     })
@@ -984,7 +982,7 @@ export class HostAccounts {
       ...rt.snapshot,
       queue: rt.snapshot.queue.map(q =>
         queuedOn(q, record.platform ?? null, record.model, engine)
-          ? { ...q, settings: { ...q.settings, platform: null, provider: null, model: fb.model } }
+          ? { ...q, settings: { ...q.settings, ...switchedSource(engine, fb.model, null, q.settings) } }
           : q,
       ),
     }
@@ -1021,6 +1019,15 @@ export class HostAccounts {
 
 /** 列表里没有这个账号（只登了原来的一个）时提示条里的名字 */
 const ownName = (engine: AccountEngine): string => (engine === 'codex' ? 'ChatGPT 账号' : 'Claude 账号')
+
+function switchedSource(
+  engine: AccountEngine,
+  model: string | null,
+  platform: QueuedMessage['settings']['platform'],
+  previous: Pick<SessionRecord, 'model' | 'effort'>,
+) {
+  return { platform, provider: null, model, effort: effortForModel(engine, model, undefined, previous) }
+}
 
 /** 还在排队、按这个来源（null 是自己的订阅）和模型排的消息：改用平台 / 换回订阅时一起改 */
 function queuedOn(

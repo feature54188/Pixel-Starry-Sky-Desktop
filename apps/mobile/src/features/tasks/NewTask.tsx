@@ -17,7 +17,7 @@ import {
 import { ModelPicker } from '@/ui/ModelPicker'
 import type { Pairing } from '@/connection'
 import { useCatalog, useDefaultEngine, useDesktop, useSources, usePhoneOption, usePanelDefaults } from '@/data/hooks'
-import { loadModelChoices, confirmSource, phoneSource, sourceModels, sourceOptions } from '@/data/sources'
+import { loadModelChoices, confirmSource, effortModel, phoneSource, sourceModels, sourceOptions } from '@/data/sources'
 import {
   effortOptions,
   fastConfirm,
@@ -25,6 +25,7 @@ import {
   modeChip,
   modelOptions,
   permissionOptions,
+  saveEngineDefaults,
   confirmPermission,
 } from '@/data/mode'
 import { imageDataUrl, usePendingImages } from '@/data/images'
@@ -361,7 +362,7 @@ function NewMode({
   const sources = useSources(deviceId, engine, true, true)
   const routeModels = sourceModels(sources.data, mode.source ?? '')
   const catalog = useCatalog(deviceId, engine, routeModels === null, mode.source === null)
-  const model = routeModels === null ? catalog.models?.find(m => m.id === mode.model) : undefined
+  const model = effortModel(sources.data, routeModels, catalog.models, mode.model)
   const unsupported = routeModels === null && catalog.unsupported
   const parity = sources.data?.composer === true
   const speed = usePhoneOption<{ allowed: boolean; multiplier: number | null }>(
@@ -393,7 +394,7 @@ function NewMode({
         defaults.defaults
           ? {
               changed: !!defaults.changed,
-              save: defaults.save,
+              save: () => saveEngineDefaults(mode.effort, defaults.save),
               reset: () => onChange({ effort: null, fast: null, ultrafast: null, thinkingSummaries: null }),
             }
           : undefined

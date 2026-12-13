@@ -5,6 +5,7 @@ import type { ApprovalRequest, AutoReviewTarget, SessionRecord } from '@pixelsky
 import type { AppContext } from '../app/context'
 import { platformFetch } from '../account/account'
 import { routeModels } from '../platform/platform'
+import { reviewToolApproval } from '../core/ai/approval-review'
 import { reviewEngineApproval } from './approval-review'
 
 vi.mock('../account/account', () => ({ platformFetch: vi.fn(), signedInEmail: () => 'owner@example.org' }))
@@ -380,6 +381,64 @@ it('选了本机 ChatGPT 授权时 Claude 会话用 Codex 单独问一次', asyn
   expect(oneShot.mock.calls[0][1].model).toBe('gpt-5.5')
 })
 
+it.each(['omp', 'dot'] as const)('%s 即使残留 auto 和审核目标也不调用审核模型', async engine => {
+  const { ctx, session, oneShot } = setup(engine, model, {
+    source: 'claude',
+    model: null,
+    groupId: null,
+    providerId: null,
+  })
+  expect(await reviewEngineApproval(ctx, session, request, '执行')).toBeNull()
+  expect(oneShot).not.toHaveBeenCalled()
+})
+
+it('Codex 原生可审时不再外审，不兼容的授权交给指定引擎而不是旧审核模型', async () => {
+  const own = { source: 'codex', model: 'gpt-5', groupId: null, providerId: null } as const
+  const { ctx, session, oneShot } = setup('codex', 'old', own)
+  expect(await reviewEngineApproval(ctx, session, request, '执行')).toBeNull()
+  expect(oneShot).not.toHaveBeenCalled()
+  session.platform = { account: 'owner@example.org', groupId: '25' }
+  expect(await reviewEngineApproval(ctx, session, request, '执行')).toBe('allow')
+  expect(oneShot).toHaveBeenCalledExactlyOnceWith(
+    'codex',
+    expect.objectContaining({ model: 'gpt-5' }),
+    expect.any(AbortSignal),
+  )
+  expect(platformFetch).not.toHaveBeenCalled()
+})
+
+it('子会话没有共用目标、远程读取目标失败或接口失效时不改用原有线路', async () => {
+  const { ctx, session, oneShot } = setup('claude', 'gpt-5')
+  session.delegationParentId = 'parent'
+  expect(await reviewEngineApproval(ctx, session, request, '执行')).toMatchObject({ manualReason: expect.any(String) })
+  expect(oneShot).not.toHaveBeenCalled()
+  const route = vi.fn().mockResolvedValue('{"decision":"allow"}')
+  const call = vi.fn()
+  const target = vi.fn().mockRejectedValue(new Error('offline'))
+  const remote = { ...session, delegationParentId: undefined, platform: { account: 'owner@example.org', groupId: '7' } }
+  expect(await reviewToolApproval(ctx.engine!, remote, request, '执行', route, { target, call })).toMatchObject({
+    manualReason: expect.stringContaining('手动确认'),
+  })
+  expect(route).not.toHaveBeenCalled()
+  expect(call).not.toHaveBeenCalled()
+  const missing = setup('claude', 'old', { source: 'custom', providerId: 'removed', groupId: null, model: 'chosen' })
+  expect(await reviewEngineApproval(missing.ctx, remote, request, '执行')).toMatchObject({
+    manualReason: expect.stringContaining('手动确认'),
+  })
+  expect(platformFetch).not.toHaveBeenCalled()
+  expect(missing.oneShot).not.toHaveBeenCalled()
+})
+
+it.each([
+  '{"decision":"allow"} {"decision":"deny"}',
+  '{"decision":"deny","decision":"allow"}',
+  '{"sample":{"decision":"allow"}}',
+])('不从歧义回复中提取放行：%s', async text => {
+  const { ctx, session, oneShot } = setup('claude')
+  oneShot.mockResolvedValueOnce({ text })
+  expect(await reviewEngineApproval(ctx, session, request, '执行')).toMatchObject({ manualReason: expect.any(String) })
+})
+
 it('Codex 尽量保留自带 auto_review：经网关的会话按目标转发，其余交给像素星空审核', async () => {
   const { codexReviewPlan, codexReviewRoute } = await import('./approval-review')
   const t = (source: AutoReviewTarget['source'], extra: Partial<AutoReviewTarget> = {}): AutoReviewTarget => ({
@@ -400,6 +459,8 @@ it('Codex 尽量保留自带 auto_review：经网关的会话按目标转发，�
     model: 'pixelsky-auto-review',
   })
   expect(codexReviewPlan(t('custom', { providerId: 'responses' }), viaPlatform, providers).kind).toBe('native')
+  expect(codexReviewPlan(t('platform', { model: 'claude-sonnet-4-6' }), viaPlatform, providers).kind).toBe('external')
+  await expect(codexReviewRoute(t('platform', { model: 'missing' }))).rejects.toThrow('审核线路')
   expect(codexReviewPlan(t('custom', { providerId: 'chat' }), viaPlatform, providers).kind).toBe('external')
   expect(codexReviewPlan(t('claude'), viaPlatform, providers).kind).toBe('external')
   expect(codexReviewPlan(t('codex', { model: 'gpt-5.5-mini' }), own, providers)).toEqual({

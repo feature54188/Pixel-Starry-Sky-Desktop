@@ -1,5 +1,34 @@
-import { useEffect, useEffectEvent, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { MEDIA_CHUNK_BYTES, type MediaPreview as Media } from '@pixelsky/protocol'
+
+interface PlayerProps {
+  name: string
+  playbackError: string
+  autoPlay?: boolean
+}
+
+const stopOnUnmount = (player: HTMLMediaElement | null) => {
+  if (player) return () => player.pause()
+}
+
+export function MediaPlayer({ src, mime, name, playbackError, autoPlay }: PlayerProps & { src: string; mime: string }) {
+  const [failed, setFailed] = useState(false)
+  const controls = {
+    src,
+    'aria-label': name,
+    controls: true,
+    autoPlay,
+    preload: 'metadata',
+    onError: () => setFailed(true),
+    ref: stopOnUnmount,
+  }
+  if (failed) return <p role="alert">{playbackError}</p>
+  return mime.startsWith('video/') ? (
+    <video {...controls} playsInline className="max-h-[65vh] w-full" />
+  ) : (
+    <audio {...controls} className="w-full" />
+  )
+}
 
 export function MediaPreview({
   media,
@@ -7,14 +36,14 @@ export function MediaPreview({
   readChunk,
   loading,
   playbackError,
-}: {
+  autoPlay,
+}: PlayerProps & {
   media: Media
-  name: string
   readChunk: (offset: number) => Promise<string>
   loading: string
-  playbackError: string
 }) {
-  const read = useEffectEvent(readChunk)
+  const read = useRef(readChunk)
+  read.current = readChunk
   const [src, setSrc] = useState('')
   const [error, setError] = useState('')
   const [progress, setProgress] = useState(0)
@@ -24,7 +53,7 @@ export function MediaPreview({
     const load = async () => {
       const parts: Blob[] = []
       for (let offset = 0; offset < media.bytes; offset += MEDIA_CHUNK_BYTES) {
-        const encoded = await read(offset)
+        const encoded = await read.current(offset)
         if (closed) return
         const data = Uint8Array.from(atob(encoded), char => char.charCodeAt(0))
         if (data.length !== Math.min(MEDIA_CHUNK_BYTES, media.bytes - offset)) throw new Error(playbackError)
@@ -53,25 +82,8 @@ export function MediaPreview({
         <p role="status">
           {loading} {progress}%
         </p>
-      ) : media.mime.startsWith('video/') ? (
-        <video
-          src={src}
-          aria-label={name}
-          controls
-          playsInline
-          preload="metadata"
-          className="max-h-[65vh] w-full"
-          onError={() => setError(playbackError)}
-        />
       ) : (
-        <audio
-          src={src}
-          aria-label={name}
-          controls
-          preload="metadata"
-          className="w-full"
-          onError={() => setError(playbackError)}
-        />
+        <MediaPlayer src={src} mime={media.mime} name={name} playbackError={playbackError} autoPlay={autoPlay} />
       )}
     </div>
   )

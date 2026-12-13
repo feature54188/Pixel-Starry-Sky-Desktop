@@ -13,6 +13,8 @@ import { selectedMachine, type AppContext } from '../app/context'
 import { resolveWorkspace } from '../workspace/resolve'
 import { HISTORY_SERVER_NAME, type HistoryServer } from '../engine/history-mcp'
 import { THREADS_SERVER_NAME, type ThreadsServer } from '../engine/threads-mcp'
+import { DELEGATION_SERVER_NAME, delegationParent, type DelegationServer } from '../engine/delegation-mcp'
+import { AUDIO_SERVER_NAME, audioCandidate, type AudioServer } from '../engine/audio-mcp'
 import type { LocalMcpEntry } from '../engine/local-mcp'
 import { CHANNEL_SERVER_NAME } from '../channels/channel-mcp'
 
@@ -27,6 +29,8 @@ export class Extensions {
     private readonly ctx: AppContext,
     private readonly history: HistoryServer | null = null,
     private readonly threads: ThreadsServer | null = null,
+    private readonly delegation: DelegationServer | null = null,
+    private readonly audio: AudioServer | null = null,
   ) {}
 
   private env(engine: EngineId = 'claude'): Record<string, string> | undefined {
@@ -49,7 +53,7 @@ export class Extensions {
     // 应用自己的只读 MCP 服务器：换过引擎的对话挂对话历史，新引擎可以按需查更早的部分；
     // 设置里开了「查看本机其他会话」时挂 list_threads / read_thread（docs/ui/import-collab.md 第 5 项③）
     // 频道派活的会话挂频道工具，成员设了「只用这些」时只带勾选的扩展（docs/ui/channels-collab-v2.md §1、§5）
-    const channel = await this.ctx.channelTools?.forSession(record).catch(() => null)
+    const channel = await this.ctx.channelTools?.forSession(record).catch(() => undefined)
     // 队友派来的活（docs/multica-learn.md §11.4）：应用自己的也不挂（「查看本机其他会话」会读到我别的对话）
     const isolated = !!channel?.isolated
     const own: [string, LocalMcpEntry | null | undefined][] = isolated
@@ -67,6 +71,27 @@ export class Extensions {
       ),
     )
     const only = channel?.tools ? new Set(channel.tools.ids) : undefined
+    const channelKnown = !this.ctx.channelTools || channel !== undefined
+    if (this.delegation && channelKnown && !isolated && !only && delegationParent(record)) {
+      const entry = await this.delegation.entry(record).catch(() => null)
+      if (entry) {
+        servers[DELEGATION_SERVER_NAME] = {
+          type: 'http',
+          url: entry.url,
+          headers: { Authorization: `Bearer ${entry.token}` },
+        }
+      }
+    }
+    if (this.audio && channelKnown && !isolated && !only && audioCandidate(record)) {
+      const entry = await this.audio.entry(record).catch(() => null)
+      if (entry) {
+        servers[AUDIO_SERVER_NAME] = {
+          type: 'http',
+          url: entry.url,
+          headers: { Authorization: `Bearer ${entry.token}` },
+        }
+      }
+    }
     // 应用刚启动、扩展还在加载：最多等 5 秒，超时照旧启动（下一条消息会换进程带上）
     await this.ctx.extPacks?.readyWithin(5000)
     const packMcp = isolated ? { key: '', servers: {} } : (this.ctx.extPacks?.mcpLaunch() ?? { key: '', servers: {} })
@@ -81,7 +106,9 @@ export class Extensions {
     // 扩展的连接器变了（同意、改值、停用、更新）要换进程；key 只有哈希
     const base = packMcp.key && !only ? { ...launched, key: launched.key + '|packmcp:' + packMcp.key } : launched
     // 这些工具只读（频道工具只在频道里留记录），不用每次都等用户批准
-    const allow = Object.keys(servers).map(name => `mcp__${name}`)
+    const allow = own.flatMap(([name, entry]) => (entry ? [`mcp__${name}`] : []))
+    const delegation = launched.acpMcp?.find(server => server.name === DELEGATION_SERVER_NAME)
+    if (delegation) delete delegation.own
     const allowed = allow.length ? { ...base, allowTools: allow } : base
     // 队友派来的活（docs/multica-learn.md §11.4）：引擎也不读用户级 MCP，只用项目里的
     // oh-my-pi 的应用自己的工具走扩展（omp/tools-ext.ts）；隔离靠启动时的叠加设置，key 里带上才会换进程

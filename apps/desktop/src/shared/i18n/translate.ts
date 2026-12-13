@@ -28,6 +28,7 @@ import { feedbackMessages } from './feedbackMessages'
 import { quotaEstimateMessages } from './quotaEstimateMessages'
 import { trayMessages } from './trayMessages'
 import { mobileMessages } from './mobileMessages'
+import { peerMessages } from './peerMessages'
 import { imMessages } from './imMessages'
 import { editorMessages } from './editorMessages'
 import { codingMessages } from './codingMessages'
@@ -136,6 +137,7 @@ export const allMessages = {
   ...quotaEstimateMessages,
   ...trayMessages,
   ...mobileMessages,
+  ...peerMessages,
   ...imMessages,
   ...editorMessages,
   ...codingMessages,

@@ -64,14 +64,16 @@ describe('桌面端的 MCP 配置 → Pi', () => {
     expect(piMcpServers(null)).toEqual({ servers: {}, skipped: [] })
   })
 
-  it('频道工具直接声明给模型（流程靠 task_done 往下走），别的服务器不变', () => {
+  it('频道和委派工具直接声明给模型，别的服务器不变', () => {
     const { servers } = piMcpServers({
       mcpServers: {
         pixelsky_channel: { type: 'http', url: 'http://127.0.0.1:1/mcp' },
+        pixelsky_delegation: { type: 'http', url: 'http://127.0.0.1:2/mcp' },
         docs: { type: 'http', url: 'https://example.com/mcp' },
       },
     })
     expect(servers.pixelsky_channel.exposure).toBe('direct')
+    expect(servers.pixelsky_delegation.exposure).toBe('direct')
     expect(servers.docs.exposure).toBeUndefined()
   })
 
@@ -118,7 +120,7 @@ describe('桌面端的 MCP 配置 → Pi', () => {
       pixelsky_history: { url: 'http://127.0.0.1:1/mcp', headers: { Authorization: 'Bearer t' } },
     })
     expect(process.env[MCP_FILE_ENV]).toBeUndefined()
-    expect(mcpChildEnv()).toEqual({ [MCP_FILE_ENV]: file })
+    expect(mcpChildEnv().env).toEqual({ [MCP_FILE_ENV]: file })
     // 重新加载（/reload）时照样注册
     mcpExtension(pi as never)
     expect(Object.keys(registered)).toEqual(['pixelsky_history'])

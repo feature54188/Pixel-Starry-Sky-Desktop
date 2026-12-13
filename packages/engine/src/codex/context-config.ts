@@ -5,6 +5,31 @@ import { officialPrice, type ContextWindows, type SessionRecord } from '@pixelsk
 /** 自定义 API 的 Codex 会话：宿主把接口里这个模型填的窗口经环境变量带过来 */
 export const CODEX_WINDOW_ENV = 'PIXELSKY_CODEX_CONTEXT_WINDOW'
 
+export function codexConfigArg(args: readonly string[], index: number): string | undefined {
+  const arg = args[index]
+  if (arg === '-c' || arg === '--config') return args[index + 1]
+  if (arg.startsWith('--config=')) return arg.slice('--config='.length)
+  if (arg.startsWith('-c') && !arg.startsWith('--')) return arg.slice(2).replace(/^=/, '')
+  return undefined
+}
+
+export function catalogArgs(args: readonly string[]): { path?: string; rest: string[] } {
+  const rest: string[] = []
+  let path: string | undefined
+  for (let index = 0; index < args.length; index++) {
+    const match = /^\s*model_catalog_json\s*=\s*(.*?)\s*$/.exec(codexConfigArg(args, index) ?? '')
+    if (!match) {
+      rest.push(args[index])
+      continue
+    }
+    if (args[index] === '-c' || args[index] === '--config') index++
+    const value = match[1]
+    path = value.startsWith('"') ? (JSON.parse(value) as string) : value.replace(/^'(.*)'$/, '$1')
+    if (!path) throw new Error('Invalid Codex model_catalog_json path')
+  }
+  return { path, rest }
+}
+
 export interface CodexContextInput {
   record: Pick<SessionRecord, 'platform' | 'provider'>
   /** 这个会话要用的模型；默认模型时是 Codex 报的当前模型，还不知道时为 null */

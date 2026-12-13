@@ -416,7 +416,13 @@ export class HostNative {
     ]
     const seen = lastItemId(items)
     const record = m.sessions.createSession(
-      { ...(opts.settings ?? {}), projectId, engine, rememberChoices: false },
+      {
+        ...(opts.settings ?? {}),
+        ...(opts.readOnly && summary ? { model: read.model } : {}),
+        projectId,
+        engine,
+        rememberChoices: false,
+      },
       home === project.path ? undefined : home,
     )
     ctx.store.replaceItems(record.id, items)
@@ -435,7 +441,7 @@ export class HostNative {
     // seen 和每轮结束时写的是同一个意思：这个引擎上下文里最后一条对话条目
     m.events.patchRecord(record.id, {
       title: normalizeSessionTitle(read.title),
-      ...(opts.readOnly && summary ? { updatedAt: summary.updatedAt, model: read.model } : {}),
+      ...(opts.readOnly && summary ? { updatedAt: summary.updatedAt } : {}),
       imported,
       ...(copy
         ? {

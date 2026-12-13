@@ -22,12 +22,11 @@ import {
 
 /**
  * 我们的权限档 → omp 的 --approval-mode（它默认 yolo，所以一定要传）。
- * auto 没有对应的档，按 edits；plan 不直接用这张表，按批准后回到的档算（ompApproval）
  */
 export const OMP_MODES: Record<PermissionMode, string> = {
   ask: 'always-ask',
   edits: 'write',
-  auto: 'write',
+  auto: 'always-ask',
   plan: 'always-ask',
   full: 'yolo',
 }

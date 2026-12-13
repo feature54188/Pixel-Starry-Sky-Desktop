@@ -10,6 +10,7 @@ import {
   normalizeSessionTitle,
   parseSubagentOverrides,
   PROVIDER_ID,
+  resolveModelCapabilities,
   sourceKey,
   sourceLabel,
   type EngineId,
@@ -22,7 +23,7 @@ import {
   ULTRAFAST_DROPPED,
   codexUltrafastAllowed,
 } from '@pixelsky/protocol'
-import { queueSettings } from '../queue'
+import { effortForModel, queueSettings } from '../queue'
 import { ENGINES } from '../registry'
 import type { CloseOptions, EngineSession } from '../adapter'
 import type { HostContext, Runtime } from './context'
@@ -32,6 +33,14 @@ import { under } from '../native/paths'
 import { logger } from '../log'
 
 const log = logger('engine.sessions')
+
+function supportsDelegation(parent: SessionRecord): boolean {
+  return (
+    resolveModelCapabilities(parent).delegationParent &&
+    (!parent.nextEngine ||
+      resolveModelCapabilities({ engine: parent.nextEngine, model: parent.model }).delegationParent)
+  )
+}
 
 /** 换进程的原因：换额度来源、换引擎、其他（引擎设置、重试次数、模型要换进程） */
 export type SwitchReason = 'source' | 'engine' | 'restart'
@@ -73,6 +82,7 @@ export class HostSessions {
     opts: { projectId: string } & Partial<SessionSettings> & {
         engine?: EngineId
         rememberChoices?: false
+        delegationParentId?: string
         scheduleTaskId?: string
         dot?: SessionRecord['dot']
       },
@@ -82,6 +92,50 @@ export class HostSessions {
     const m = ctx.m
     const project = m.projects.find(opts.projectId)
     if (!project) throw new Error('项目不存在')
+    let parent: SessionRecord | undefined
+    if (opts.delegationParentId !== undefined) {
+      parent = ctx.records.get(opts.delegationParentId)
+      if (
+        !parent ||
+        parent.archivedAt != null ||
+        parent.branch?.copyRemoved ||
+        !supportsDelegation(parent) ||
+        parent.permissionMode === 'plan' ||
+        this.record(parent.id)?.permissionMode === 'plan' ||
+        ctx.changingSessions.has(parent.id)
+      )
+        throw new Error('父会话不存在或不可用')
+      if (parent.delegationParentId != null) throw new Error('子会话不能再创建子会话')
+      if (parent.projectId !== project.id) throw new Error('父会话不属于此项目')
+      if (
+        !parent.cwd ||
+        (workspacePath !== undefined && m.guard.workspaceKey(workspacePath) !== m.guard.workspaceKey(parent.cwd))
+      )
+        throw new Error('子会话工作目录与父会话不一致')
+      if (
+        !opts.engine ||
+        !Object.hasOwn(ENGINES, opts.engine) ||
+        !resolveModelCapabilities({ engine: opts.engine, model: opts.model }).delegationTarget
+      )
+        throw new Error('子会话引擎无效')
+      if (typeof opts.model !== 'string' || !opts.model || /[\s\p{Cc}]/u.test(opts.model))
+        throw new Error('子会话必须指定模型')
+      if (
+        opts.permissionMode !== undefined &&
+        opts.permissionMode !== 'ask' &&
+        !(opts.permissionMode === 'auto' && this.canDelegateAuto(parent.id, opts.engine, opts.model))
+      )
+        throw new Error('子会话必须使用询问模式')
+      if (
+        opts.platform != null &&
+        (typeof opts.platform.groupId !== 'string' ||
+          !/^\d+$/.test(opts.platform.groupId) ||
+          typeof opts.platform.account !== 'string' ||
+          !opts.platform.account.trim())
+      )
+        throw new Error('子会话平台线路无效')
+      workspacePath = parent.cwd
+    }
     const id = randomUUID()
     // 不用项目的对话：在数据目录下给它开一个自己的空文件夹；接着项目外 Codex 会话的（codex-resume.md §12）在原文件夹里运行
     const ownFolder = project.id === CHAT_PROJECT_ID && (!workspacePath || under(project.path, workspacePath) !== null)
@@ -92,26 +146,28 @@ export class HostSessions {
     if (opts.provider && (typeof opts.provider.id !== 'string' || !PROVIDER_ID.test(opts.provider.id)))
       throw new Error('无效的自定义接口')
     const d = m.settings.engineDefaults(engine)
+    const model = opts.model !== undefined ? opts.model : d.model
+    const permissionMode = opts.permissionMode ?? (parent ? 'ask' : d.permissionMode)
+    const extraDirs = parent ? parent.extraDirs?.slice() : project.folders?.map(folder => folder.path)
     if (ownFolder) mkdirSync(workspacePath!, { recursive: true })
     const now = Date.now()
     const record: SessionRecord = {
       id,
       projectId: project.id,
+      ...(parent ? { delegationParentId: parent.id } : {}),
       cwd: workspacePath ?? project.path,
-      ...(project.folders?.length ? { extraDirs: project.folders.map(f => f.path) } : {}),
+      ...(extraDirs?.length ? { extraDirs } : {}),
       engine,
       ...(engine === 'dot' && opts.dot ? { dot: { ...opts.dot } } : {}),
       engineSessionId: null,
       title: NEW_TITLE,
-      model: opts.model !== undefined ? opts.model : d.model,
-      platform: opts.platform ?? null,
+      model,
+      platform: parent && opts.platform ? { ...opts.platform } : (opts.platform ?? null),
       provider: opts.provider ? { id: opts.provider.id } : null,
-      effort: opts.effort !== undefined ? opts.effort : d.effort,
-      permissionMode: opts.permissionMode ?? d.permissionMode,
+      effort: effortForModel(engine, model, opts.effort, d),
+      permissionMode,
       // 新任务先开了「先出计划」：批准后回到选的那档（docs/ui/plan-mode-split.md §7）
-      ...((opts.permissionMode ?? d.permissionMode) === 'plan' && opts.planReturn
-        ? { planReturn: checkPlanReturn(opts.planReturn) }
-        : {}),
+      ...(permissionMode === 'plan' && opts.planReturn ? { planReturn: checkPlanReturn(opts.planReturn) } : {}),
       ultracode: opts.ultracode ?? d.ultracode,
       fast: opts.fast ?? d.fast,
       ...(opts.ultrafast ? { ultrafast: true } : {}),
@@ -128,9 +184,11 @@ export class HostSessions {
     ctx.records.set(record.id, record)
     ctx.store.saveRecord(record)
     // 打开了「记住会话里的选择」：新会话界面上（发第一条消息前）改的推理强度那几项也记成默认值（GitHub #6）
-    if (opts.rememberChoices !== false && m.settings.remembersChoices(engine)) {
+    if (!parent && opts.rememberChoices !== false && m.settings.remembersChoices(engine)) {
       const picked: Partial<SessionSettings> = {}
       for (const k of EFFORT_PANEL_KEYS) Object.assign(picked, { [k]: record[k] })
+      if (picked.effort !== (opts.effort !== undefined ? opts.effort : d.effort)) delete picked.effort
+      if (picked.effort === 'persistent') picked.model = record.model
       m.settings.setDefaults({ ...picked, engine })
     }
     m.events.broadcastSessions()
@@ -303,6 +361,61 @@ export class HostSessions {
     return this.ctx.runtimes.get(id)?.execution ?? this.ctx.records.get(id) ?? null
   }
 
+  canDelegateAuto(parentId: string, engine: EngineId, model: string | null): boolean {
+    const parent = this.ctx.records.get(parentId)
+    return (
+      parent?.permissionMode === 'auto' &&
+      this.record(parentId)?.permissionMode === 'auto' &&
+      parent.archivedAt == null &&
+      parent.delegationParentId == null &&
+      !parent.branch?.copyRemoved &&
+      supportsDelegation(parent) &&
+      resolveModelCapabilities({ engine, model }).review !== 'none' &&
+      !!this.ctx.m.settings.autoReviewTarget()
+    )
+  }
+
+  stopNativeChildren(parentId?: string): void {
+    for (const [id, runtime] of this.ctx.runtimes) {
+      const { execution, snapshot, turn } = runtime
+      if (
+        execution?.delegationParentId &&
+        (parentId === undefined || execution.delegationParentId === parentId) &&
+        execution.permissionMode === 'auto' &&
+        turn &&
+        this.ctx.m.turn.nativeReviewTurns.has(turn) &&
+        snapshot.turnId === turn.turnId &&
+        !runtime.stopping
+      )
+        void this.ctx.m.turn.interruptTurn(id, snapshot.turnId).catch(() => log.warn('中断自动审核子会话失败', { id }))
+    }
+  }
+
+  checkDelegationSettings(record: SessionRecord, patch: Partial<SessionSettings> & { engine?: EngineId }): void {
+    if (!record.delegationParentId) return
+    const platform = patch.platform === undefined ? record.platform : patch.platform
+    const provider = patch.provider === undefined ? record.provider : patch.provider
+    if (
+      !record.model?.trim() ||
+      (patch.engine !== undefined && patch.engine !== record.engine) ||
+      (patch.model !== undefined && patch.model !== record.model) ||
+      sourceKey({ platform, provider }) !== sourceKey(record) ||
+      platform?.groupId !== record.platform?.groupId ||
+      provider?.id !== record.provider?.id
+    )
+      throw new Error('子会话不能更换引擎、模型或额度来源')
+    const mode = patch.permissionMode ?? record.permissionMode
+    const back = mode === 'plan' ? nextPlanReturn(record, mode, patch.planReturn) : patch.planReturn
+    const auto = record.permissionMode === 'auto' || (record.permissionMode === 'plan' && record.planReturn === 'auto')
+    if (
+      (mode !== 'ask' && mode !== 'plan' && mode !== 'auto') ||
+      (back != null && back !== 'ask' && back !== 'auto') ||
+      ((mode === 'auto' || back === 'auto') &&
+        (!auto || !this.canDelegateAuto(record.delegationParentId, record.engine, record.model)))
+    )
+      throw new Error('子会话不能提升权限')
+  }
+
   async update(
     id: string,
     patch: Partial<SessionSettings> & { title?: string; engine?: EngineId },
@@ -312,6 +425,7 @@ export class HostSessions {
     const rt = this.runtime(id)
     if (rt.inspectingContext) throw new Error('上下文诊断正在刷新，完成后再修改会话设置')
     let current = rt.snapshot.record
+    this.checkDelegationSettings(current, patch)
     const next: Partial<SessionRecord> = {}
     let restart = false
     const running = rt.snapshot.state !== 'idle' || rt.pumping
@@ -380,7 +494,10 @@ export class HostSessions {
     // 自己改了来源、线路或模型：不再自动换回订阅（docs/ui/engine-accounts.md §5.2）
     if ((changed || (patch.model !== undefined && patch.model !== current.model)) && current.platformFallback)
       next.platformFallback = null
-    if (patch.effort !== undefined) next.effort = patch.effort
+    const target = patch.engine ?? current.nextEngine ?? current.engine
+    const model = patch.model !== undefined ? patch.model : current.model
+    const effort = effortForModel(target, model, patch.effort, current)
+    if (patch.effort !== undefined || effort !== current.effort) next.effort = effort
     if (patch.subagentOverrides !== undefined) next.subagentOverrides = parseSubagentOverrides(patch.subagentOverrides)
     if (patch.permissionMode !== undefined) next.permissionMode = patch.permissionMode
     const planReturn = nextPlanReturn(
@@ -407,6 +524,8 @@ export class HostSessions {
     // 执行设置不改、也不发给进程；下一条消息派发时换进程（turn.ts pump）
     const modelLater = running && patch.model !== undefined && rt.session?.restartsForModel?.(patch.model) === true
     const record = m.events.patchRecord(id, next)
+    if (current.permissionMode === 'auto' && record.permissionMode !== 'auto' && !current.delegationParentId)
+      this.stopNativeChildren(id)
     // 手动换来源 / 模型留痕；自动改用平台、换回订阅、换账号各有自己的日志（docs/ui/logging.md §4.5）
     const from = `${sourceLabel(current)} · ${current.model ?? 'default'}`,
       to = `${sourceLabel(record)} · ${record.model ?? 'default'}`
@@ -432,7 +551,7 @@ export class HostSessions {
     if (rt.execution) m.events.apply(id, { type: 'execution', settings: queueSettings(rt.execution) })
     const settings: Partial<SessionSettings> = {}
     if (patch.model !== undefined) settings.model = patch.model
-    if (patch.effort !== undefined) settings.effort = patch.effort
+    if (next.effort !== undefined) settings.effort = next.effort
     if (patch.permissionMode !== undefined) settings.permissionMode = patch.permissionMode
     if (patch.ultracode !== undefined) settings.ultracode = patch.ultracode
     if (patch.fast !== undefined) settings.fast = patch.fast
@@ -454,15 +573,17 @@ export class HostSessions {
       // Ultrafast 只对这个会话，什么设置都不记成默认
       delete remembered.ultrafast
       // 记在目标引擎名下（运行中选了别的引擎还没生效时，也算它的）
-      const target = record.nextEngine ?? record.engine
       if (!m.settings.remembersChoices(target)) for (const k of EFFORT_PANEL_KEYS) delete remembered[k]
+      if (remembered.effort !== patch.effort) delete remembered.effort
+      if (remembered.effort === 'persistent') remembered.model = record.model
       // 自动审核同样：要花额度，不能选过一次就让以后的新任务和频道成员都跟着开
       if (remembered.permissionMode === 'auto') delete remembered.permissionMode
       // 完全放行只管这个对话，不记成新会话的默认；要默认完全放行得在设置里明确改（docs/ui/full-access-confirm.md）
       if (remembered.permissionMode === 'full') delete remembered.permissionMode
       // 「先出计划」只管这个任务（docs/ui/plan-mode-split.md §3），不让以后的新任务都从计划开始
       if (remembered.permissionMode === 'plan') delete remembered.permissionMode
-      if (Object.keys(remembered).length > 0) m.settings.setDefaults({ ...remembered, engine: target })
+      if (!record.delegationParentId && Object.keys(remembered).length > 0)
+        m.settings.setDefaults({ ...remembered, engine: target })
       const live = { ...settings }
       if (deferred || modelLater) {
         delete live.model

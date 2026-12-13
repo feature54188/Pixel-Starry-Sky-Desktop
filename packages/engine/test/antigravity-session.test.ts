@@ -44,7 +44,7 @@ createInterface({ input: process.stdin }).on('line', line => {
   if (m.method === 'session/resume')
     return m.params.sessionId === 's1' ? out({ id: m.id, result: { configOptions: opts() } }) : out({ id: m.id, error: { code: -32603, message: 'not found' } })
   if (m.method === 'session/set_config_option') {
-    if (m.params.configId === 'model') model = m.params.value
+    if (m.params.configId === 'model' && !process.env.FAKE_IGNORE_MODEL) model = m.params.value
     if (m.params.configId === 'thought_level') level = m.params.value
     if (m.params.configId === 'mode') mode = m.params.value
     out({ id: m.id, result: { configOptions: opts() } })
@@ -61,6 +61,11 @@ createInterface({ input: process.stdin }).on('line', line => {
   const text = m.params.prompt[0].text
   const end = (stopReason = 'end_turn') => out({ id: m.id, result: { stopReason, usage: { inputTokens: 10, outputTokens: 2, cachedReadTokens: 5, cachedWriteTokens: 0 } } })
   upd({ sessionUpdate: 'usage_update', used: 100, size: 1000 })
+  if (text === 'reset model') {
+    model = 'gemini-3.1-pro'
+    upd({ sessionUpdate: 'config_option_update', configOptions: opts() })
+    return end()
+  }
   if (text === 'reject guidance') return out({ id: m.id, error: { code: -32603, message: 'guidance rejected' } })
   if (text.includes('switch:')) { mode = text.split('switch:')[1]; upd({ sessionUpdate: 'current_mode_update', currentModeId: mode }); return end() }
   if (text.includes('slow') || (text === '/compact' && process.env.FAKE_SLOW_COMPACT)) {
@@ -258,6 +263,86 @@ describe('Antigravity 换权限档（plan-mode-split.md §11）', () => {
     await turnDone('t2')
     expect(rec()).toMatchObject({ permissionMode: 'plan', planReturn: 'full' })
     await session.close()
+  })
+})
+
+describe('Antigravity 委派模型（假 agy）', () => {
+  const child = { delegationParentId: 'parent', permissionMode: 'ask' } as const
+
+  async function sendOnce(record: Partial<SessionRecord>, env?: NodeJS.ProcessEnv) {
+    const fixture = setup(record, undefined, undefined, undefined, undefined, env)
+    try {
+      fixture.session.send('hi', 'turn', 'user')
+      const result = await fixture.turnDone('turn')
+      const requests = fixture.sent()
+      const prompts = requests.filter(request => request.method === 'session/prompt')
+      return { result, requests, prompts, events: fixture.events }
+    } finally {
+      await fixture.session.close()
+    }
+  }
+
+  it.each(['removed-model', 'gemini-3.1-pro-medium'])('无法兑现 %s 时报告失败，不向默认模型发送', async model => {
+    const { result, events, prompts } = await sendOnce({ ...child, model })
+    const error = expect.stringContaining(model)
+    expect(result).toMatchObject({ outcome: 'failed', error })
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: 'item_completed',
+        item: expect.objectContaining({ kind: 'notice', level: 'error', text: error }),
+      }),
+    )
+    expect(prompts).toHaveLength(0)
+  })
+
+  it('恢复会话时目标模型在列表中但切换没有生效，仍然拒绝发送', async () => {
+    const model = 'gemini-3.8-flash'
+    const { result, requests, prompts } = await sendOnce(
+      { ...child, engineSessionId: 's1', model },
+      { FAKE_IGNORE_MODEL: '1' },
+    )
+    expect(result).toMatchObject({ outcome: 'failed', error: expect.stringContaining(model) })
+    expect(requests.some(request => request.method === 'session/resume')).toBe(true)
+    expect(requests).toContainEqual(
+      expect.objectContaining({
+        method: 'session/set_config_option',
+        params: expect.objectContaining({ configId: 'model', value: model }),
+      }),
+    )
+    expect(prompts).toHaveLength(0)
+  })
+
+  it.each([
+    { model: 'gemini-3.1-pro', actual: 'gemini-3.1-pro' },
+    { model: 'gemini-3.8-flash', actual: 'gemini-3.8-flash' },
+    { model: 'gemini-3.8-flash-medium', actual: 'gemini-3.8-flash' },
+  ])('委派模型 $model 已生效时正常发送', async ({ model, actual }) => {
+    const { result, prompts } = await sendOnce({ ...child, model })
+    expect(result).toMatchObject({ outcome: 'completed', usage: { models: { [actual]: {} } } })
+    expect(prompts).toHaveLength(1)
+  })
+
+  it('普通会话仍按旧行为使用当前模型', async () => {
+    const { result, prompts } = await sendOnce({ model: 'removed-model' })
+    expect(result).toMatchObject({ outcome: 'completed', usage: { models: { 'gemini-3.1-pro': {} } } })
+    expect(prompts).toHaveLength(1)
+  })
+
+  it('模型被重置后复用连接，自动压缩和下一条消息都不发送', async () => {
+    const model = 'gemini-3.8-flash'
+    const fixture = setup({ ...child, model }, { askQuestions: true, autoPlan: true, autoCompactPct: 5 })
+    try {
+      fixture.session.send('reset model', 'first', 'user1')
+      expect(await fixture.turnDone('first')).toMatchObject({ outcome: 'completed' })
+      fixture.session.send('next', 'second', 'user2')
+      expect(await fixture.turnDone('second')).toMatchObject({
+        outcome: 'failed',
+        error: expect.stringContaining(model),
+      })
+      expect(fixture.sent().filter(request => request.method === 'session/prompt')).toHaveLength(1)
+    } finally {
+      await fixture.session.close()
+    }
   })
 })
 

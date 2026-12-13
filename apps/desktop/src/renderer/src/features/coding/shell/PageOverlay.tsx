@@ -3,6 +3,7 @@ import { usePage } from '@/features/layout/page'
 import { TeamTemplatesPage } from '@/features/channels/TeamTemplatesPage'
 import { ChannelsPage } from '@/features/channels/ChannelsPage'
 import { TaskBoardPage } from '@/features/board/TaskBoardPage'
+import { PeerSessionsPage } from '@/features/mobile/peers/PeerSessionsPage'
 import { STRIPE_WIDTH } from '../layoutModel'
 
 const noop = (): void => {}
@@ -19,6 +20,7 @@ export function PageOverlay() {
       style={{ left: STRIPE_WIDTH, right: STRIPE_WIDTH }}
     >
       {page === 'board' && <TaskBoardPage />}
+      {page === 'peers' && <PeerSessionsPage />}
       {page === 'channels' && <ChannelsPage membersShown={false} onToggleMembers={noop} />}
       {page === 'templates' && <TeamTemplatesPage />}
     </div>

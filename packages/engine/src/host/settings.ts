@@ -17,6 +17,7 @@ import {
   PEEK_SCOPES,
   PERMISSION_MODES,
   quietWarningKey,
+  supportsPersistentEffort,
   type CloudModelReference,
   type ContextWindows,
   type Effort,
@@ -39,6 +40,7 @@ import {
   type SubagentAdvisor,
 } from '@pixelsky/protocol'
 import { logger } from '../log'
+import { effortForModel } from '../queue'
 import { ENGINE_ORDER, unsupportedInfo } from '../registry'
 import { retryLimit } from '../retry'
 import {
@@ -220,7 +222,9 @@ export class HostSettings {
       fast: d.fast,
       thinkingSummaries: d.thinkingSummaries,
     }
-    return { ...legacy, ...(this.file.engineDefaults[engine] ?? {}) }
+    const defaults = { ...legacy, ...this.file.engineDefaults[engine] }
+    defaults.effort = effortForModel(engine, defaults.model, defaults.effort)
+    return defaults
   }
 
   /** 会话里改推理强度那几项时是否也记成新会话的默认值（GitHub #6，默认不记） */
@@ -256,7 +260,7 @@ export class HostSettings {
       peerMessages: o.peerMessages === true,
       peekSessions: o.peekSessions === 'project' || o.peekSessions === 'all' ? o.peekSessions : 'off',
       subagentModel: typeof o.subagentModel === 'string' && o.subagentModel ? o.subagentModel : null,
-      subagentEffort: EFFORTS.includes(o.subagentEffort as Effort) ? (o.subagentEffort as Effort) : null,
+      subagentEffort: nativeSubagentEffort(engine, o.subagentModel, o.subagentEffort),
       autoReviewModel:
         typeof o.autoReviewModel === 'string' && o.autoReviewModel
           ? o.autoReviewModel
@@ -384,7 +388,7 @@ export class HostSettings {
       else delete next.compactModels[engine]
     }
     if (patch.defaults !== undefined)
-      next.engineDefaults[engine] = { ...this.engineDefaults(engine), ...checkDefaults(patch.defaults) }
+      next.engineDefaults[engine] = checkDefaults(engine, this.engineDefaults(engine), patch.defaults)
     if (patch.outputStyle !== undefined) {
       const style = patch.outputStyle?.trim() ?? ''
       if (style.length > 100) throw new Error('输出风格名字太长')
@@ -452,9 +456,11 @@ export class HostSettings {
       else delete options.autoReviewModel
       delete options.reviewModel
     }
+    let reviewTargetChanged = false
     if (patch.autoReviewTarget !== undefined) {
       const t = patch.autoReviewTarget === null ? null : readReviewTarget(patch.autoReviewTarget)
       if (engine !== 'codex' || (patch.autoReviewTarget !== null && !t)) throw new Error('自动审核模型不对')
+      reviewTargetChanged = JSON.stringify(t) !== JSON.stringify(this.autoReviewTarget())
       if (t) options.autoReviewTarget = t
       else delete options.autoReviewTarget
     }
@@ -482,16 +488,18 @@ export class HostSettings {
       if (advisor) options.subagentAdvisor = advisor
       else delete options.subagentAdvisor
     }
-    if (patch.subagentEffort !== undefined) {
-      const e = patch.subagentEffort
-      if (e !== null && !EFFORTS.includes(e)) throw new Error('子智能体推理强度不对')
-      if (e) options.subagentEffort = e
+    if (patch.subagentEffort !== undefined || patch.subagentModel !== undefined) {
+      const requested = patch.subagentEffort === undefined ? options.subagentEffort : patch.subagentEffort
+      const effort = nativeSubagentEffort(engine, options.subagentModel, requested)
+      if (patch.subagentEffort != null && !effort) throw new Error('子智能体推理强度不对')
+      if (effort) options.subagentEffort = effort
       else delete options.subagentEffort
     }
     if (Object.keys(options).length > 0) next.options[engine] = options
     else delete next.options[engine]
     this.ctx.store.saveSettings(next)
     this.file = next
+    if (reviewTargetChanged) this.ctx.m.sessions.stopNativeChildren()
     if (redetect) await this.engines(true)
     const config = this.engineConfig()
     this.ctx.opts.emit({ kind: 'engine_config', config })
@@ -848,7 +856,7 @@ export class HostSettings {
   setDefaults(patch: Partial<EngineDefaults>): EngineDefaults {
     const engine = patch.engine ?? this.file.defaults.engine
     const { engine: _engine, platform: _platform, provider: _provider, ...rest } = patch
-    const next: SessionDefaults = { ...this.engineDefaults(engine), ...checkDefaults(rest) }
+    const next = checkDefaults(engine, this.engineDefaults(engine), rest)
     this.file = { ...this.file, engineDefaults: { ...this.file.engineDefaults, [engine]: next } }
     this.ctx.store.saveSettings(this.file)
     // 输入框里的「默认：…」读的是引擎配置，记住选择以后跟着变
@@ -867,17 +875,25 @@ function checkArgs(value: unknown): string[] {
   return args
 }
 
+function nativeSubagentEffort(
+  engine: EngineId,
+  model: string | undefined,
+  effort: Effort | null | undefined,
+): Effort | null {
+  if (!effort || !EFFORTS.includes(effort)) return null
+  return effort === 'persistent' && !supportsPersistentEffort(engine, model) ? null : effort
+}
+
 /** 校验新会话默认值的补丁，只留认识的字段 */
-function checkDefaults(patch: Partial<SessionDefaults>): Partial<SessionDefaults> {
-  const out: Partial<SessionDefaults> = {}
+function checkDefaults(engine: EngineId, current: SessionDefaults, patch: Partial<SessionDefaults>): SessionDefaults {
+  const out = { ...current }
   if (patch.model !== undefined) {
     if (patch.model !== null && typeof patch.model !== 'string') throw new Error('默认模型不对')
     out.model = patch.model?.trim() || null
   }
-  if (patch.effort !== undefined) {
-    if (patch.effort !== null && !EFFORTS.includes(patch.effort)) throw new Error('默认推理强度不对')
-    out.effort = patch.effort
-  }
+  out.effort = effortForModel(engine, out.model, patch.effort, current)
+  if (patch.effort != null && (!EFFORTS.includes(patch.effort) || out.effort !== patch.effort))
+    throw new Error('默认推理强度不对')
   if (patch.permissionMode !== undefined) {
     if (!PERMISSION_MODES.includes(patch.permissionMode)) throw new Error('默认权限不对')
     out.permissionMode = patch.permissionMode

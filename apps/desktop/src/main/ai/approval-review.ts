@@ -1,6 +1,11 @@
 import { randomUUID } from 'node:crypto'
 import type { ApprovalReviewResult } from '@pixelsky/engine'
-import type { ApprovalRequest, AutoReviewTarget, SessionRecord } from '@pixelsky/protocol'
+import {
+  resolveModelCapabilities,
+  type ApprovalRequest,
+  type AutoReviewTarget,
+  type SessionRecord,
+} from '@pixelsky/protocol'
 import type { AppContext } from '../app/context'
 import type { ProviderStore } from '../core/providers/store'
 import { platformFetch, signedInEmail } from '../account/account'
@@ -41,7 +46,16 @@ export function reviewEngineApproval(
     userRequest,
     (configured, prompt, signal) => reviewRouteApproval(ctx.providers, session, configured, prompt, signal),
     {
-      target: () => engine.engineConfig().codex.autoReviewTarget,
+      target: () => {
+        const target = engine.engineConfig().codex.autoReviewTarget
+        if (
+          target &&
+          resolveModelCapabilities(session).review === 'native' &&
+          codexReviewPlan(target, session, ctx.providers).kind === 'native'
+        )
+          return null
+        return target
+      },
       call: (target, prompt, signal) => reviewTargetApproval(ctx, target, prompt, signal),
     },
   )
@@ -85,6 +99,7 @@ export async function reviewTargetApproval(
     })
     return readReview(response, protocol)
   }
+  if (target.source !== 'platform') return { manualReason: '自动审核来源不可用，请手动确认。' }
   if (!signedInEmail()) return { manualReason: '自动审核需要登录像素星空账号，请手动确认。' }
   let groups: string[]
   if (target.groupId) groups = [target.groupId]
@@ -226,8 +241,15 @@ export function codexReviewPlan(
 ): CodexReviewPlan {
   const gateway = !!record.platform || !!record.provider
   if (target.source === 'codex') return gateway ? { kind: 'external' } : { kind: 'native', model: target.model }
-  if (!gateway) return { kind: 'external' }
-  if (target.source === 'platform') return { kind: 'native', model: CODEX_REVIEW_MODEL }
+  if (!gateway || !target.model) return { kind: 'external' }
+  if (target.source === 'platform') {
+    if (
+      platformModelApi(target.model) === 'messages' ||
+      (target.groupId && platformPixelApi(target.groupId, target.model) !== 'openai-responses')
+    )
+      return { kind: 'external' }
+    return { kind: 'native', model: CODEX_REVIEW_MODEL }
+  }
   if (target.source === 'custom' && target.providerId) {
     const p = providers?.resolve(target.providerId)
     if (p?.protocol === 'responses' && p.apiKey) return { kind: 'native', model: CODEX_REVIEW_MODEL }
@@ -246,5 +268,6 @@ export async function codexReviewRoute(target: AutoReviewTarget | null): Promise
   const best = groups
     .filter(g => g.models.includes(target.model!))
     .sort((a, b) => a.rate_multiplier - b.rate_multiplier)[0]
-  return best ? { kind: 'platform', groupId: best.id, model: target.model } : null
+  if (!best) throw new Error('平台上没有可用的自动审核线路')
+  return { kind: 'platform', groupId: best.id, model: target.model }
 }

@@ -25,6 +25,7 @@ import 'data/list_cache.dart';
 import 'demo/demo.dart';
 import 'demo/demo_update.dart';
 import 'i18n/i18n.dart';
+import 'local/peer_access.dart';
 import 'platform/notifier.dart';
 import 'platform/home_widget.dart';
 import 'platform/share_inbox.dart';
@@ -45,6 +46,7 @@ Future<void> main() async {
       : Connections(
           store: SecurePairingStore(),
           connect: connectRouted,
+          peerAccess: PeerAccess.instance,
           route: appRoute,
         );
   // 演示模式不写本机：设置和列表缓存都只放内存

@@ -1,6 +1,35 @@
 // 配对过的一台电脑（同网页版 apps/mobile/src/connection/storage.ts 的 Pairing）。
 // App 里整份存在系统钥匙串 / Keystore（storage.dart），手机长期私钥也在里面。
+import 'dart:io';
+
 import '../link/link.dart';
+
+final _localRelay = RegExp(
+  r'^wss?://(localhost|[0-9.]+)(?::([1-9][0-9]{0,4}))?/v1/bridge/ws$',
+);
+
+Uri? localRelayUri(String? relay) {
+  if (relay == null) return null;
+  final match = _localRelay.firstMatch(relay);
+  if (match == null || int.parse(match[2] ?? '80') > 65535) return null;
+  final host = match[1]!;
+  if (host != 'localhost') {
+    final address = InternetAddress.tryParse(host);
+    if (address == null ||
+        address.type != InternetAddressType.IPv4 ||
+        address.rawAddress.join('.') != host) {
+      return null;
+    }
+    final bytes = address.rawAddress;
+    if (bytes[0] != 10 &&
+        bytes[0] != 127 &&
+        !(bytes[0] == 192 && bytes[1] == 168) &&
+        !(bytes[0] == 172 && bytes[1] >= 16 && bytes[1] <= 31)) {
+      return null;
+    }
+  }
+  return Uri.parse(relay);
+}
 
 enum PairingStatus {
   /// 等电脑上确认
@@ -27,6 +56,7 @@ class Pairing {
     required this.desktopName,
     required this.origin,
     this.relay,
+    this.direct = false,
     this.node,
     required this.desktopKey,
     required this.fingerprint,
@@ -49,6 +79,7 @@ class Pairing {
 
   /// 二维码里的中转地址（只记下来，连哪里看 [node] 和 [origin]）
   final String? relay;
+  final bool direct;
 
   /// 跟随的中转节点（主站 /v1/bridge/nodes 列出的、二维码里给的）
   final String? node;
@@ -67,6 +98,11 @@ class Pairing {
 
   /// 实时连接的地址（同网页版 link.ts 的 relayUrl）
   Uri get relayUrl {
+    if (direct) {
+      final local = localRelayUri(relay);
+      if (local == null) throw const LinkException('LINK_BAD_RELAY');
+      return local.replace(queryParameters: {'role': 'phone'});
+    }
     final node = this.node;
     final base = node != null ? Uri.parse(node) : originRelay(origin);
     return base.replace(queryParameters: {'role': 'phone'});
@@ -80,6 +116,7 @@ class Pairing {
         desktopName: desktopName,
         origin: origin,
         relay: relay,
+        direct: direct,
         node: node,
         desktopKey: desktopKey,
         fingerprint: fingerprint,
@@ -96,6 +133,7 @@ class Pairing {
     'desktopName': desktopName,
     'origin': origin,
     if (relay != null) 'relay': relay,
+    if (direct) 'direct': true,
     if (node != null) 'node': node,
     'desktopKey': desktopKey,
     'fingerprint': fingerprint,
@@ -120,6 +158,14 @@ class Pairing {
         phoneKey == null) {
       return null;
     }
+    final direct = raw['direct'] == true;
+    if (direct != token.startsWith('local.')) return null;
+    if (direct &&
+        (localRelayUri(s('relay')) == null ||
+            raw['node'] != null ||
+            origin != bridgeApiBase(s('relay')!))) {
+      return null;
+    }
     final req = raw['request'];
     return Pairing(
       deviceId: deviceId,
@@ -128,6 +174,7 @@ class Pairing {
       desktopName: s('desktopName') ?? '',
       origin: origin,
       relay: s('relay'),
+      direct: direct,
       node: s('node'),
       desktopKey: desktopKey,
       fingerprint: s('fingerprint') ?? '',

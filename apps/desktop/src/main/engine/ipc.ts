@@ -32,11 +32,13 @@ import { logger } from '@pixelsky/engine'
 import { initPlatform, platformFallbackRoute, validateQueuedInput } from '../platform/platform'
 import { initProviders } from '../providers/providers'
 import { initSubagents } from '../subagents/ipc'
+import { initDelegation } from '../subagents/delegation-ipc'
 import { initVoice } from '../voice/voice'
 import { initAi } from '../ai/ipc'
 import { Extensions } from '../extensions/ipc'
 import { historyEnabled, historyServer } from './history-mcp'
 import { threadsServer } from './threads-mcp'
+import { audioServer } from './audio-mcp'
 import { bundledPixelCli } from './pixel-cli'
 import { bundledAgnesDispatch } from './agnes-bundle'
 import { registerQuotaIpc } from './quota-ipc'
@@ -97,7 +99,6 @@ export async function initEngine(ctx: AppContext): Promise<void> {
   // 查看本机其他会话的 MCP 服务：设置里开了、有会话要派发消息时才启动（docs/ui/import-collab.md 第 5 项③）
   const threads = threadsServer(ctx)
   app.on('will-quit', () => threads.close())
-  const extensions = new Extensions(ctx, history, threads)
   // 系统代理补给本机引擎（Claude Code / Codex 只认环境变量）；远程机器的宿主不传
   const proxyLog = logger('proxy')
   const systemProxy = new SystemProxy({
@@ -162,6 +163,14 @@ export async function initEngine(ctx: AppContext): Promise<void> {
     onQuota: quota => ctx.events.broadcast('quota:changed', quota),
   })
   ctx.engine = h
+  const delegation = initDelegation(ctx, h, app.getPath('userData'), join(dataRoot(), 'engine'))
+  const audio = audioServer(ctx)
+  app.on('will-quit', audio.close)
+  const extensions = new Extensions(ctx, history, threads, delegation, audio)
+  if (delegation) {
+    app.on('will-quit', delegation.close)
+    await delegation.recover()
+  }
   // 闲置多久关引擎进程（docs/engine-idle-release.md）：只管本机，值的校验在宿主里
   ipc.handle('engine:idleRelease', () => h.idleRelease())
   ipc.handle('engine:setIdleRelease', (_event, minutes: unknown) => h.setIdleRelease(minutes))

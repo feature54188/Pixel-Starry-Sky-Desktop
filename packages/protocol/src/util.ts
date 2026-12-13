@@ -14,7 +14,7 @@ export const AUTO_REVIEW_TEXT = {
 export const PERMISSION_MODES: readonly PermissionMode[] = ['ask', 'edits', 'auto', 'plan', 'full']
 
 /** 推理强度，从低到高 */
-export const EFFORTS: readonly Effort[] = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']
+export const EFFORTS: readonly Effort[] = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']
 
 /** 汇总几处改动的增删行数 */
 export function diffStat(changes: readonly FileChange[]): { added: number; removed: number } {

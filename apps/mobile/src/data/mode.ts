@@ -1,6 +1,7 @@
 // 输入框上方的「模式胶囊」文字（C1 只读，docs/mobile-remote.md §21.12.3）：「每步问我 · Sonnet 4.5 · 中」
 import {
   ENGINES,
+  supportsPersistentEffort,
   type Effort,
   type EngineId,
   type EngineModel,
@@ -25,6 +26,7 @@ const EFFORT = (): Record<Effort, string> => ({
   xhigh: L('超高', 'Extra high'),
   max: L('最高', 'Max'),
   ultra: L('极致', 'Ultra'),
+  persistent: L('持久', 'Persistent'),
 })
 
 const MAX_RAW = 16
@@ -197,14 +199,38 @@ export const fastConfirm = () =>
     'Turn on Fast mode? Replies are faster but billed at a higher rate. It applies to every following turn in this conversation, and you can turn it off anytime.',
   )
 
-export function effortOptions(engine: EngineId, model: EngineModel | undefined, current: Effort | null): ModeOption[] {
-  const efforts = model?.efforts.length ? model.efforts : (ENGINES[engine]?.caps.efforts ?? [])
+type EffortModel = Pick<EngineModel, 'id' | 'efforts'>
+
+export function persistentAvailable(engine: EngineId, model: EffortModel | undefined): boolean {
+  return supportsPersistentEffort(engine, model?.id) && !!model?.efforts?.includes('persistent')
+}
+
+export function canKeepEffort(engine: EngineId, model: EffortModel | undefined, effort: Effort | null): boolean {
+  if (effort === 'persistent') return persistentAvailable(engine, model)
+  return !effort || !model?.efforts?.length || model.efforts.includes(effort)
+}
+
+export function saveEngineDefaults(effort: Effort | null, save: () => void) {
+  if (effort !== 'persistent') return save()
+  alert(
+    L(
+      '「持久」仅用于当前会话，未更改电脑上的引擎默认设置。',
+      'Persistent applies only to this conversation. Engine defaults on the computer were not changed.',
+    ),
+  )
+}
+
+export function effortOptions(engine: EngineId, model: EffortModel | undefined, current: Effort | null): ModeOption[] {
+  const efforts = model?.efforts?.length ? model.efforts : (ENGINES[engine]?.caps.efforts ?? [])
   const labels = EFFORT()
   const out: ModeOption[] = [
     { value: '', label: L('默认', 'Default') },
-    ...efforts.map(e => ({ value: e, label: labels[e] ?? e })),
+    ...efforts
+      .filter(effort => effort !== 'persistent' || persistentAvailable(engine, model))
+      .map(effort => ({ value: effort, label: labels[effort] ?? effort })),
   ]
-  if (current && !efforts.includes(current)) out.push({ value: current, label: labels[current] ?? current })
+  if (current && current !== 'persistent' && !efforts.includes(current))
+    out.push({ value: current, label: labels[current] ?? current })
   return out
 }
 

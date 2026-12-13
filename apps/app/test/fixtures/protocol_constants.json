@@ -15,7 +15,8 @@
   "high",
   "xhigh",
   "max",
-  "ultra"
+  "ultra",
+  "persistent"
  ],
  "engines": [
   {
@@ -71,6 +72,7 @@
    "short": "Cx",
    "caps": {
     "imageInput": true,
+    "audioInput": true,
     "interrupt": true,
     "resume": true,
     "steer": true,

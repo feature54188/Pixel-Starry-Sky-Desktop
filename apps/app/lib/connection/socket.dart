@@ -3,6 +3,7 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'pairing.dart';
 import 'route.dart';
 
 abstract interface class RelaySocket {
@@ -81,6 +82,9 @@ Future<RelaySocket> connectRouted(
   List<String> protocols, {
   RouteState? route,
 }) {
+  if (protocols.any((protocol) => protocol.startsWith('bearer.local.'))) {
+    return _connectLocal(url, protocols);
+  }
   if (!isOfficialHost(url.host)) return connectRelay(url, protocols);
   return (route ?? appRoute).run((tier) async {
     final client = clientFor(tier)..connectionTimeout = tierTimeout;
@@ -96,4 +100,45 @@ Future<RelaySocket> connectRouted(
       client.close();
     }
   }, realtime: true);
+}
+
+Future<RelaySocket> _connectLocal(Uri url, List<String> protocols) async {
+  final relay = localRelayUri(url.toString().split('?').first);
+  if (relay == null || url.query != 'role=phone' || url.hasFragment) {
+    throw const WebSocketException('Invalid local relay');
+  }
+  final secure = relay.isScheme('wss');
+  final port = relay.hasPort ? relay.port : (secure ? 443 : 80);
+  final address = relay.host == 'localhost'
+      ? InternetAddress.loopbackIPv4
+      : InternetAddress(relay.host);
+  final client = HttpClient()..connectionTimeout = tierTimeout;
+  client.findProxy = (uri) {
+    if (uri.host != relay.host ||
+        uri.scheme != (secure ? 'https' : 'http') ||
+        uri.port != port ||
+        uri.path != relay.path ||
+        uri.query != url.query) {
+      throw const WebSocketException('Unexpected local relay redirect');
+    }
+    return 'DIRECT';
+  };
+  client.connectionFactory = (uri, proxyHost, proxyPort) async {
+    final task = await Socket.startConnect(address, port);
+    if (!secure) return task;
+    final socket = task.socket.then(
+      (connected) => SecureSocket.secure(connected, host: relay.host),
+    );
+    return ConnectionTask.fromSocket(socket, task.cancel);
+  };
+  try {
+    return await connectRelay(
+      url.replace(port: port),
+      protocols,
+      client: client,
+      timeout: tierTimeout,
+    );
+  } finally {
+    client.close(force: true);
+  }
 }

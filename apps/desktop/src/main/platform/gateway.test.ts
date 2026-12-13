@@ -1,4 +1,5 @@
 import { once } from 'node:events'
+import { PassThrough, Readable } from 'node:stream'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { Server } from 'node:http'
 import type { SessionRecord } from '@pixelsky/protocol'
@@ -720,6 +721,39 @@ describe('自定义 API 经本机网关（docs/ui/custom-api.md §4.1）', () =>
     } finally {
       setLogSink(null)
     }
+  })
+
+  it.each([
+    { model: 'gpt-6.2-astra', effort: 'persistent', keep: false },
+    { model: 'gpt-6.3-astra', effort: 'persistent', keep: true },
+    { model: 'vendor/gpt-6.3-astra', effort: 'persistent', keep: true },
+    { model: 'gpt-6.2-astra', effort: 'ultra', keep: true },
+  ])('Codex 自定义接口兜底：最终型号 $model，原强度 $effort', async ({ model, effort, keep }) => {
+    const requested = 'gpt-6.3-astra'
+    const received: unknown[] = []
+    server = platformGateway({
+      sessions: new Map([['s', { recordId: 's', secret: 'local-secret' }]]),
+      record: () => ({ id: 's', engine: 'codex', model: requested, provider: { id: 'p1' } }) as SessionRecord,
+      account: () => null,
+      fetch: vi.fn(),
+      provider: () => provider({ protocol: 'responses', auth: 'bearer', models: [{ id: model }], modelFallback: true }),
+      upstream: async (_url, init) => {
+        received.push(JSON.parse(String(init.body)))
+        return new Response('ok')
+      },
+    })
+    const body = { model: requested, reasoning: { effort, summary: 'concise' }, input: 'hello', stream: true }
+    const request = Object.assign(Readable.from([Buffer.from(JSON.stringify(body))]), {
+      method: 'POST',
+      url: '/v1/responses',
+      headers: { authorization: 'Bearer local-secret' },
+    })
+    const response = Object.assign(new PassThrough(), { writeHead: vi.fn().mockReturnThis() })
+    const done = once(response, 'finish')
+    server.emit('request', request, response)
+    await done
+    expect(response.writeHead).toHaveBeenCalledWith(200, expect.anything())
+    expect(received).toEqual([{ ...body, model, reasoning: keep ? body.reasoning : { summary: 'concise' } }])
   })
 
   it('Codex + Responses 接口：Bearer 认证，网关的 /v1/responses 拼到带 /v1 的地址上', async () => {

@@ -18,6 +18,7 @@ export const EFFORT_LABEL: Record<Effort, string> = {
   xhigh: 'XHigh',
   max: 'Max',
   ultra: 'Ultra',
+  persistent: 'Persistent',
 }
 
 /** 新会话默认的推理强度，也是「恢复默认」按钮回到的档位 */

@@ -14,6 +14,7 @@ import type { ProjectToolsBridge } from './project-tools'
 import type { TerminalBridge } from './terminal'
 import type { NotificationsBridge } from './notifications'
 import type { ArtifactsBridge } from './artifacts'
+import type { AttachmentMediaBridge } from './attachment-media'
 import type { ExportBridge } from './export'
 import type { LogBridge } from './log'
 
@@ -24,6 +25,7 @@ export type * from './project-tools'
 export type * from './terminal'
 export type * from './notifications'
 export type * from './artifacts'
+export type * from './attachment-media'
 export type * from './export'
 export type * from './providers'
 export type * from './log'
@@ -98,6 +100,7 @@ export interface PixelskyBridge {
   channels: import('./channels').ChannelsBridge
   /** 产物面板（docs/ui/artifacts-panel.md） */
   artifacts: ArtifactsBridge
+  attachmentMedia: AttachmentMediaBridge
   /** 导出对话（docs/ui/conversation-export.md） */
   conversationExport: ExportBridge
 }

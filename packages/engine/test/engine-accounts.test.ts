@@ -685,6 +685,23 @@ describe('订阅额度都用完时改用平台', () => {
   const noticesOf = (env: ReturnType<typeof setup>, id: string) =>
     env.host.open(id).items.flatMap(i => (i.kind === 'notice' && i.fallback ? [i] : []))
 
+  it.each([false, true])('委派的订阅会话不自动改用平台或切换全局账号（有备用账号：%s）', async spare => {
+    const route = vi.fn(async () => ROUTE)
+    const env = setup({ limited: session => session === 1, platformRoute: route })
+    if (spare) await env.addAccount('work@example.com')
+    env.host.setAccountAuto('codex', { enabled: true, platform: true })
+    const projectId = env.host.addProject(env.root).id
+    const parent = env.host.createSession({ projectId, engine: 'claude' })
+    const child = env.host.createSession({ projectId, engine: 'codex', model: 'fixed', delegationParentId: parent.id })
+    await env.host.send(child.id, '执行')
+    await vi.waitFor(() => expect(env.host.open(child.id).queue[0]?.limit).toMatchObject({ kind: 'quota' }))
+    expect(route).not.toHaveBeenCalled()
+    expect(env.sends).toHaveLength(1)
+    expect((await env.host.accounts('codex')).current).toBe('default')
+    expect(env.host.record(child.id)).toMatchObject({ model: 'fixed', platform: null, provider: null })
+    expect(noticesOf(env, child.id)).toHaveLength(0)
+  })
+
   it('默认关：额度用完不问线路，转成等额度恢复', async () => {
     const route = vi.fn(async () => ROUTE)
     const env = setup({ limited: n => n === 1, platformRoute: route })
@@ -739,6 +756,74 @@ describe('订阅额度都用完时改用平台', () => {
     expect(
       env.host.createSession({ projectId: env.host.open(id).record.projectId, engine: 'codex' }).platform ?? null,
     ).toBeNull()
+  })
+
+  it.each([
+    { target: 'gpt-5.5', expected: null },
+    { target: 'gpt-6.3-astra', expected: 'persistent' },
+  ])('自动切平台到 $target：落盘前按目标型号校正会话和各排队项的强度', async ({ target, expected }) => {
+    const retry = latch()
+    const env = setup({
+      limited: session => session === 1,
+      platformRoute: async () => ({ ...ROUTE, model: target }),
+      gate: session => (session === 2 ? retry.wait() : Promise.resolve()),
+    })
+    const { host, root } = env
+    host.setAccountAuto('codex', { platform: true })
+    const model = 'gpt-6.3-astra'
+    const projectId = host.addProject(root).id
+    const { id } = host.createSession({ projectId, engine: 'codex', model, effort: 'persistent' })
+    await host.send(id, '先做')
+    await host.send(id, { text: '跟随', clientMessageId: 'follow' })
+    await host.send(id, {
+      text: '另一档',
+      clientMessageId: 'other',
+      settings: { model, platform: null, effort: 'ultra' },
+    })
+    await vi.waitFor(() => expect(env.sends).toHaveLength(2))
+    const dir = join(root, 'data', 'sessions', id)
+    expect(JSON.parse(readFileSync(join(dir, 'record.json'), 'utf8'))).toMatchObject({
+      model: target,
+      effort: expected,
+    })
+    expect(JSON.parse(readFileSync(join(dir, 'queue.json'), 'utf8')).items.slice(-2)).toMatchObject([
+      { id: 'follow', settings: { model: target, effort: expected } },
+      { id: 'other', settings: { model: target, effort: 'ultra' } },
+    ])
+    retry.open()
+    await vi.waitFor(() => expect(host.open(id).queue).toHaveLength(0))
+  })
+
+  it('平台 Astra 改用 persistent 后恢复旧订阅型号，会话和排队项一起清档', async () => {
+    const retry = latch()
+    const pending = latch()
+    let gate = retry
+    const env = setup({
+      limited: session => session === 1,
+      resetsAt: Date.now,
+      platformRoute: async () => ({ ...ROUTE, model: 'gpt-6.3-astra' }),
+      gate: session => (session === 1 ? Promise.resolve() : gate.wait()),
+    })
+    const { host, root } = env
+    host.setAccountAuto('codex', { platform: true })
+    const id = await send(env, 'gpt-5.4')
+    await vi.waitFor(() => expect(env.sends).toHaveLength(2))
+    await host.update(id, { effort: 'persistent' })
+    await host.send(id, '下一轮')
+    await host.send(id, { text: '排在后面', clientMessageId: 'tail' })
+    expect(host.open(id).queue.at(-1)?.settings.effort).toBe('persistent')
+    gate = pending
+    retry.open()
+    await vi.waitFor(() => expect(host.open(id).record.platform).toBeNull())
+    const dir = join(root, 'data', 'sessions', id)
+    const restored = { platform: null, model: 'gpt-5.4', effort: null }
+    expect(JSON.parse(readFileSync(join(dir, 'record.json'), 'utf8'))).toMatchObject(restored)
+    expect(JSON.parse(readFileSync(join(dir, 'queue.json'), 'utf8')).items.at(-1)).toMatchObject({
+      id: 'tail',
+      settings: restored,
+    })
+    pending.open()
+    await vi.waitFor(() => expect(host.open(id).queue).toHaveLength(0))
   })
 
   it('开着自动换账号：先换账号，账号都用完了才改用平台', async () => {

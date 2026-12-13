@@ -175,6 +175,7 @@ export class AntigravitySession implements EngineSession {
   /** 自己发出去、通知还没到的切换（agy 的模式名） */
   private readonly modeEchoes = new ModeEchoes()
   private settings: SessionSettings
+  private readonly delegatedModel: string | null
   private active: Active | null = null
   private runningPrompt: RunningPrompt | null = null
   private closed = false
@@ -199,8 +200,10 @@ export class AntigravitySession implements EngineSession {
     processOps: AgyProcessOps = defaultAgyProcessOps,
     bgPollMs?: number,
   ) {
-    this.settings = { ...ctx.record() }
-    this.translator = new AgyTranslator(e => this.ctx.emit(e), ctx.record().cwd, true)
+    const record = ctx.record()
+    this.settings = { ...record }
+    this.delegatedModel = record.delegationParentId ? (record.model ?? '') : null
+    this.translator = new AgyTranslator(event => this.ctx.emit(event), record.cwd, true)
     this.bg = new AgyBackgroundTracker(
       e => this.ctx.emit(e),
       () => this.conn?.pid,
@@ -279,12 +282,24 @@ export class AntigravitySession implements EngineSession {
       this.agyMode = modeOf(this.options)
       this.modeEchoes.reset()
       await this.apply(this.settings, true)
+      this.checkDelegatedModel()
     } catch (error) {
       this.sessionId = null
       this.conn = null
       void conn.close(500)
       throw error
     }
+  }
+
+  private checkDelegatedModel(): void {
+    if (this.delegatedModel === null) return
+    const { model, effort } = splitAgyModel(this.delegatedModel, this.options)
+    const selected = (id: string, value: string): boolean => {
+      const option = this.options.find(entry => entry.id === id)
+      return option?.currentValue === value && option.options.some(choice => choice.value === value)
+    }
+    if (!model || !selected('model', model) || (effort && !selected('thought_level', effort)))
+      throw new Error(`Antigravity 委派模型不可用或切换未生效：${this.delegatedModel}，已停止发送`)
   }
 
   /** 把模型、档位、模式设到 agy 上（agy 不随会话保存，接上后都要重设） */
@@ -505,13 +520,7 @@ export class AntigravitySession implements EngineSession {
       const pct = this.launch.autoCompactPct
       const c = this.lastContext
       if (pct && c && c.size > 0 && c.used * 100 >= c.size * pct && !text.trimStart().startsWith('/compact')) {
-        const compacted = obj(
-          await this.conn.request(
-            'session/prompt',
-            { sessionId: this.sessionId, prompt: [{ type: 'text', text: '/compact' }] },
-            TURN_TIMEOUT,
-          ),
-        )
+        const compacted = obj(await this.requestPrompt(this.conn, this.sessionId, [{ type: 'text', text: '/compact' }]))
         this.lastContext = null
         if (this.active !== active || !this.conn || !this.sessionId) return
         // 压缩时点了停止：用户的消息不再发
@@ -564,13 +573,18 @@ export class AntigravitySession implements EngineSession {
     this.ctx.emit({ type: 'flags', flags: { ...EMPTY_FLAGS, steerAvailable: prompt !== null } })
   }
 
+  private requestPrompt(conn: AcpConnection, sessionId: string, prompt: Msg[]): Promise<Msg> {
+    this.checkDelegatedModel()
+    return conn.request('session/prompt', { sessionId, prompt }, TURN_TIMEOUT)
+  }
+
   private async promptWithGuidance(
     conn: AcpConnection,
     sessionId: string,
     prompt: Msg[],
     usage: Record<string, number>,
   ): Promise<Msg> {
-    const first = conn.request('session/prompt', { sessionId, prompt }, TURN_TIMEOUT)
+    const first = this.requestPrompt(conn, sessionId, prompt)
     const running: RunningPrompt = { replies: [first], latest: first.catch(() => null) }
     this.setRunningPrompt(running)
     try {
@@ -598,11 +612,7 @@ export class AntigravitySession implements EngineSession {
       acknowledged = true
       this.ctx.emit({ type: 'input_ack', id, state, mode: 'guidance' })
     }
-    const response = this.conn.request(
-      'session/prompt',
-      { sessionId: this.sessionId, prompt: promptBlocks(text, images) },
-      TURN_TIMEOUT,
-    )
+    const response = this.requestPrompt(this.conn, this.sessionId, promptBlocks(text, images))
     const settled = response.then(
       raw => {
         const reply = obj(raw)

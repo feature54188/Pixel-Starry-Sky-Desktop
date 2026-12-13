@@ -1,5 +1,15 @@
-import { describe, expect, it } from 'vitest'
-import { fastStatus, modeChip, modelLabel, permissionOptions } from './mode'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { EFFORTS, ENGINES } from '@pixelsky/protocol'
+import { setLangPreference } from '@/i18n'
+import {
+  canKeepEffort,
+  effortOptions,
+  fastStatus,
+  modeChip,
+  modelLabel,
+  permissionOptions,
+  saveEngineDefaults,
+} from './mode'
 
 describe('modeChip', () => {
   it('names the four permission modes', () => {
@@ -30,6 +40,67 @@ describe('modeChip', () => {
     const e = (effort: 'low' | 'high' | 'xhigh' | 'max') =>
       modeChip({ permissionMode: 'ask', model: null, effort }).effort
     expect([e('low'), e('high'), e('xhigh'), e('max')]).toEqual(['低', '高', '超高', '最高'])
+  })
+})
+
+describe('Codex persistent', () => {
+  const astra = 'gpt-6.3-astra'
+  const levels = [...EFFORTS]
+  const legacy = ENGINES.codex.caps.efforts
+  afterEach(() => setLangPreference('zh'))
+
+  it('shows the seven reported levels and localizes the option and chip', () => {
+    for (const id of [astra, `openai/${astra}`, `router_1/acme-cn.v2/${astra}`]) {
+      const model = { id, efforts: levels }
+      const options = effortOptions('codex', model, null)
+      expect(options.map(option => option.value)).toEqual(['', ...legacy, 'persistent'])
+      expect(options.at(-1)).toEqual({ value: 'persistent', label: '持久' })
+      expect(canKeepEffort('codex', model, 'persistent')).toBe(true)
+    }
+    const chip = () => modeChip({ permissionMode: 'ask', model: astra, effort: 'persistent' }).effort
+    expect(chip()).toBe('持久')
+    setLangPreference('en')
+    expect(chip()).toBe('Persistent')
+    expect(effortOptions('codex', { id: astra, efforts: levels }, 'persistent').at(-1)?.label).toBe('Persistent')
+  })
+
+  it('keeps persistent on the session but blocks the entire defaults write with a notice', ({ onTestFinished }) => {
+    const notice = vi.fn()
+    vi.stubGlobal('alert', notice)
+    onTestFinished(() => {
+      vi.unstubAllGlobals()
+    })
+    const save = vi.fn()
+    const selection = { model: astra, effort: 'persistent', fast: true } as const
+    saveEngineDefaults(selection.effort, save)
+    expect(notice).toHaveBeenCalledWith(expect.stringContaining('仅用于当前会话'))
+    setLangPreference('en')
+    saveEngineDefaults(selection.effort, save)
+    expect(notice).toHaveBeenCalledWith(expect.stringContaining('only to this conversation'))
+    expect(save).not.toHaveBeenCalled()
+    expect(canKeepEffort('codex', { id: selection.model, efforts: levels }, selection.effort)).toBe(true)
+    saveEngineDefaults('ultra', save)
+    saveEngineDefaults(null, save)
+    expect(save).toHaveBeenCalledTimes(2)
+    expect(notice).toHaveBeenCalledTimes(2)
+  })
+
+  it('does not add or carry persistent into a default, old or unrelated model', () => {
+    for (const model of [
+      undefined,
+      { id: astra, efforts: [] },
+      { id: astra, efforts: legacy },
+      ...['gpt-6.2-astra', `${astra}-mini`, `../${astra}`, `vendor//${astra}`].map(id => ({ id, efforts: levels })),
+    ]) {
+      expect(effortOptions('codex', model, 'persistent').map(option => option.value)).toEqual(['', ...legacy])
+      expect(canKeepEffort('codex', model, 'persistent')).toBe(false)
+    }
+    const model = { id: astra, efforts: levels }
+    expect(effortOptions('pixel', model, null).some(option => option.value === 'persistent')).toBe(false)
+    expect(canKeepEffort('pixel', model, 'persistent')).toBe(false)
+    expect(canKeepEffort('codex', undefined, 'ultra')).toBe(true)
+    expect(canKeepEffort('codex', { id: astra, efforts: ['high'] }, 'ultra')).toBe(false)
+    expect(effortOptions('codex', { id: astra, efforts: ['high'] }, 'ultra').at(-1)?.label).toBe('极致')
   })
 })
 

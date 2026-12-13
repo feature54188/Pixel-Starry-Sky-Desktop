@@ -1,4 +1,7 @@
 import { EventEmitter } from 'node:events'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { PassThrough, Writable } from 'node:stream'
 import { describe, expect, it, vi } from 'vitest'
 import {
@@ -148,6 +151,68 @@ function harness(
     tool!.execute('t1', { description: '写文件', prompt: 'write a.txt' }, signal, undefined, ctx)
   return { run, events, remembered, writeArgs, child: () => child! }
 }
+
+it('主会话直接注册委派，原生全工具子进程只继承其他服务器，只读子进程不继承 MCP', async () => {
+  vi.resetModules()
+  const { MCP_FILE_ENV, mcpExtension } = await import('../src/extensions/mcp.ts')
+  const { createSubagentExtension: create, SUBAGENT_TYPES_ENV, SUBAGENT_ENV } = await import('../src/tools/subagent.ts')
+  const root = mkdtempSync(join(tmpdir(), 'pixel-subagent-mcp-'))
+  const file = join(root, 'parent.json')
+  const delegation = { type: 'http', url: 'http://127.0.0.1:1/mcp', headers: { Authorization: 'parent-only' } }
+  const shared = {
+    pixelsky_channel: { type: 'http', url: 'http://127.0.0.1:2/mcp' },
+    other: { type: 'stdio', command: 'other' },
+  }
+  const original = JSON.stringify({ mcpServers: { ...shared, pixelsky_delegation: delegation } })
+  const registered = vi.fn()
+  const launches: { args: string[]; file?: string; config?: string }[] = []
+  let tool!: { execute: (...args: unknown[]) => Promise<unknown> }
+  try {
+    writeFileSync(file, original)
+    vi.stubEnv(MCP_FILE_ENV, file)
+    mcpExtension({
+      events: { on: () => {} },
+      registerCommand: () => {},
+      registerMcpServer: registered,
+      on: () => {},
+    } as never)
+    expect(registered).toHaveBeenCalledWith('pixelsky_delegation', expect.objectContaining({ exposure: 'direct' }))
+    create({
+      mode: () => 'default',
+      env: { [MCP_FILE_ENV]: file, [SUBAGENT_TYPES_ENV]: JSON.stringify([{ id: 'explore', tools: 'read' }]) },
+      spawnChild: (args, env) => {
+        expect(env[SUBAGENT_ENV]).toBe('1')
+        const path = env[MCP_FILE_ENV]
+        launches.push({ args, file: path, config: path && readFileSync(path, 'utf8') })
+        return new FakeChild(async () => {}) as never
+      },
+    })({
+      registerTool: (registeredTool: typeof tool) => (tool = registeredTool),
+      getThinkingLevel: () => 'off',
+      appendEntry: () => {},
+    } as never)
+    const ctx = { cwd: root, mode: 'rpc', sessionManager: { getSessionFile: () => undefined } }
+    const run = (type: string) =>
+      tool.execute(type, { description: '查找', prompt: 'look', type }, undefined, undefined, ctx)
+    await run('general')
+    await run('explore')
+    const [full, readOnly] = launches
+    expect(full.args).not.toContain('--no-mcp')
+    expect(full.args[full.args.indexOf('--exclude-tools') + 1]).toContain('mcp__pixelsky_channel__task_done')
+    expect(JSON.parse(full.config!)).toEqual({ mcpServers: shared })
+    expect(full.file).not.toBe(file)
+    expect(existsSync(full.file!)).toBe(false)
+    expect(readOnly.args).toContain('--no-mcp')
+    expect(readOnly.file).toBeUndefined()
+    expect(readFileSync(file, 'utf8')).toBe(original)
+    writeFileSync(file, JSON.stringify({ mcpServers: { pixelsky_delegation: delegation } }))
+    await run('general')
+    expect(launches[2].file).toBeUndefined()
+  } finally {
+    vi.unstubAllEnvs()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
 
 describe('子智能体：转过来的审批', () => {
   it('对得上子进程里是哪次调用：摘要一样的优先，问过的不再对', () => {

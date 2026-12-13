@@ -3,7 +3,9 @@
 import { randomUUID } from 'node:crypto'
 import {
   EMPTY_FLAGS,
+  audioFiles,
   messageWithFiles,
+  resolveModelCapabilities,
   type EngineId,
   type EngineSessionState,
   type FileAttachment,
@@ -29,6 +31,7 @@ import {
   type HandoffImage,
   type UserItem,
 } from '../handoff'
+import { effortForModel } from '../queue'
 import { ENGINES } from '../registry'
 import type { Store } from '../store'
 import type { HostContext } from './context'
@@ -121,6 +124,21 @@ export interface HandoffPlan {
 export class HostHandoff {
   constructor(private readonly ctx: HostContext) {}
 
+  async nativeAudio(record: SessionRecord, files: FileAttachment[]): Promise<FileAttachment[] | undefined> {
+    if (!ENGINES[record.engine].caps.audioInput) return
+    const audio = audioFiles(files)
+    if (!audio.length) return
+    let model = record.model
+    if (model == null) {
+      try {
+        model = (await this.ctx.adapters[record.engine]?.catalog?.())?.currentModel ?? null
+      } catch {
+        return
+      }
+    }
+    if (resolveModelCapabilities({ engine: record.engine, model }).audioInput) return audio
+  }
+
   /**
    * 把会话换到另一个引擎。只在空闲、没有在派发时调用（或由派发自己调用）：
    * 关掉当前进程，存好当前引擎的原生会话和游标，取出目标引擎以前的（没有就新建一个）。
@@ -167,6 +185,10 @@ export class HostHandoff {
     const engineSessionId = entry?.id ?? fresh
     map[target] = { id: engineSessionId, seen: entry?.id ? entry.seen : null }
     const caps = ENGINES[target].caps
+    const unsupportedEffort =
+      record.effort === 'persistent'
+        ? !effortForModel(target, record.model, record.effort)
+        : record.effort && !caps.efforts.includes(record.effort)
     m.events.patchRecord(id, {
       engine: target,
       nextEngine: null,
@@ -183,7 +205,7 @@ export class HostHandoff {
       // 换过引擎再换回来不悄悄恢复 8 倍扣费
       ...(record.ultrafast ? { ultrafast: false } : {}),
       ...(!caps.thinkingSummaries && record.thinkingSummaries ? { thinkingSummaries: false } : {}),
-      ...(record.effort && !caps.efforts.includes(record.effort) ? { effort: null } : {}),
+      ...(unsupportedEffort ? { effort: null } : {}),
     })
     this.resetRuntimeState(id)
   }
@@ -217,12 +239,14 @@ export class HostHandoff {
    * 对话里没有图片时不用查，免得白白等目录（有的引擎要起进程）
    */
   async modelSees(id: string, record: SessionRecord): Promise<boolean> {
-    const engineSees = !!ENGINES[record.engine].caps.imageInput
+    const { engine } = record
+    const engineSees = resolveModelCapabilities({ engine }).imageInput
     if (!engineSees || !userImages(this.ctx.m.sessions.runtime(id).snapshot.items).length) return engineSees
     try {
-      const catalog = await this.ctx.adapters[record.engine]?.catalog?.()
-      const model = catalog?.models?.find(m => m.id === (record.model ?? catalog.currentModel))
-      return model ? model.inputModalities.includes('image') : engineSees
+      const catalog = await this.ctx.adapters[engine]?.catalog?.()
+      const model = record.model ?? catalog?.currentModel
+      const inputModalities = catalog?.models?.find(entry => entry.id === model)?.inputModalities
+      return resolveModelCapabilities({ engine, model, inputModalities }).imageInput
     } catch {
       return engineSees
     }
@@ -293,14 +317,15 @@ export class HostHandoff {
     text: string,
     files: FileAttachment[] | undefined,
     attachments: readonly ImageAttachment[] = [],
-    sees: boolean = !!ENGINES[record.engine].caps.imageInput,
+    sees: boolean = resolveModelCapabilities({ engine: record.engine }).imageInput,
+    audioInput = false,
     /** 这条消息是自动重连原样重发的：对话里已经有它的用户消息条目（这个 id），交接里不能再带一遍 */
     replacing?: string,
     /** 引擎那边的会话接不上了（恢复 / 回退 / 分叉失败，已改开新会话）：不管游标，整段聊天都要带 */
     lost = false,
   ): HandoffPlan {
     const rt = this.ctx.m.sessions.runtime(id)
-    const body = messageWithFiles(text, files)
+    const body = messageWithFiles(text, files, audioInput)
     const plain: HandoffPlan = { text: body, notice: null, hold: false }
     if (!record.engineSessions && !lost) return plain
     const full = rt.snapshot.items
@@ -442,7 +467,7 @@ export class HostHandoff {
     exclude: string,
     sees: boolean,
   ): { seed: NonNullable<HandoffPlan['seed']>; notice: NonNullable<HandoffPlan['notice']> } | null {
-    const plan = this.plan(id, record, '', undefined, [], sees, exclude, true)
+    const plan = this.plan(id, record, '', undefined, [], sees, false, exclude, true)
     return plan.seed && plan.notice ? { seed: plan.seed, notice: plan.notice } : null
   }
 }

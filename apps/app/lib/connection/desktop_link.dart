@@ -11,6 +11,9 @@ import 'package:clock/clock.dart';
 
 import '../app/log.dart';
 import '../link/link.dart';
+import '../local/peer_access.dart';
+import '../local/peer_rpc.dart';
+import '../local/phone_session_ports.dart';
 import 'pairing.dart';
 import 'route.dart';
 import 'socket.dart';
@@ -52,6 +55,7 @@ class Hello {
     this.tools = false,
     this.queueMoveBefore = false,
     this.desktopPermissions = false,
+    this.peerSessions = false,
   });
   final num version;
   final String name;
@@ -65,6 +69,7 @@ class Hello {
   /// 电脑认得队列调序的 { before: 消息 id | null }
   final bool queueMoveBefore;
   final bool desktopPermissions;
+  final bool peerSessions;
 
   static Hello parse(Object? raw) {
     final m = raw is Map ? raw : const {};
@@ -75,6 +80,7 @@ class Hello {
       desktopPermissions: m['desktopPermissions'] == true,
       tools: m['tools'] == true,
       queueMoveBefore: m['queueMoveBefore'] == true,
+      peerSessions: m['peerSessions'] == 1,
     );
   }
 }
@@ -86,7 +92,7 @@ List<Object?> unbatch(Object? data) =>
     : [data];
 
 /// 握手时告诉电脑：能拆开打包成一帧的多个事件
-const _hello = {'batch': true};
+const _hello = {'batch': true, 'peerSessions': 1};
 
 /// 中转关闭码（services/cloud/internal/bridge）：令牌失效
 const closeUnauthorized = 4001;
@@ -150,13 +156,18 @@ class DesktopLink {
     this._hooks, {
     required this._connect,
     this.timings = const LinkTimings(),
+    PeerAccess? peerAccess,
+    this._phoneHost,
     Random? random,
-  }) : _random = random ?? Random();
+  }) : _peerAccess = peerAccess ?? PeerAccess(),
+       _random = random ?? Random();
 
   Pairing pairing;
   final LinkHooks _hooks;
   final SocketFactory _connect;
   final LinkTimings timings;
+  final PeerAccess _peerAccess;
+  final PeerSessionSource? _phoneHost;
   final Random _random;
 
   LinkState state = LinkState.connecting;
@@ -170,6 +181,7 @@ class DesktopLink {
 
   RelaySocket? _ws;
   RpcCore? _rpc;
+  PeerRpc? _peer;
   SecureChannel? _channel;
   Initiator? _initiator;
   Timer? _timer;
@@ -360,8 +372,11 @@ class DesktopLink {
   int _lastClose = 0;
 
   void _reset() {
-    _rpc?.close();
+    _peer?.close();
+    _peer = null;
+    final rpc = _rpc;
     _rpc = null;
+    rpc?.close();
     _channel = null;
     _initiator = null;
     hello = null;
@@ -459,6 +474,9 @@ class DesktopLink {
     _reset();
     _drop();
     pairing = pairing.copyWith(status: PairingStatus.removed);
+    unawaited(
+      _peerAccess.setAccess(pairing.deviceId, 'off').catchError((Object _) {}),
+    );
     _hooks.onPairing(pairing);
     _set(LinkState.removed);
   }
@@ -588,13 +606,25 @@ class DesktopLink {
     _initiator = null;
     final ws = _ws;
     late final SecureChannel channel;
-    final rpc = RpcCore((m) {
-      channel.send(m).catchError((Object _) {});
-    });
+    late final RpcCore rpc;
+    rpc = RpcCore(
+      (message) => channel.send(message).catchError((Object _) {}),
+      handler: (method, args) {
+        final peer = _peer;
+        if (!identical(_rpc, rpc) ||
+            _stopped ||
+            state != LinkState.ready ||
+            pairing.status != PairingStatus.paired ||
+            peer == null) {
+          throw const LinkException('Unknown RPC method');
+        }
+        return peer.handle(method, args);
+      },
+    );
     channel = SecureChannel(
       keys,
       output: (frame) {
-        if (identical(_ws, ws)) ws?.send(frame);
+        if (identical(_rpc, rpc) && identical(_ws, ws)) ws?.send(frame);
       },
       onMessage: rpc.receive,
       // 解不开：这条加密会话作废，重新握手
@@ -604,9 +634,13 @@ class DesktopLink {
       codec: deflateRawCodec,
     );
     rpc.onEvent = (name, data) {
+      if (name.startsWith('peer:')) return;
       for (final event in unbatch(data)) {
         _hooks.onEvent(name, event);
       }
+    };
+    rpc.onClose = (_) {
+      if (identical(_rpc, rpc) && !_stopped) _lost(ws, 0);
     };
     _rpc = rpc;
     _channel = channel;
@@ -623,7 +657,18 @@ class DesktopLink {
               return;
             }
             hello = h;
+            if (h.peerSessions && pairing.status == PairingStatus.paired) {
+              _peer = PeerRpc(
+                deviceId: pairing.deviceId,
+                access: _peerAccess,
+                rpc: rpc,
+                host: _phoneHost,
+              );
+            }
             _set(LinkState.ready);
+            if (identical(_rpc, rpc) && _peer != null) {
+              rpc.event('peer:changed', {});
+            }
           },
           // 这条加密会话已经换掉了（重新握手时 reset 关掉旧的 rpc 也会走到这里）：别把正在新握手的连接关掉
           onError: (Object _) {

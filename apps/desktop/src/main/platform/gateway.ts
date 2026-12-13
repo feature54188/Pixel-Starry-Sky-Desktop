@@ -3,7 +3,7 @@ import { once } from 'node:events'
 import { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { describeError, logger, type CompactionRequestReport } from '@pixelsky/engine'
-import type { SessionRecord } from '@pixelsky/protocol'
+import { supportsPersistentEffort, type SessionRecord } from '@pixelsky/protocol'
 import type { ResolvedProvider } from '../core/providers/store'
 import {
   balanceProblem,
@@ -436,7 +436,7 @@ export function platformGateway(options: {
     const forwardCustom = async (
       p: ResolvedProvider,
       record: SessionRecord,
-      parsed: { model?: unknown },
+      parsed: { model?: unknown; reasoning?: { effort?: unknown } },
       raw: string,
     ) => {
       // Chat Completions：流式请求补 include_usage，没有最后那个 usage chunk 就记不上用量
@@ -445,7 +445,15 @@ export function platformGateway(options: {
       const ids = p.models.map(m => m.id)
       const requested = typeof parsed.model === 'string' ? parsed.model : null
       const fallback = providerFallbackModel(p, requested, record.model)
-      if (fallback) body = JSON.stringify({ ...parsed, model: fallback })
+      if (fallback) {
+        if (
+          record.engine === 'codex' &&
+          parsed.reasoning?.effort === 'persistent' &&
+          !supportsPersistentEffort(record.engine, fallback)
+        )
+          delete parsed.reasoning.effort
+        body = JSON.stringify({ ...parsed, model: fallback })
+      }
       if (!responses && !chat && !countTokens && options.rewrite) body = await options.rewrite(body, async () => ids)
       if (pixel) body = withoutLongContextSuffix(body)
       tap = startTap(record, body, requested)

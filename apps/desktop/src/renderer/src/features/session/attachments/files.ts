@@ -157,7 +157,7 @@ export async function readTextFile(file: File): Promise<FileAttachment> {
 /** 提取文字（Word、PDF 这类）最多等这么久：再久就按路径引用，智能体自己去读，输入框不一直卡在「读取中」 */
 const EXTRACT_TIMEOUT_MS = 30_000
 
-function withinTime<T>(work: Promise<T>, ms: number): Promise<T> {
+export function withinTime<T>(work: Promise<T>, ms: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined
   const late = new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Error('timeout')), ms)))
   return Promise.race([work, late]).finally(() => clearTimeout(timer))

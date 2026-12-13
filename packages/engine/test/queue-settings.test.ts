@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import type { SessionRecord } from '@pixelsky/protocol'
+import type { QueuedMessage, SessionRecord } from '@pixelsky/protocol'
+import { nextQueued } from '../src/host/queue'
 import { messageInput, queueSettings, sameQueueSettings } from '../src/queue'
 
 const record = { model: 'm', effort: null, platform: null, provider: { id: 'p1' } } as unknown as SessionRecord
@@ -43,6 +44,28 @@ describe('排队消息的引擎（跨引擎接力）', () => {
     const { engine: _engine, ...legacy } = s
     expect(sameQueueSettings(legacy, s)).toBe(true)
     expect(sameQueueSettings(s, legacy)).toBe(true)
+  })
+
+  it('按队列自己的引擎和模型保留 persistent，派发前线路自动回退改了模型也会复核', () => {
+    const selected: SessionRecord = { ...record, engine: 'codex', model: 'gpt-6.3-astra', effort: 'persistent' }
+    const settings = queueSettings(selected)
+    expect(settings.effort).toBe('persistent')
+    expect(queueSettings({ ...selected, nextEngine: 'claude' }).effort).toBeNull()
+    const input = { text: 'hi', clientMessageId: 'queued', settings }
+    expect(messageInput(input, record, id).settings.effort).toBe('persistent')
+    const changed = { ...settings, model: 'gpt-6' }
+    expect(messageInput({ ...input, settings: changed }, selected, id).settings.effort).toBeNull()
+    const item: QueuedMessage = {
+      id: input.clientMessageId,
+      text: input.text,
+      status: 'queued',
+      mode: 'normal',
+      error: null,
+      settings: changed,
+      createdAt: 1,
+    }
+    expect(nextQueued({ queue: [item] })?.settings.effort).toBeNull()
+    expect(nextQueued({ queue: [{ ...item, settings }] })?.settings.effort).toBe('persistent')
   })
 
   it('调用方给的引擎必须是已知的', () => {

@@ -31,6 +31,71 @@ const render = (file: FileAttachment): string =>
   )
 
 describe('FileAttachments', () => {
+  const voice = log({
+    name: 'voice.wav',
+    path: '/voice.wav',
+    pathOnly: true,
+    text: '',
+    lines: 0,
+    tail: undefined,
+    omitted: undefined,
+    audio: { durationMs: 83000, peaks: [0.1, 0.7, 1] },
+  })
+  it('直传取决于当前输入框选项及文件资格，波形和时长不依赖模型', () => {
+    const html = render(voice)
+    expect(html).toContain('路径引用')
+    expect(html).toContain('仅发送文件路径')
+    expect(html).toContain('data-waveform')
+    expect(html).toContain('1:23')
+    const enabled = renderToStaticMarkup(
+      <I18nProvider>
+        <FileAttachments files={[voice]} onRemove={() => undefined} nativeAudio />
+      </I18nProvider>,
+    )
+    expect(enabled).toContain('原生音频')
+    expect(enabled).toContain('实际以提供商为准')
+    expect(enabled).not.toContain('data-file-by-path')
+  })
+  it('默认模型未知时不承诺直传，也不误报只发送路径', () => {
+    const html = renderToStaticMarkup(
+      <I18nProvider>
+        <FileAttachments files={[voice]} onRemove={() => undefined} nativeAudio={null} />
+      </I18nProvider>,
+    )
+    expect(html).toContain('直传待确认')
+    expect(html).toContain('取决于发送时的模型')
+    expect(html).not.toMatch(/原生音频|路径引用|data-file-by-path|仅发送文件路径/)
+  })
+  it('文件不符合直传条件时仍能打开预览，提示只发送路径', () => {
+    const html = renderToStaticMarkup(
+      <I18nProvider>
+        <FileAttachments files={[{ ...voice, audio: undefined }]} onRemove={() => undefined} nativeAudio />
+      </I18nProvider>,
+    )
+    expect(html).toContain('试听音频 voice.wav')
+    expect(html).toContain('仅发送文件路径')
+    expect(html).not.toContain('原生音频')
+  })
+  it('视频在 Astra 也只有路径；历史不猜测曾用模型，不自动加载媒体', () => {
+    const video = { ...voice, id: 'movie', name: 'film.mp4', path: '/film.mp4', audio: undefined }
+    const html = renderToStaticMarkup(
+      <I18nProvider>
+        <FileAttachments files={[video]} onRemove={() => undefined} nativeAudio />
+      </I18nProvider>,
+    )
+    expect(html).toContain('播放视频 film.mp4')
+    expect(html).toContain('路径引用')
+    expect(html).toContain('仅发送文件路径')
+    expect(html).not.toContain('原生音频')
+    const history = renderToStaticMarkup(
+      <I18nProvider>
+        <FileAttachments itemId="sent" files={[voice, video]} />
+      </I18nProvider>,
+    )
+    expect(history).toContain('Astra 可直传')
+    expect(history).not.toContain('仅发送文件路径')
+    expect(history).not.toMatch(/<(audio|video)\b|blob:/)
+  })
   it('截断、没有路径（远程会话、粘贴的）：已截断', () => {
     const html = render(log())
     expect(html).toContain('已截断')

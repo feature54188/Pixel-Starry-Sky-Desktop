@@ -1,7 +1,42 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { AgentRun, EngineEvent } from '@pixelsky/protocol'
 import { agnesTag } from '../src/codex/agnes-attribution'
+import { codexItems } from '../src/codex/native'
 import { CodexTranslator, codexReview } from '../src/codex/translate'
+
+describe('read_audio 的展示结果', () => {
+  const audio = { type: 'audio', mimeType: 'audio/wav', data: 'UklGR' + 'A'.repeat(80_000) }
+  const call = { type: 'mcpToolCall', id: 'clip', server: 'local', tool: 'read_audio' }
+
+  it('实时和历史只留时段及音频类型，不改原始工具块', () => {
+    const result = { content: [audio, { type: 'text', text: '12.5s–15.0s' }], structuredContent: { data: audio.data } }
+    const raw = { ...call, result }
+    const original = structuredClone(raw)
+    const events: EngineEvent[] = []
+    const translator = new CodexTranslator(event => events.push(event))
+    translator.item(call, false)
+    translator.item(raw, true)
+    const summary = { kind: 'tool', output: 'audio/wav\n12.5s–15.0s' }
+    expect(events.at(-1)).toMatchObject({ item: summary })
+    expect(JSON.stringify(events)).not.toContain('UklGR')
+    expect(codexItems([{ id: 'turn', items: [raw] }])).toMatchObject([summary])
+    expect(raw).toEqual(original)
+  })
+
+  it('只有音频、错误和其他工具分别显示类型、错误原因和原始输出', () => {
+    const result = { content: [{ type: 'text', text: 'original' }] }
+    const items = [
+      { ...call, result: { content: [audio] } },
+      { ...call, id: 'error', error: { message: 'Bad segment', data: audio.data } },
+      { ...call, id: 'other', tool: 'read_audio_info', result },
+    ]
+    expect(codexItems([{ id: 'turn', items }])).toMatchObject([
+      { output: 'audio/wav' },
+      { output: 'Bad segment' },
+      { output: JSON.stringify(result) },
+    ])
+  })
+})
 
 describe('自动审核的审查结果', () => {
   it('状态和风险按协议转，看不懂的不显示', () => {

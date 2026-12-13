@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest'
-import { fileAttachmentBlock, fileShownLines, messageWithFiles, validateFiles } from '../src/files'
+import {
+  MAX_AUDIO_BYTES,
+  audioFiles,
+  fileAttachmentBlock,
+  fileShownLines,
+  messageWithFiles,
+  validateFiles,
+} from '../src'
 import type { FileAttachment } from '../src/types'
 
 const small = (patch: Partial<FileAttachment> = {}): FileAttachment => ({
@@ -118,6 +125,65 @@ describe('路径引用（不内联内容）', () => {
     const truncated = { ...big(), path: '/data/attachments/x/file-big.log', staged: true }
     expect(validateFiles([truncated])).toEqual([truncated])
     expect(() => validateFiles([{ ...big(), staged: true }])).toThrow('格式不正确')
+  })
+  const wav = () =>
+    ref({
+      name: 'voice.WAV',
+      path: '/data/file-voice.WAV',
+      bytes: MAX_AUDIO_BYTES,
+      staged: true,
+      audio: { durationMs: 1200, peaks: [0, 0.5, 1] },
+    })
+  it('校验、复制和恢复音频元数据，只保留协议字段', () => {
+    const file = wav()
+    const normalized = validateFiles([{ ...file, audio: { ...file.audio, url: 'blob:local' } }])
+    file.audio!.peaks[0] = 1
+    expect(normalized).toEqual([wav()])
+    expect(validateFiles(JSON.parse(JSON.stringify(normalized)))).toEqual(normalized)
+  })
+  it('拒绝伪造的音频元数据、内联内容和不符的路径，未经校验的输入也不能直传', () => {
+    const file = wav()
+    const metadata = file.audio!
+    for (const patch of [
+      { audio: null },
+      { audio: 'audio' },
+      { audio: {} },
+      ...[-1, Infinity, NaN, '1200'].map(durationMs => ({ audio: { ...metadata, durationMs } })),
+      ...[null, '0', [NaN], [1.1], [-1], ['1'], Array(2), Array(65).fill(0)].map(peaks => ({
+        audio: { ...metadata, peaks },
+      })),
+      { pathOnly: false },
+      { path: undefined },
+      { path: '/data/file-voice.WAV.txt' },
+      { name: 'voice.txt' },
+      { path: '/data/voice.mp3' },
+      { name: 'voice.m4a', path: '/data/voice.mp3' },
+      { name: 'voice.m4a', path: '/data/voice.mp4' },
+      { name: 'clip.webm', path: '/data/clip.webm' },
+      { name: 'clip.mp4', path: '/data/clip.mp4' },
+    ]) {
+      const raw = { ...file, ...patch }
+      expect(() => validateFiles([raw])).toThrow('格式不正确')
+      expect(audioFiles([raw as FileAttachment])).toEqual([])
+    }
+    expect(() => validateFiles([{ ...file, text: 'not empty' }])).toThrow('格式不正确')
+  })
+  it('只分离符合门限的 WAV、MP3 和 M4A，保留其余文件的次序和旧调用行为', () => {
+    expect(MAX_AUDIO_BYTES).toBe(20 * 1024 * 1024)
+    const voice = wav()
+    const mp3 = ref({ id: 'sound', name: 'song.mp3', path: 'D:\\song.MP3', bytes: 4096, audio: voice.audio })
+    const m4a = { ...voice, id: 'record', name: 'record.m4a', path: '/data/file-record.M4A' }
+    const large = { ...voice, id: 'large', bytes: MAX_AUDIO_BYTES + 1, path: '/big.wav' }
+    const flac = { ...voice, id: 'flac', name: 'song.flac', path: '/song.flac' }
+    const legacy = { ...voice, id: 'old', path: '/old.wav', audio: undefined }
+    const video = ref({ id: 'movie', name: 'clip.mp4', path: '/clip.mp4' })
+    const files = validateFiles([voice, small(), large, mp3, flac, legacy, m4a, video])
+    expect(audioFiles(undefined)).toEqual([])
+    expect(audioFiles(files)).toEqual([voice, mp3, m4a])
+    expect(messageWithFiles('', [voice], true)).toBe('')
+    expect(messageWithFiles('听听', [voice], true)).toBe('听听')
+    expect(messageWithFiles('分析', files, true)).toBe(messageWithFiles('分析', [small(), large, flac, legacy, video]))
+    expect(messageWithFiles('', files)).toBe(files.map(fileAttachmentBlock).join('\n\n'))
   })
   it('发给引擎：写路径和大小（GB），说明内容没带、按路径读；暂存的注明 30 天后删除', () => {
     const block = fileAttachmentBlock(ref())

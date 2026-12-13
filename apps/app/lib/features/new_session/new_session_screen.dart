@@ -362,13 +362,7 @@ class _NewSessionScreenState extends State<NewSessionScreen> {
         return _desktop.catalog(engine, newSession: source == null);
       }
       final sources = await sourcesFuture;
-      final ids = source.startsWith('platform:')
-          ? sources?.line(source.substring(9))?.models
-          : sources?.provider(source.substring(9))?.models;
-      return [
-        for (final id in ids ?? const <String>[])
-          EngineModel({'id': id, 'label': id}),
-      ];
+      return sources?.catalog(source) ?? [];
     }
 
     Future<Json> loadSpeed(_Mode mode) async {

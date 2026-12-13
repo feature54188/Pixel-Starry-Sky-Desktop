@@ -6,6 +6,7 @@ import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, utimesSync, 
 import { isRemoteCliEntry } from './remote-cli'
 import { LOCK_HEARTBEAT_MS, lockHeldByHelper, stopStale } from './remote-lock'
 import { runnerMain } from '../runner/cli'
+import { attachHeadless, startHeadless } from './headless'
 
 // This entry is bundled separately and uploaded over the authenticated SSH connection.
 // Never include Electron or desktop credentials in this process.
@@ -16,7 +17,29 @@ if (process.argv[2] === 'runner')
     process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`)
     process.exit(1)
   })
+else if (process.argv[2] === 'host' || process.argv[2] === 'attach')
+  void headless().catch(() => {
+    process.stderr.write('HEADLESS_UNAVAILABLE\n')
+    process.exit(1)
+  })
 else startHelper()
+
+async function headless(): Promise<void> {
+  if (process.platform !== 'linux' || process.argv.length !== 4) process.exit(2)
+  const name = process.argv[3]
+  if (process.argv[2] === 'attach') return attachHeadless(homedir(), name)
+  process.umask(0o077)
+  const shutdown = await startHeadless(homedir(), name, (peer, directory) =>
+    createRemoteRuntime(peer, directory, { reviewApproval: async () => null }),
+  )
+  const stop = () =>
+    void shutdown().then(
+      () => process.exit(0),
+      () => process.exit(1),
+    )
+  process.once('SIGINT', stop)
+  process.once('SIGTERM', stop)
+}
 
 function startHelper(): void {
   const namespace = process.argv[2] ?? 'default'

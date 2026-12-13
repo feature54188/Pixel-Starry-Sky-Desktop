@@ -1,4 +1,5 @@
 import type { MobileAccess, MobilePrefs, MobileSeats, MobileSessionChoices, MobileState } from '../shared/types/mobile'
+import type { PeerChange, PeerHost, PeerPage, PeerSession } from '../shared/types/peer-sessions'
 
 /** 设置 › 手机（docs/mobile-remote.md §5.4） */
 export interface MobileBridge {
@@ -16,5 +17,13 @@ export interface MobileBridge {
   seats(): Promise<MobileSeats>
   /** 移除账号下其它桌面配对的网页设备（本机配对的用 revoke） */
   removeCloudDevice(id: string): Promise<void>
+  peerHosts(): Promise<PeerHost[]>
+  peerCreate(hostId: string): Promise<string>
+  peerList(hostId: string): Promise<PeerSession[]>
+  peerRead(hostId: string, sessionId: string, before?: string): Promise<PeerPage>
+  peerSend(hostId: string, sessionId: string, text: string, clientMessageId: string): Promise<void>
+  peerStop(hostId: string, sessionId: string, turnId: string): Promise<void>
+  peerUnwatch(hostId: string, sessionId: string): Promise<void>
+  onPeerChange(callback: (change: PeerChange) => void): () => void
   onChange(callback: (state: MobileState) => void): () => void
 }

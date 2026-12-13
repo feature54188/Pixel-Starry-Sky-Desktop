@@ -289,6 +289,11 @@ void main() {
     final h = Hello.parse({'version': 1, 'name': 'n', 'access': 'act'});
     expect((h.version, h.access, h.tools), (1, 'act', false));
     expect(Hello.parse(null).access, 'view');
+    expect(h.peerSessions, isFalse);
+    expect(Hello.parse({'peerSessions': 1}).peerSessions, isTrue);
+    for (final version in [true, '1', 2, null]) {
+      expect(Hello.parse({'peerSessions': version}).peerSessions, isFalse);
+    }
     unawaited(Future<void>.value());
   });
 }

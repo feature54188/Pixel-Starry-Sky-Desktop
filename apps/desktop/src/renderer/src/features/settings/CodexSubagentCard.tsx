@@ -1,6 +1,6 @@
 // 设置 › 本机引擎 › Codex › Codex 子智能体（docs/ui/codex-subagent-model.md）：Codex 派出的子智能体统一用哪个模型 / 强度，
 // 主会话不变。存在引擎级设置（engine:setConfig 的 subagentModel / subagentEffort / subagentFollowAdvisor）
-import type { Effort, SubagentAdvisor } from '@pixelsky/protocol'
+import { modelEfforts, type Effort, type SubagentAdvisor } from '@pixelsky/protocol'
 import { bridge, useEngineState } from '@/features/engine'
 import { useEngineCatalog } from '@/features/engine/catalog'
 import { effortLabel } from '@/features/engine/labels'
@@ -18,7 +18,9 @@ export function CodexSubagentCard({ onError }: { onError: (message: string | nul
   const model = config?.subagentModel ?? ''
   const followsAdvisor = config?.subagentFollowAdvisor === true
   const advisorEnabled = !!config?.subagentAdvisor
-  const efforts = models.find(m => m.id === model)?.efforts ?? []
+  const effortsFor = (id: string) => modelEfforts('codex', id, models.find(entry => entry.id === id)?.efforts ?? [])
+  const efforts = effortsFor(model)
+  const effort = config?.subagentEffort
   const save = (patch: {
     subagentModel?: string | null
     subagentEffort?: Effort | null
@@ -47,8 +49,7 @@ export function CodexSubagentCard({ onError }: { onError: (message: string | nul
             if (id === FOLLOW_ADVISOR) {
               save({ subagentFollowAdvisor: true })
             } else {
-              const effort = config?.subagentEffort
-              const keepEffort = effort && models.find(m => m.id === id)?.efforts.includes(effort)
+              const keepEffort = effort && effortsFor(id).includes(effort)
               save({
                 subagentFollowAdvisor: false,
                 subagentModel: id || null,
@@ -66,7 +67,7 @@ export function CodexSubagentCard({ onError }: { onError: (message: string | nul
           <Select<Effort | ''>
             label={tr('subagentRoute.effort.title')}
             className="min-w-0 flex-1"
-            value={config?.subagentEffort ?? ''}
+            value={effort && efforts.includes(effort) ? effort : ''}
             disabled={!efforts.length}
             onChange={e => save({ subagentEffort: e || null })}
             options={[

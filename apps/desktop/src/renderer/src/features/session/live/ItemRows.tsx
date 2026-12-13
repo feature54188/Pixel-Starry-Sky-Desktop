@@ -100,7 +100,7 @@ export function UserBubble({ item, actions }: { item: ItemOf<'user'>; actions?: 
         )}
         {!!item.files?.length && (
           <div className="mt-2 whitespace-normal">
-            <FileAttachments files={item.files} />
+            <FileAttachments files={item.files} itemId={item.id} />
           </div>
         )}
       </div>
@@ -114,7 +114,7 @@ export function UserBubble({ item, actions }: { item: ItemOf<'user'>; actions?: 
       )}
       {!!item.files?.length && (
         <div className="mb-2 whitespace-normal">
-          <FileAttachments files={item.files} />
+          <FileAttachments files={item.files} itemId={item.id} />
         </div>
       )}
       {/* 在终端（TUI）模式里发的，切回时补进来的（docs/ui/tui-toggle.md §3.3） */}

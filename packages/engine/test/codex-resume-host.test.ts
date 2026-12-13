@@ -155,6 +155,21 @@ const rpc = (): Rpc[] =>
 const called = (method: string): Rpc[] => rpc().filter(m => m.method === method)
 
 describe('批量登记并读取 Codex 会话', { timeout: 30_000 }, () => {
+  it.each([
+    { model: 'gpt-5.5', effort: 'persistent', expected: null },
+    { model: 'gpt-6.3-astra', effort: 'persistent', expected: 'persistent' },
+    { model: 'gpt-5.5', effort: 'ultra', expected: 'ultra' },
+  ] as const)('只读登记以历史型号 $model 为准，按型号继承默认强度 $effort', async ({ model, effort, expected }) => {
+    const { host, cwd } = setup()
+    const thread = addThread(90, cwd, 2, { model })
+    host.setDefaults({ engine: 'codex', model: 'gpt-6.3-astra', effort })
+    await host.importCodexSessions()
+    const { id } = host.sessions()[0].record
+    const saved = JSON.parse(readFileSync(join(root, 'data', 'sessions', id, 'record.json'), 'utf8'))
+    expect(saved).toMatchObject({ engineSessionId: thread, model, effort: expected })
+    expect(host.engineDefaults('codex')).toMatchObject({ model: 'gpt-6.3-astra', effort })
+  })
+
   it('未打开的历史重复读取和增量更新不常驻运行时；未变化来源不重读历史', async () => {
     const t = setup()
     const id = addThread(89, t.cwd)

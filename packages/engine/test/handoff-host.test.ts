@@ -531,6 +531,30 @@ describe('跨引擎接力：换引擎', () => {
     expect(codex.sessions[0].inputs[0].endsWith('\n\n换 codex')).toBe(true)
   })
 
+  it.each(['vendor/gpt-6.3-astra', null])('排队切到 Codex %s 保留显式 persistent，换回时隔离执行快照', async model => {
+    const { host, claude, codex, record, snap } = setup()
+    claude.auto = false
+    codex.auto = false
+    await host.send(record.id, '先做')
+    await until(() => !!claude.sessions[0]?.active)
+    await host.update(record.id, { engine: 'codex', model })
+    await host.update(record.id, { effort: 'persistent' })
+    await host.send(record.id, '换到 Astra')
+    expect(snap().execution).toMatchObject({ engine: 'claude', effort: 'low' })
+    expect(snap().queue.at(-1)?.settings).toMatchObject({ engine: 'codex', model, effort: 'persistent' })
+    claude.sessions[0].finish()
+    await until(() => !!codex.sessions[0]?.active)
+    expect(snap().record).toMatchObject({ engine: 'codex', nextEngine: null, effort: 'persistent' })
+    expect(codex.sessions[0].ctx.record()).toMatchObject({ model, effort: 'persistent' })
+    await host.update(record.id, { engine: 'claude' })
+    await host.send(record.id, '换回')
+    expect(snap().execution?.effort).toBe('persistent')
+    expect(snap().queue.at(-1)?.settings).toMatchObject({ engine: 'claude', effort: null })
+    codex.sessions[0].finish()
+    await until(() => !!claude.sessions[1]?.active)
+    expect(claude.sessions[1].ctx.record().effort).toBeNull()
+  })
+
   it('已选下一轮的引擎时，Fast 是给它选的，不发给还在跑的引擎', async () => {
     const { host, claude, record, snap } = setup()
     claude.auto = false
@@ -869,8 +893,8 @@ describe('跨引擎接力：图片', () => {
     },
   )
 
-  it('目录里的模型能看图、或查不到当前模型：照常带图', async () => {
-    for (const models of [[model('m', ['text', 'image'])], [model('other', ['text'])], undefined]) {
+  it('目录里的模型能看图、模态为空或查不到当前模型：照常带图', async () => {
+    for (const models of [[model('m', ['text', 'image'])], [model('m', [])], [model('other', ['text'])], undefined]) {
       const t = await interruptedWithImages(true)
       t.codex.models = models
       await t.say('怎么样')

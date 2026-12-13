@@ -543,6 +543,7 @@ export class EngineHost {
     opts: { projectId: string } & Partial<SessionSettings> & {
         engine?: EngineId
         rememberChoices?: false
+        delegationParentId?: string
         scheduleTaskId?: string
         dot?: SessionRecord['dot']
       },

@@ -72,12 +72,13 @@ type HelperMethod =
   | 'runner:remove'
 
 export async function createRemoteRuntime(
-  peer: TunnelPeer,
+  peer: TunnelPeer & { readonly generation?: number },
   dataDir = join(homedir(), '.local', 'share', 'pixelsky', 'remote', 'data'),
   extra: Partial<EngineHostOptions> = {},
 ) {
   const tunnel = new TunnelEnd(peer, 'remote')
   const environments = new Map<string, NodeJS.ProcessEnv>()
+  if (peer.generation !== undefined) peer.whenClosed?.(() => environments.clear())
   // 没装上像素星空命令行时，引擎列表里 pixel 写清楚原因（不然只有一句「找不到 pixelsky」）
   const pixelReason = extra.pixelCli ? null : remotePixelReason(process.versions.node, arch())
   const prepare = async (record: SessionRecord) => {
@@ -86,6 +87,7 @@ export async function createRemoteRuntime(
       environments.delete(record.id)
       return
     }
+    const generation = peer.generation
     let env = await peer.call<NodeJS.ProcessEnv>('platform:environment', [record])
     if (record.engine === 'claude') {
       const file = join(dataDir, 'gateway', record.id + '.json')
@@ -95,6 +97,7 @@ export async function createRemoteRuntime(
       await writeFile(file, JSON.stringify(settings), { mode: 0o600 })
       env = { ...settings.env, PIXELSKY_GATEWAY_SETTINGS: file }
     }
+    if (generation !== peer.generation) throw new Error('HEADLESS_DESKTOP_OFFLINE')
     environments.set(record.id, env)
   }
   const host: EngineHost = new EngineHost({
@@ -135,7 +138,12 @@ export async function createRemoteRuntime(
         'engine:event',
         event.kind === 'engines' ? { ...event, engines: withRemotePixelReason(event.engines, pixelReason) } : event,
       ),
-    sessionEnv: record => environments.get(record.id) ?? {},
+    sessionEnv: record => {
+      const env = environments.get(record.id)
+      if (peer.generation !== undefined && !env && (viaGateway(record) || record.engine === 'pixel'))
+        throw new Error('HEADLESS_DESKTOP_OFFLINE')
+      return env ?? {}
+    },
     validateInput: prepare,
     platformCharges: (settlement, _signal) => peer.call('platform:charges', [settlement]),
   })

@@ -1,10 +1,22 @@
-import { EFFORTS, autoImageInput, type EngineCatalog, type EngineModel, type Effort } from '@pixelsky/protocol'
+import {
+  EFFORTS,
+  autoImageInput,
+  modelEfforts,
+  resolveModelCapabilities,
+  supportsPersistentEffort,
+  type EngineCatalog,
+  type EngineModel,
+  type Effort,
+} from '@pixelsky/protocol'
 import { describeError, logger } from '../log'
 import { CodexProcess, array, object, string } from './process'
 
 const log = logger('engine.codex')
 
-export async function codexCatalog(proc: CodexProcess): Promise<EngineCatalog> {
+export async function codexCatalog(
+  proc: CodexProcess,
+  onCatalogFile?: (path: string | null) => void,
+): Promise<EngineCatalog> {
   const models: EngineModel[] = []
   let cursor: string | null = null
   const seen = new Set<string>()
@@ -14,9 +26,15 @@ export async function codexCatalog(proc: CodexProcess): Promise<EngineCatalog> {
       const model = object(raw),
         id = string(model.model || model.id)
       if (!id) continue
-      const efforts = array(model.supportedReasoningEfforts)
-        .map(e => string(object(e).reasoningEffort))
-        .filter((e): e is Effort => EFFORTS.includes(e as Effort))
+      const levels = model.supportedReasoningEfforts
+      const reported = array(levels)
+        .map(level => string(object(level).reasoningEffort))
+        .filter((effort): effort is Effort => EFFORTS.includes(effort as Effort))
+      const efforts = modelEfforts(
+        'codex',
+        id,
+        levels == null && supportsPersistentEffort('codex', id) ? null : reported,
+      )
       // Fast：新版在 serviceTiers 里列 priority（名字叫 Fast），老版只有 additionalSpeedTiers: ['fast']
       const tiers = array(model.serviceTiers).map(t => string(object(t).id))
       const fastTier = tiers.includes('priority')
@@ -24,14 +42,15 @@ export async function codexCatalog(proc: CodexProcess): Promise<EngineCatalog> {
         : array(model.additionalSpeedTiers).map(string).includes('fast')
           ? 'fast'
           : undefined
-      const defaultEffort = EFFORTS.includes(model.defaultReasoningEffort as Effort)
-        ? (model.defaultReasoningEffort as Effort)
-        : null
+      const defaultEffort = model.defaultReasoningEffort as Effort
       models.push({
         id,
         label: string(model.displayName) || id,
         efforts,
-        defaultEffort,
+        defaultEffort:
+          EFFORTS.includes(defaultEffort) && (defaultEffort !== 'persistent' || efforts.includes(defaultEffort))
+            ? defaultEffort
+            : null,
         inputModalities: array(model.inputModalities ?? ['text', 'image']).map(string),
         isDefault: model.isDefault === true,
         ...(fastTier ? { fastTier } : {}),
@@ -52,6 +71,7 @@ export async function codexCatalog(proc: CodexProcess): Promise<EngineCatalog> {
   ])
   // undefined 是没读到，null 是读到了但没登录
   const authType = auth ? string(object(auth.account).type) || null : undefined
+  onCatalogFile?.(string(object(config.config).model_catalog_json) || null)
   const rateLimits =
     authType === 'chatgpt' ? await proc.request('account/rateLimits/read', {}, 8000).catch(() => null) : null
   return {
@@ -72,6 +92,6 @@ export async function codexCatalog(proc: CodexProcess): Promise<EngineCatalog> {
  */
 export function codexModelSees(catalog: EngineCatalog | null, model: string | null, platform: boolean): boolean {
   if (platform && model) return autoImageInput(model, 'responses').images
-  const found = model ? catalog?.models?.find(m => m.id === model) : undefined
-  return found ? found.inputModalities.includes('image') : true
+  const inputModalities = model ? catalog?.models?.find(entry => entry.id === model)?.inputModalities : undefined
+  return resolveModelCapabilities({ engine: 'codex', model, inputModalities }).imageInput
 }

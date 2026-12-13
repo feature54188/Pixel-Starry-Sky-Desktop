@@ -8,6 +8,7 @@ import '../../ui/theme/theme.dart';
 import '../../ui/theme/tokens.dart';
 import '../../ui/theme/type.dart';
 import '../../ui/widgets.dart';
+import '../phone/phone_screen.dart';
 import 'pair_screen.dart';
 import 'scan_screen.dart';
 import 'texts.dart';
@@ -40,6 +41,7 @@ class AddComputerScreen extends StatelessWidget {
               onPressed: () => Navigator.of(context).pop(),
             )
           : null,
+      trailing: [if (!canClose) const PhoneButton()],
       body: SafeArea(
         top: false,
         child: Padding(
@@ -59,8 +61,8 @@ class AddComputerScreen extends StatelessWidget {
               const SizedBox(height: 8),
               Text(
                 L(
-                  '在电脑上打开像素星空 › 设置 › 手机 › 添加手机，扫屏幕上的二维码。代码和账号都留在电脑上，手机只是遥控器。',
-                  'On your computer, open PixelSky › Settings › Phone › Add a phone and scan the QR code. Your code and accounts stay on the computer; the phone is just a remote.',
+                  '在电脑上打开像素星空 › 设置 › 手机 › 添加手机，扫屏幕上的二维码。代码和账号仍留在电脑上。',
+                  'On your computer, open PixelSky › Settings › Phone › Add a phone and scan the QR code. Your code and accounts stay on the computer.',
                 ),
                 style: TextStyle(
                   fontSize: Fs.ui,
@@ -68,19 +70,26 @@ class AddComputerScreen extends StatelessWidget {
                   color: c.textSecondary,
                 ),
               ),
-              const Spacer(),
-              Center(
-                child: Container(
-                  width: 200,
-                  height: 200,
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(Radii.panel),
-                    border: Border.all(color: c.border, width: 2),
+              Expanded(
+                child: Center(
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Container(
+                      width: 200,
+                      height: 200,
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(Radii.panel),
+                        border: Border.all(color: c.border, width: 2),
+                      ),
+                      child: Icon(
+                        Icons.qr_code_2,
+                        size: 96,
+                        color: c.textFaint,
+                      ),
+                    ),
                   ),
-                  child: Icon(Icons.qr_code_2, size: 96, color: c.textFaint),
                 ),
               ),
-              const Spacer(),
               PrimaryButton(
                 label: L('扫二维码', 'Scan QR code'),
                 icon: Icons.qr_code_scanner,

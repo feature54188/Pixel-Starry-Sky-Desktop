@@ -16,6 +16,7 @@ import {
   type EngineInfo,
   type HostEvent,
   type ImageAttachment,
+  type SessionRecord,
 } from '@pixelsky/protocol'
 import type { EngineAdapter, EngineSession, SessionContext } from '../src/adapter'
 import { ENGINES } from '../src/registry'
@@ -119,6 +120,202 @@ function setup(
       : []
   return { adapter, session, log, events, messages, launches }
 }
+describe('Codex persistent', () => {
+  const astra = 'gpt-6.3-astra'
+  const older = 'gpt-6.2-astra'
+  const entry = (model: string, levels = ['high', 'ultra', 'persistent']) => ({
+    id: model,
+    model,
+    supportedReasoningEfforts: levels.map(reasoningEffort => ({ reasoningEffort })),
+    defaultReasoningEffort: 'persistent',
+    serviceTiers: [{ id: 'priority' }],
+  })
+
+  it('model/list 只认实际型号和已知档位，turn/start 和协作模式原样透传，仍可换回 ultra', async () => {
+    const models = [
+      entry(astra, ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent', 'future']),
+      { ...entry(older), id: astra, displayName: astra },
+      { ...entry(`vendor/${astra}`), defaultReasoningEffort: 'future' },
+      { ...entry(`preview/${astra}`), supportedReasoningEfforts: null },
+    ]
+    const { adapter, session, messages, launches } = setup(10_000, {
+      model: astra,
+      effort: 'persistent',
+      env: { CODEX_HOME: root, FAKE_CODEX_MODELS: JSON.stringify(models) },
+      launch: { subagentEffort: 'persistent' },
+    })
+    expect((await adapter.catalog()).models).toMatchObject([
+      {
+        id: astra,
+        efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'],
+        defaultEffort: 'persistent',
+      },
+      { id: older, efforts: ['high', 'ultra'], defaultEffort: null },
+      { id: `vendor/${astra}`, efforts: ['high', 'ultra', 'persistent'], defaultEffort: null },
+      { id: `preview/${astra}`, efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'] },
+    ])
+    const turns = () => messages().filter(call => call.method === 'turn/start')
+    await host!.update(session.id, { fast: true })
+    await host!.send(session.id, '第一轮')
+    await wait(() => host!.open(session.id).state === 'idle' && turns().length === 1)
+    expect(messages().some(call => call.method === 'model/list')).toBe(true)
+    expect(turns()[0].params).toMatchObject({
+      model: astra,
+      effort: 'persistent',
+      serviceTier: 'priority',
+      collaborationMode: { mode: 'default', settings: { model: astra, reasoning_effort: 'persistent' } },
+    })
+    expect(launches().flat().join(' ')).not.toContain('agents.default_subagent_reasoning_effort')
+    await host!.update(session.id, { permissionMode: 'plan', effort: 'ultra' })
+    await host!.send(session.id, '换回 ultra')
+    await wait(() => host!.open(session.id).state === 'idle' && turns().length === 2)
+    expect(turns()[1].params).toMatchObject({
+      effort: 'ultra',
+      collaborationMode: { mode: 'plan', settings: { model: astra, reasoning_effort: 'ultra' } },
+    })
+  })
+
+  it.each([
+    { subagentModel: astra, allowed: true },
+    { subagentModel: `vendor/${astra}`, allowed: true },
+    { subagentModel: older, allowed: false },
+    { subagentModel: `${astra}-mini`, allowed: false },
+  ])('原生子模型 $subagentModel 按自身型号决定是否下发 persistent', async ({ subagentModel, allowed }) => {
+    const { session, launches, messages } = setup(10_000, {
+      launch: { subagentModel, subagentEffort: 'persistent' },
+      env: { CODEX_HOME: root, FAKE_CODEX_MODELS: JSON.stringify([entry('fake-codex'), entry(subagentModel)]) },
+    })
+    await host!.send(session.id, '检查子模型')
+    await wait(() => host!.open(session.id).state === 'idle' && launches().length > 0)
+    const args = launches().at(-1)!
+    expect(args).toContain(`agents.default_subagent_model="${subagentModel}"`)
+    expect(args.includes('agents.default_subagent_reasoning_effort="persistent"')).toBe(allowed)
+    expect(messages().find(call => call.method === 'turn/start')?.params.effort).toBe('high')
+  })
+
+  let connection: EngineSession | undefined
+  afterEach(async () => {
+    await connection?.close()
+    connection = undefined
+  })
+
+  async function direct(source: Partial<SessionRecord>, models: unknown[], env: NodeJS.ProcessEnv = {}) {
+    const { adapter, session, messages } = setup(10_000, {
+      env: {
+        CODEX_HOME: root,
+        FAKE_CODEX_MODELS: JSON.stringify(models),
+        PIXELSKY_CODEX_BASE_URL: 'http://127.0.0.1:1/v1',
+        PIXELSKY_CODEX_TOKEN: 'loopback-only',
+        ...env,
+      },
+    })
+    const catalog = await adapter.catalog()
+    const record: SessionRecord = { ...session, effort: 'persistent', ...source }
+    const completed: EngineEvent[] = []
+    const live = adapter.createSession({
+      record: () => record,
+      emit: event => {
+        if (event.type === 'turn_completed') completed.push(event)
+      },
+      setEngineSessionId: vi.fn(),
+      setPermissionMode: vi.fn(),
+      setFast: vi.fn(),
+      setUltracode: vi.fn(),
+    })
+    connection = live
+    const send = async (outcome = 'completed') => {
+      const index = completed.length
+      live.send('测试', `turn-${index}`, `user-${index}`)
+      await wait(() => completed.length > index)
+      expect(completed[index]).toMatchObject({ outcome })
+      if (outcome === 'failed')
+        expect(completed[index]).toMatchObject({ error: 'This Codex model does not support the selected effort' })
+      return messages().filter(call => call.method === 'turn/start')[index]?.params
+    }
+    return { catalog, live, send }
+  }
+
+  it.each([
+    { model: astra, levels: ['high', 'ultra'] },
+    { model: `vendor/${astra}`, levels: [] },
+    { model: astra, levels: ['future'] },
+    { model: older, levels: ['high', 'persistent'] },
+    { model: `${astra}-preview`, levels: ['persistent'] },
+  ])('明确目录不支持：$model $levels 不补档也不发包', async ({ model, levels }) => {
+    const { catalog, send } = await direct({ model }, [entry(model, levels)])
+    expect(catalog.models?.[0].efforts).not.toContain('persistent')
+    expect(catalog.models?.[0].defaultEffort).toBeNull()
+    expect(await send('failed')).toBeUndefined()
+  })
+
+  it.each([
+    { name: '平台', platform: { account: 'test', groupId: '7' }, provider: null },
+    { name: '自定义', platform: null, provider: { id: 'custom' } },
+  ])('$name：目录外的合法前缀按完整型号发送，计划模式一致', async ({ platform, provider }) => {
+    const model = `router_1/acme-cn.v2/${astra}`
+    const { send } = await direct({ model, platform, provider, permissionMode: 'plan' }, [entry(older)])
+    expect(await send()).toMatchObject({
+      model,
+      effort: 'persistent',
+      collaborationMode: { mode: 'plan', settings: { model, reasoning_effort: 'persistent' } },
+    })
+  })
+
+  it.each([
+    { name: '线程', env: { FAKE_CODEX_THREAD_MODEL: astra } },
+    { name: '配置', env: { FAKE_CODEX_CURRENT_MODEL: astra } },
+    { name: '目录', env: { FAKE_CODEX_NO_MODEL: '1' } },
+  ])('未选模型时按$name解析出的实际型号校验', async ({ env }) => {
+    const { send } = await direct({ model: null }, [{ ...entry(astra), isDefault: true }], env)
+    expect(await send()).toMatchObject({
+      effort: 'persistent',
+      collaborationMode: { settings: { model: astra, reasoning_effort: 'persistent' } },
+    })
+  })
+
+  it.each([
+    { model: null, env: { FAKE_CODEX_THREAD_MODEL: older, FAKE_CODEX_CURRENT_MODEL: astra } },
+    { model: null, env: { FAKE_CODEX_NO_MODEL: '1' } },
+    { model: `../${astra}`, env: {} },
+    { model: 'unknown', env: {} },
+  ])('实际线程是旧模型、未解析或目录外伪别名：$model $env 不发包', async ({ model, env }) => {
+    const { send } = await direct({ model }, [entry(astra)], env)
+    expect(await send('failed')).toBeUndefined()
+  })
+
+  it('切换模型后清除线程继承的 persistent，不让上一轮协作模式覆盖新模型', async () => {
+    const { send, live } = await direct({ model: astra, effort: null }, [entry(astra), entry(older)], {
+      FAKE_CODEX_THREAD_EFFORT: 'persistent',
+    })
+    const first = await send()
+    expect(first.effort).toBeUndefined()
+    expect(first.collaborationMode.settings).toMatchObject({ model: astra, reasoning_effort: 'persistent' })
+    await live.update({ model: older })
+    const next = await send()
+    expect(next.effort).toBeUndefined()
+    expect(next.collaborationMode.settings).toMatchObject({ model: older, reasoning_effort: null })
+  })
+
+  it('恢复旧线程后清除失效的协作强度，不沿用旧模型的 persistent', async () => {
+    const held = { mode: 'default', settings: { model: astra, reasoning_effort: 'persistent' } }
+    const { send } = await direct({ model: older, effort: null, engineSessionId: 'fake-thread' }, [entry(older)], {
+      FAKE_CODEX_RESUME_COLLAB: JSON.stringify(held),
+    })
+    const params = await send()
+    expect(params.effort).toBeUndefined()
+    expect(params.collaborationMode.settings).toMatchObject({ model: older, reasoning_effort: null })
+  })
+
+  it('目录默认值不是会话选择；失效的未知强度即使在目录外也不发送', async () => {
+    const { send, live } = await direct({ model: astra, effort: null }, [entry(astra)])
+    const params = await send()
+    expect(params.effort).toBeUndefined()
+    expect(params.collaborationMode).toBeUndefined()
+    await live.update({ model: 'unknown', effort: 'future' as Effort })
+    expect(await send('failed')).toBeUndefined()
+  })
+})
+
 describe('Codex app-server adapter', () => {
   it('检测时分清授权来源：ChatGPT 登录、API Key、config.toml 里自己的接口、没登录', async () => {
     const info = async (account: unknown, provider = 'openai') => {

@@ -5,6 +5,7 @@ import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import androidx.core.content.FileProvider
+import androidx.lifecycle.Lifecycle
 import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -21,6 +22,17 @@ class MainActivity : FlutterFragmentActivity() {
                     "cacheDir" -> result.success(cacheDir.absolutePath)
                     "filesDir" -> result.success(filesDir.absolutePath)
                     "install" -> result.success(install(call.argument<String>("path")))
+                    else -> result.notImplemented()
+                }
+            }
+        val phoneTools = PhoneTools(this) {
+            lifecycle.currentState == Lifecycle.State.RESUMED && hasWindowFocus() && !isFinishing && !isDestroyed
+        }
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "pixelsky/phone_tools")
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "open" -> result.success(phoneTools.open(call.arguments))
+                    "status" -> result.success(phoneTools.status(call.arguments))
                     else -> result.notImplemented()
                 }
             }

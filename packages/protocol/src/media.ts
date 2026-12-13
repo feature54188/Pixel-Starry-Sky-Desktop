@@ -8,6 +8,8 @@ export interface MediaPreview {
 
 export const MEDIA_CHUNK_BYTES = 384 * 1024
 
+export { isAstraAudioModel } from './model-capabilities'
+
 const types: Record<string, string> = {
   mp3: 'audio/mpeg',
   m4a: 'audio/mp4',

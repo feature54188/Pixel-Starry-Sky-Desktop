@@ -29,6 +29,9 @@ import { tr, type TranslationKey } from '@/i18n/core'
 import { LayoutActionButton } from '@/features/layout/LayoutActionButton'
 import { ToolbarContext } from '@/features/layout/ToolbarContext'
 import { SessionChannelBadge } from '@/features/channels/SessionChannelBadge'
+import { DelegationTasks } from '@/features/delegation/DelegationTasks'
+import { isParentEngine } from '@/features/delegation/delegation'
+import { OPEN_SESSION_EVENT } from '@/features/engine/openRequests'
 import { useOpenInActions } from '@/features/editor/OpenInButton'
 import { useEngineState } from '@/features/engine/store'
 import { machineOf } from '@/features/machines/store'
@@ -88,6 +91,16 @@ export function SessionHeader({
   const [more, setMore] = useState<{ x: number; y: number } | null>(null)
   const moreLabel = text('更多')
   const record = useEngineState(s => s.sessions.find(session => session.record.id === sessionId)?.record)
+  const canShowDelegation =
+    record &&
+    record.delegationParentId == null &&
+    isParentEngine(record.engine) &&
+    !record.dot &&
+    record.nextEngine !== 'dot' &&
+    record.archivedAt == null &&
+    !record.branch?.copyRemoved &&
+    !record.id.includes('~') &&
+    !record.projectId?.includes('~')
   const toast = useToast()
   const [handingOff, setHandingOff] = useState(false)
   const canHandoff =
@@ -198,6 +211,16 @@ export function SessionHeader({
           </h1>
         )}
         {sessionId && <SessionChannelBadge sessionId={sessionId} />}
+        {sessionId && canShowDelegation && (
+          <DelegationTasks
+            parentId={sessionId}
+            onOpen={childId => {
+              if (machineOf(childId) === 'local') {
+                window.dispatchEvent(new CustomEvent(OPEN_SESSION_EVENT, { detail: { sessionId: childId } }))
+              }
+            }}
+          />
+        )}
         {showMore && (
           <span data-header-more data-tui-active={tuiActive ? '' : undefined} className="relative inline-flex shrink-0">
             <IconButton

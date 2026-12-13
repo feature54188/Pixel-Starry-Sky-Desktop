@@ -1,13 +1,16 @@
 // 产物面板（docs/ui/artifacts-panel.md）：用默认应用打开 / 在文件夹中显示。只限本机，只限 AI 改动记录里的文件。
 // 列表、改动和预览读取是本机与远端共用的引擎操作（core/engine/ops.ts）
-import { shell } from 'electron'
+import { app, shell } from 'electron'
 import type { EngineHost } from '@pixelsky/engine'
+import { dataRoot } from '../app/data-dir'
+import { initAttachmentMedia } from '../engine/attachment-media'
 import * as ipc from '../ipc/guard'
 import { artifactRef } from '../core/args'
 import { openable } from '../core/artifact-files'
 import { machineOf } from '../machines/identity'
 
 export function initArtifacts(host: EngineHost): void {
+  initAttachmentMedia(host, app.getPath('userData'), dataRoot())
   for (const action of ['open', 'reveal'] as const)
     ipc.handle(`artifacts:${action}`, async (_event, input) => {
       const v = artifactRef(input)

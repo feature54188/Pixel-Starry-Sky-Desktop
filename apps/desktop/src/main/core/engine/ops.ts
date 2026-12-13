@@ -230,6 +230,7 @@ export const ENGINE_OPS = {
       copyId?: string | null
       workspaceSessionId?: string
     }
+    if (Object.hasOwn(o, 'delegationParentId')) throw new Error('不能指定子任务的父会话')
     const origin = o.workspaceSessionId ? c.host.record(o.workspaceSessionId) : null
     if (o.workspaceSessionId && origin?.projectId !== o.projectId) throw new Error('工作区不属于项目')
     const cwd = o.copyId ? await c.copyPath(o.projectId, o.copyId) : origin?.cwd

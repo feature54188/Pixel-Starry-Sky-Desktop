@@ -4,6 +4,8 @@ import 'package:pixelsky_app/data/mode.dart';
 import 'package:pixelsky_app/data/queue.dart';
 import 'package:pixelsky_app/data/questions.dart';
 import 'package:pixelsky_app/data/retry.dart';
+import 'package:pixelsky_app/i18n/i18n.dart';
+import 'package:pixelsky_app/protocol/constants.dart' show efforts, engines;
 import 'package:pixelsky_app/protocol/json.dart';
 
 Queued q(String id, [Json patch = const {}]) => Queued({
@@ -376,6 +378,64 @@ void main() {
         [for (final o in effortOptions('antigravity', null, null)) o.value],
         ['', 'low', 'medium', 'high'],
       );
+    });
+
+    test('Codex 6.3 及合法来源前缀：上报七档时可选持久，选项和胶囊跟随语言', () {
+      const astra = 'gpt-6.3-astra';
+      final legacy = engines['codex']!.efforts;
+      for (final id in [astra, 'openai/$astra', 'router_1/acme-cn.v2/$astra']) {
+        final model = EngineModel({'id': id, 'efforts': efforts});
+        final options = effortOptions('codex', model, null);
+        expect(options.map((option) => option.value), [
+          '',
+          ...legacy,
+          'persistent',
+        ]);
+        expect(options.last, const ModeOption('persistent', '持久'));
+        expect(canKeepEffort('codex', model, 'persistent'), isTrue);
+      }
+      const record = {'model': astra, 'effort': 'persistent'};
+      expect(modeChip(record).effort, '持久');
+      addTearDown(() => language.value = AppLanguage.zh);
+      language.value = AppLanguage.en;
+      expect(modeChip(record).effort, 'Persistent');
+      final model = EngineModel({'id': astra, 'efforts': efforts});
+      expect(
+        effortOptions('codex', model, 'persistent').last.label,
+        'Persistent',
+      );
+    });
+
+    test('默认、旧目录、其他引擎和相邻型号不补档也不带入持久，原档位照旧', () {
+      const astra = 'gpt-6.3-astra';
+      final legacy = engines['codex']!.efforts;
+      for (final model in <EngineModel?>[
+        null,
+        EngineModel({'id': astra}),
+        EngineModel({'id': astra, 'efforts': []}),
+        EngineModel({'id': astra, 'efforts': legacy}),
+        for (final id in [
+          'gpt-6.2-astra',
+          '$astra-mini',
+          '../$astra',
+          'vendor//$astra',
+        ])
+          EngineModel({'id': id, 'efforts': efforts}),
+      ]) {
+        final options = effortOptions('codex', model, 'persistent');
+        expect(options.map((option) => option.value), ['', ...legacy]);
+        expect(canKeepEffort('codex', model, 'persistent'), isFalse);
+      }
+      final model = EngineModel({'id': astra, 'efforts': efforts});
+      expect(effortOptions('pixel', model, null).last.value, 'ultra');
+      expect(canKeepEffort('pixel', model, 'persistent'), isFalse);
+      expect(canKeepEffort('codex', null, 'ultra'), isTrue);
+      final limited = EngineModel({
+        'id': astra,
+        'efforts': ['high'],
+      });
+      expect(canKeepEffort('codex', limited, 'ultra'), isFalse);
+      expect(effortOptions('codex', limited, 'ultra').last.label, '极致');
     });
 
     test('快速模式', () {

@@ -79,7 +79,42 @@ Future<Pairing> pairWithOffer(
   DateTime? now,
 }) async {
   final code = offer.raw.code;
-  if (code == null) throw const PairException(PairError.notCloud);
+  if (code == null) {
+    final raw = offer.raw;
+    if (localRelayUri(raw.relay) == null) {
+      throw const PairException(PairError.notCloud);
+    }
+    final origin = bridgeApiBase(raw.relay);
+    final text = offer.text.trim();
+    if (!text.startsWith('pixelsky://pair?d=') &&
+        !text.startsWith('$origin/m/#pair=')) {
+      throw const PairException(PairError.notCloud);
+    }
+    final time = (now ?? DateTime.now()).millisecondsSinceEpoch;
+    if (offer.expired || time > raw.expires) {
+      throw const PairException(PairError.invalidCode);
+    }
+    if (!RegExp(r'^[A-Za-z0-9_-]{22}$').hasMatch(raw.secret) ||
+        !RegExp(r'^[A-Za-z0-9_-]{43}$').hasMatch(raw.key)) {
+      throw const PairException(PairError.invalidCode);
+    }
+    final phone = generateKeypair();
+    return Pairing(
+      deviceId: 'local-${toBase64Url(phone.publicKey)}',
+      token: 'local.${raw.secret}',
+      desktopId: raw.desktop,
+      desktopName: offer.desktopName,
+      origin: origin,
+      relay: raw.relay,
+      direct: true,
+      desktopKey: raw.key,
+      fingerprint: offer.fingerprint,
+      phoneKey: toBase64Url(phone.privateKey),
+      pairedAt: time,
+      status: PairingStatus.pending,
+      request: pairRequest(raw, phone.publicKey, phoneName),
+    );
+  }
   final origin = offer.origin;
   final key = generateKeypair();
   String? node;

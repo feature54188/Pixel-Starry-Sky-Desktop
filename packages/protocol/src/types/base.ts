@@ -7,7 +7,7 @@ export type EngineId = 'claude' | 'codex' | 'pixel' | 'antigravity' | 'dot' | 'o
 export type PermissionMode = 'ask' | 'edits' | 'auto' | 'plan' | 'full'
 
 /** 推理强度：低 / 中 / 高 / 超高 / 极限 */
-export type Effort = 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra'
+export type Effort = 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra' | 'persistent'
 
 /** 「始终允许」的范围：本会话 / 本项目 / 所有项目 */
 export type AlwaysScope = 'session' | 'project' | 'user'

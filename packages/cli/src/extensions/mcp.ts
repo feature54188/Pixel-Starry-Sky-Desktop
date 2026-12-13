@@ -6,7 +6,9 @@
 // 交给桌面端右侧「连接器」；桌面端发 /pixelsky-mcp <status|reconnect|enable|disable|login> [名字] 做操作（docs/ui/connectors.md）。
 // login 回的是授权链接（桌面端在浏览器里打开），本机回调端口由 Pi 等着，登录完自己重新连接。
 // 只用可擦除的 TS 语法。
-import { readFileSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
+import { readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import type { ExtensionAPI, ExtensionContext, McpServerConfig } from '@earendil-works/pi-coding-agent'
 
 export const MCP_FILE_ENV = 'PIXELSKY_MCP_FILE'
@@ -17,6 +19,7 @@ export const MCP_COMMAND = 'pixelsky-mcp'
 export const MCP_RESULT_STATUS = 'pixelsky-mcp-result'
 /** 桌面端的频道工具服务（apps/desktop/src/main/channels/channel-mcp.ts 的 CHANNEL_SERVER_NAME） */
 const CHANNEL_SERVER = 'pixelsky_channel'
+const DELEGATION_SERVER = 'pixelsky_delegation'
 const MCP_OPS = ['status', 'reconnect', 'enable', 'disable', 'login']
 const REQ_FLAG = '--req='
 const OP_TIMEOUT_MS = 90_000
@@ -76,7 +79,7 @@ export function piMcpServers(raw: unknown): { servers: Record<string, McpServerC
         url: text(c.url),
         headers: literalMap(c.headers),
         // 流程靠 task_done 往下走：Pi 默认把 MCP 工具藏在 codemode 后面，模型会以为没有这个工具
-        ...(key === CHANNEL_SERVER ? { exposure: 'direct' as const } : {}),
+        ...(key === CHANNEL_SERVER || name === DELEGATION_SERVER ? { exposure: 'direct' as const } : {}),
       }
     else if (text(c.command))
       servers[key] = {
@@ -97,8 +100,20 @@ export function piMcpServers(raw: unknown): { servers: Record<string, McpServerC
 let mcpFile: string | undefined
 
 /** 子智能体子进程要带上的环境变量 */
-export function mcpChildEnv(): Record<string, string> {
-  return mcpFile ? { [MCP_FILE_ENV]: mcpFile } : {}
+export function mcpChildEnv(): { env: Record<string, string>; dispose?: () => void } {
+  if (!mcpFile) return { env: {} }
+  let servers: Json
+  try {
+    servers = object(object(JSON.parse(readFileSync(mcpFile, 'utf8'))).mcpServers)
+  } catch {
+    return { env: {} }
+  }
+  if (!Object.hasOwn(servers, DELEGATION_SERVER)) return { env: { [MCP_FILE_ENV]: mcpFile } }
+  delete servers[DELEGATION_SERVER]
+  if (!Object.keys(servers).length) return { env: {} }
+  const file = join(dirname(mcpFile), `mcp-${randomUUID()}.json`)
+  writeFileSync(file, JSON.stringify({ mcpServers: servers }), { mode: 0o600, flag: 'wx' })
+  return { env: { [MCP_FILE_ENV]: file }, dispose: () => rmSync(file, { force: true }) }
 }
 
 /** 把 Pi MCP 扩展的连接状态转给桌面端，接桌面端的操作命令 */

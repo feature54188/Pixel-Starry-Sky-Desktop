@@ -30,12 +30,17 @@ import {
   MAX_FILE_COUNT,
   MAX_IMAGE_COUNT,
   MAX_IMAGE_TOTAL,
+  audioFiles,
   isChatProject,
+  mediaMime,
   parseGoalCommand,
   type FileAttachment,
 } from '@pixelsky/protocol'
+import { useProviders } from '@/features/account/providers'
 import { useAccount } from '@/features/account/useAccount'
 import type { CreditSource } from '@/features/account/platform'
+import { useCapabilityText } from '@/features/delegation/i18n/capabilities'
+import { useEngineCatalog } from '@/features/engine/catalog'
 import { sourceOfChannel, type ChannelChoice } from '@/features/model-channels/channelModel'
 import type { SourceSwitch } from './SourceHintBar'
 import { nextPermissionMode } from './fullAccess'
@@ -93,6 +98,8 @@ import { compactThenRetry } from './live/errorKind'
 import { tr } from '../../i18n/core'
 import { ImageAttachments } from '@/features/session/attachments/ImageAttachments'
 import { FileAttachments } from '@/features/session/attachments/FileAttachments'
+import { composerMedia, hasMessageImages } from './composerMedia'
+import { mediaReference } from '@/features/session/attachments/media'
 import { readImage } from '@/features/session/attachments/images'
 import { needsConversion } from '@/features/session/attachments/convertImage'
 import {
@@ -235,6 +242,18 @@ export function Composer({
     machineOf(live.sessionId) === 'local' &&
     !!platformCatalog.email &&
     cloudGroups.length > 0
+  const capability = useCapabilityText()
+  const hasImages = hasMessageImages(
+    images.length,
+    annotationDraft?.shots.length ?? 0,
+    text,
+    !!cloudImage && canCloudImage,
+  )
+  const hasAudio = useMemo(() => audioFiles(textFiles).length > 0, [textFiles])
+  const needsCatalog = !!live?.engine && ((live.source === 'self' && hasImages) || (live.model === null && hasAudio))
+  const catalog = useEngineCatalog(live?.engine?.id ?? 'claude', needsCatalog)
+  const { providers } = useProviders()
+  const { nativeAudio, imageInput } = composerMedia(hasImages || hasAudio ? live : undefined, catalog, providers)
   useEffect(() => {
     if (cloudImage && (!canCloudImage || !cloudGroups.some(g => g.id === cloudImage.groupId))) setCloudImage(null)
   }, [cloudImage, canCloudImage, cloudGroups])
@@ -596,6 +615,7 @@ export function Composer({
       pathReference(file, path || (await send(file)), !path)
     const withPath = async (file: File): Promise<FileAttachment> => {
       const path = local ? (window.pixelsky?.pathForFile(file) ?? '') : ''
+      if (mediaMime(file.name)) return mediaReference(file, path, send)
       const doc = await readOrReference(file, () => reference(file, path))
       if (doc.pathOnly) return doc
       if (path) return { ...doc, path }
@@ -635,10 +655,6 @@ export function Composer({
 
   const addImages = (list: File[]): void => {
     if (list.length === 0) return
-    if (live?.engine && live.engine.caps.imageInput !== true) {
-      setError(tr('composer.attachment.unsupportedEngine'))
-      return
-    }
     if (images.length + list.length > MAX_IMAGE_COUNT) {
       setError(tr('composer.attachment.tooMany'))
       return
@@ -1114,7 +1130,7 @@ export function Composer({
         >
           {draggingImages && (
             <div className="pointer-events-none absolute inset-1 z-20 flex items-center justify-center rounded-xl border-2 border-dashed border-accent-line bg-accent-soft/80 text-ui font-medium text-accent-fg">
-              {tr('composer.file.drop')}
+              {tr('composer.media.drop')}
             </div>
           )}
           {commandQuery !== undefined && !commandDismissed && (
@@ -1207,10 +1223,17 @@ export function Composer({
               />
             </div>
           )}
+          {hasImages && imageInput === false && (
+            <p role="status" className="mt-1.5 px-4 text-label text-warn-fg">
+              {capability('imagePreview')}
+            </p>
+          )}
           {textFiles.length > 0 && (
             <div className="px-4 pt-3.5">
               <FileAttachments
+                key={key}
                 files={textFiles}
+                nativeAudio={nativeAudio}
                 onRemove={id => {
                   // 这个输入框自己传的、还没发出去的副本跟着删；分叉 / 回退放回来的指向原消息的副本，不删（discardStaged）
                   const removed = textFiles.find(file => file.id === id)

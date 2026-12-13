@@ -6,7 +6,7 @@ import { mkdtemp, writeFile, rm, mkdir } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { REMOTE_PROTOCOL } from '@pixelsky/protocol'
 import { RpcPeer } from './rpc'
-import { SshConnection, FingerprintRequired, quoteSh, nodeScript, windowsShellCommand } from './ssh'
+import { SshConnection, FingerprintRequired, quoteSh, nodeScript, windowsShellCommand, headlessTarget } from './ssh'
 import type { MachineInput } from '../../shared/types/machines'
 
 /** nodeScript 包出来的命令还原成脚本；不是这种格式的命令原样返回 */
@@ -167,6 +167,16 @@ async function server(probe: { version?: string; arch?: string; platform?: strin
   }
   return { config, helper, stats: () => ({ executed, uploaded, commands, cliCalls }) }
 }
+describe('headless SSH selection', () => {
+  it('keeps the single-use path unless the exact Linux machine was selected', () => {
+    expect(headlessTarget('ssh-ab12', 'linux')).toBeNull()
+    expect(headlessTarget('ssh-ab12', 'linux', 'ssh-ab:work')).toBeNull()
+    expect(headlessTarget('default', 'linux', 'ssh-ab:work')).toBeNull()
+    expect(headlessTarget('ssh-ab12', 'linux', 'ssh-ab12:work')).toBe('work')
+    expect(() => headlessTarget('ssh-ab12', 'darwin', 'ssh-ab12:work')).toThrow('SSH_PLATFORM_UNSUPPORTED')
+    expect(() => headlessTarget('ssh-ab12', 'linux', 'ssh-ab12:../work')).toThrow('SSH_INVALID_CONFIG')
+  })
+})
 describe('SSH trust and loopback transport', () => {
   it('rejects an untrusted key before executing commands, then connects and forwards both directions', async () => {
     const target = await server(),

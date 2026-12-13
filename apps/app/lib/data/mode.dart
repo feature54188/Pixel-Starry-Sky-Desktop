@@ -19,6 +19,7 @@ Map<String, String> _effort() => {
   'xhigh': L('超高', 'Extra high'),
   'max': L('最高', 'Max'),
   'ultra': L('极致', 'Ultra'),
+  'persistent': L('持久', 'Persistent'),
 };
 
 String permissionLabel(String mode) => _permission()[mode] ?? mode;
@@ -197,19 +198,42 @@ List<ModeOption> modelOptions(List<EngineModel>? models, String? current) {
   return out;
 }
 
+final _astra63 = RegExp(r'^(?:[A-Za-z0-9][A-Za-z0-9._-]*/)*gpt-6\.3-astra$');
+
+bool persistentAvailable(String engine, EngineModel? model) =>
+    engine == 'codex' &&
+    model != null &&
+    _astra63.hasMatch(model.id) &&
+    model.efforts.contains('persistent');
+
+bool canKeepEffort(String engine, EngineModel? model, String? effort) {
+  if (effort == 'persistent') return persistentAvailable(engine, model);
+  final reported = model?.efforts;
+  return effort == null ||
+      reported == null ||
+      reported.isEmpty ||
+      reported.contains(effort);
+}
+
 List<ModeOption> effortOptions(
   String engine,
   EngineModel? model,
   String? current,
 ) {
-  final list = model != null && model.efforts.isNotEmpty
-      ? model.efforts
+  final reported = model?.efforts ?? const <String>[];
+  final list = reported.isNotEmpty
+      ? reported
       : (engines[engine]?.efforts ?? const <String>[]);
   final labels = _effort();
   return [
     ModeOption('', L('默认', 'Default')),
-    for (final e in list) ModeOption(e, labels[e] ?? e),
-    if (current != null && current.isNotEmpty && !list.contains(current))
+    for (final effort in list)
+      if (effort != 'persistent' || persistentAvailable(engine, model))
+        ModeOption(effort, labels[effort] ?? effort),
+    if (current != null &&
+        current.isNotEmpty &&
+        current != 'persistent' &&
+        !list.contains(current))
       ModeOption(current, labels[current] ?? current),
   ];
 }

@@ -53,6 +53,7 @@ export function EffortSlider({
   const rail = useRef<HTMLDivElement>(null)
   const [drag, setDrag] = useState<number | null>(null)
   const count = efforts.length
+  const staggered = count >= 5 && efforts.includes('persistent')
   const idx = Math.max(0, effort ? efforts.indexOf(effort) : 0)
   const shown = drag ?? idx
   const last = Math.max(1, count - 1)
@@ -126,18 +127,20 @@ export function EffortSlider({
         </div>
       </div>
       {/* 档位名：都居中在各自停靠点的正下方（和轨道用同一套 15px 内缩坐标） */}
-      <div className="relative mx-[15px] mt-1.5 h-4">
+      <div className={cn('relative mx-[15px] mt-1.5', staggered ? 'h-[2lh] text-label' : 'h-4')}>
         {efforts.map((e, i) => (
           <button
             key={e}
             type="button"
             tabIndex={-1}
             disabled={disabled}
+            aria-pressed={i === shown}
             onClick={() => commit(i)}
             className={cn(
               'absolute text-label whitespace-nowrap transition-colors duration-(--dur-base)',
               i === shown ? 'font-medium text-fg' : 'text-fg-faint hover:text-fg-muted',
-              '-translate-x-1/2',
+              staggered && i % 2 === 0 && 'top-[1lh]',
+              e === 'persistent' && i === last ? 'translate-x-[calc(15px-100%)]' : '-translate-x-1/2',
             )}
             style={{ left: `${pct(i)}%` }}
           >

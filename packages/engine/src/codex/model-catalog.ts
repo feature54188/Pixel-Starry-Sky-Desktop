@@ -8,6 +8,7 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { resolveModelCapabilities, supportsPersistentEffort } from '@pixelsky/protocol'
 import type { Launcher } from '../adapter'
 import { killTree, run, removeTree } from '../exec'
 import { logger } from '../log'
@@ -24,6 +25,13 @@ export interface CatalogModel {
 
 /** Codex 默认资料的窗口（没有资料的模型） */
 export const FALLBACK_WINDOW = 272_000
+
+export function catalogSourceKey(launcher: Launcher, version: string | null): string {
+  return createHash('sha256')
+    .update(JSON.stringify([launcher.command, launcher.args, version]))
+    .digest('hex')
+    .slice(0, 16)
+}
 
 /**
  * 没有资料的模型：照 Codex 默认资料的一项（实测发出的请求和默认资料一致），只改窗口。
@@ -68,20 +76,27 @@ const newerVersion = (a: number[], b: number[]): boolean => {
  * 找不到同系列的（自定义接口的 deepseek 之类）返回空，照旧不写
  */
 export function reasoningFromSibling(bundled: readonly CatalogModel[], slug: string): Partial<CatalogModel> {
-  const own = seriesOf(slug)
+  const persistent = supportsPersistentEffort('codex', slug)
+  const own = seriesOf(persistent ? slug.slice(slug.lastIndexOf('/') + 1) : slug)
   if (!own) return {}
-  let best: { entry: CatalogModel; version: number[] } | null = null
+  let best: { levels: unknown[]; defaultLevel: unknown; version: number[] } | null = null
   for (const entry of bundled) {
     const s = seriesOf(entry.slug)
     const levels = entry.supported_reasoning_levels
     if (!s || s.family !== own.family || !Array.isArray(levels) || !levels.length) continue
-    if (!best || newerVersion(s.version, best.version)) best = { entry, version: s.version }
+    if (best && !newerVersion(s.version, best.version)) continue
+    const supported = persistent
+      ? levels
+      : levels.filter(level => level !== 'persistent' && level?.effort !== 'persistent')
+    if (supported.length) best = { levels: supported, defaultLevel: entry.default_reasoning_level, version: s.version }
   }
   if (!best) return {}
-  const { supported_reasoning_levels, default_reasoning_level } = best.entry
+  const { levels, defaultLevel } = best
   return {
-    supported_reasoning_levels,
-    ...(default_reasoning_level === undefined ? {} : { default_reasoning_level }),
+    supported_reasoning_levels: levels,
+    ...(defaultLevel === undefined || (defaultLevel === 'persistent' && !persistent)
+      ? {}
+      : { default_reasoning_level: defaultLevel }),
   }
 }
 
@@ -89,6 +104,8 @@ export function reasoningFromSibling(bundled: readonly CatalogModel[], slug: str
 export interface CatalogExtras {
   ultrafast?: boolean
   images?: boolean
+  gateway?: boolean
+  catalogFile?: string
   /**
    * 自动审核用的模型（docs/ui/codex-auto-review-model.md）；不给就用对话的模型。写进这一项的 auto_review_model_override：
    * 不写的话 Codex 拿到目录文件后会改用自带目录里隐藏的 codex-auto-review（实测 0.169），经网关的线路上没有它
@@ -132,28 +149,42 @@ export function catalogWith(
   instructions: string | null,
   extras: CatalogExtras = {},
 ): { models: CatalogModel[] } | null {
+  const audio = resolveModelCapabilities({ engine: 'codex', model }).audioInput
   const ultrafast = extras.ultrafast === true
   const review = extras.reviewModel || model
-  const tiers = (entry: CatalogModel): CatalogModel => ({
-    ...(ultrafast ? withUltrafast(entry) : entry),
-    auto_review_model_override: review,
-  })
-  const own = bundled.find(m => m.slug === model)
-  if (own) {
-    const max = own.max_context_window ?? own.context_window ?? FALLBACK_WINDOW
+  const configure = (entry: CatalogModel): CatalogModel => {
+    const changed = ultrafast ? withUltrafast(entry) : { ...entry }
+    if (!audio || extras.reviewModel || (extras.gateway && !entry.auto_review_model_override))
+      changed.auto_review_model_override = review
+    if (audio) {
+      const inputs = entry.input_modalities
+      const modalities = Array.isArray(inputs) && inputs.length ? inputs : ['text', 'image']
+      changed.input_modalities = modalities.includes('audio') ? modalities : [...modalities, 'audio']
+    }
+    return changed
+  }
+  const slug = audio || supportsPersistentEffort('codex', model) ? model.slice(model.lastIndexOf('/') + 1) : model
+  const own = bundled.find(entry => entry.slug === model)
+  const template = own ?? (slug !== model ? bundled.find(entry => entry.slug === slug) : undefined)
+  if (template) {
+    const max = template.max_context_window ?? template.context_window ?? FALLBACK_WINDOW
     const wider = !!window && window > max
     // 不给目录文件时 Codex 的自动审核本来就用对话的模型：只有审核要换模型才为它生成
-    if (!wider && !ultrafast && review === model) return null
-    const changed = tiers(wider ? { ...own, context_window: window, max_context_window: window } : own)
-    return { models: bundled.map(m => (m === own ? changed : m)) }
+    if (!audio && !wider && !ultrafast && review === model) return null
+    const changed = configure({
+      ...template,
+      slug: model,
+      ...(wider ? { context_window: window, max_context_window: window } : {}),
+    })
+    return { models: own ? bundled.map(entry => (entry === own ? changed : entry)) : [...bundled, changed] }
   }
   if (!instructions) return null
   return {
     models: [
       ...bundled,
-      tiers({
+      configure({
         ...fallbackEntry(model, window ?? auto ?? FALLBACK_WINDOW, instructions, extras.images),
-        ...reasoningFromSibling(bundled, model),
+        ...reasoningFromSibling(bundled, slug),
       }),
     ],
   }
@@ -303,21 +334,28 @@ export async function captureFallbackInstructions(
  * file() 返回要交给 model_catalog_json 的文件路径，不需要时 null
  */
 export class CodexCatalog {
-  private readonly cache = new Map<string, Promise<{ bundled: CatalogModel[] | null; instructions: string | null }>>()
+  private readonly cache = new Map<string, Promise<CatalogModel[] | null>>()
+  private readonly prompts = new Map<string, Promise<string | null>>()
   constructor(private readonly dir = join(tmpdir(), 'pixelsky-codex-catalog')) {}
 
-  private sources(launcher: Launcher, version: string | null, env: NodeJS.ProcessEnv) {
-    const key = createHash('sha256')
-      .update(JSON.stringify([launcher.command, launcher.args, version]))
-      .digest('hex')
-      .slice(0, 16)
+  private bundled(key: string, launcher: Launcher, env: NodeJS.ProcessEnv) {
     let hit = this.cache.get(key)
     if (!hit) {
+      hit = readBundledCatalog(launcher, env)
+      this.cache.set(key, hit)
+      void hit.then(models => {
+        if (!models) this.cache.delete(key)
+      })
+    }
+    return hit
+  }
+
+  private instructions(key: string, launcher: Launcher, env: NodeJS.ProcessEnv) {
+    let hit = this.prompts.get(key)
+    if (!hit) {
       hit = (async () => {
-        const bundled = await readBundledCatalog(launcher, env)
-        if (!bundled) return { bundled: null, instructions: null }
         const saved = join(this.dir, `instructions-${key}.txt`)
-        let instructions: string | null = null
+        let instructions: string | null
         try {
           instructions = readFileSync(saved, 'utf8') || null
         } catch {
@@ -330,12 +368,12 @@ export class CodexCatalog {
               // 存不下次再测
             }
         }
-        return { bundled, instructions }
+        return instructions
       })()
-      this.cache.set(key, hit)
+      this.prompts.set(key, hit)
       // 失败了下次再试（Codex 正在更新、临时目录写不了）
-      void hit.then(r => {
-        if (!r.bundled) this.cache.delete(key)
+      void hit.then(prompt => {
+        if (!prompt) this.prompts.delete(key)
       })
     }
     return hit
@@ -350,18 +388,38 @@ export class CodexCatalog {
     auto: number | null,
     extras: CatalogExtras = {},
   ): Promise<string | null> {
-    const { bundled, instructions } = await this.sources(launcher, version, env)
-    if (!bundled) return null
-    const catalog = catalogWith(bundled, model, window, auto, instructions, extras)
-    if (!catalog) return null
-    const text = JSON.stringify(catalog)
-    const path = join(this.dir, `catalog-${createHash('sha256').update(text).digest('hex').slice(0, 16)}.json`)
+    const key = catalogSourceKey(launcher, version)
     try {
+      const custom = extras.catalogFile
+        ? (JSON.parse(readFileSync(extras.catalogFile, 'utf8')) as { models: CatalogModel[] })
+        : null
+      if (extras.catalogFile && (!Array.isArray(custom?.models) || custom.models.some(entry => !entry?.slug)))
+        throw new Error('Invalid Codex model_catalog_json')
+      const models = custom?.models ?? (await this.bundled(key, launcher, env))
+      if (!models) return null
+      let catalog = catalogWith(models, model, window, auto, null, extras)
+      if (!catalog && !models.some(entry => entry.slug === model)) {
+        const bundled = custom ? await this.bundled(key, launcher, env) : null
+        if (bundled) {
+          const builtIn = catalogWith(bundled, model, window, auto, null, extras)
+          const target = builtIn?.models.find(entry => entry.slug === model)
+          if (target) catalog = { models: [...models, target] }
+        }
+        if (!catalog)
+          catalog = catalogWith(models, model, window, auto, await this.instructions(key, launcher, env), extras)
+      }
+      if (!catalog) return null
+      const text = JSON.stringify({ ...custom, ...catalog })
+      const path = join(this.dir, `catalog-${createHash('sha256').update(text).digest('hex').slice(0, 16)}.json`)
       mkdirSync(this.dir, { recursive: true })
-      writeFileSync(path, text)
+      try {
+        writeFileSync(path, text, { flag: 'wx', mode: 0o600 })
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST' || readFileSync(path, 'utf8') !== text) throw error
+      }
       return path
     } catch (error) {
-      log.warn('write codex catalog failed', { error: (error as Error).message })
+      log.warn('prepare codex catalog failed', { error: (error as Error).message })
       return null
     }
   }

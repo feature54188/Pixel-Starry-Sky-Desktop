@@ -11,7 +11,7 @@ import type {
   SendReceipt,
 } from '@pixelsky/protocol'
 import { codedError, messageWithFiles, viaGateway } from '@pixelsky/protocol'
-import { messageInput, queueSettings, sameQueueSettings } from '../queue'
+import { effortForModel, messageInput, queueSettings, sameQueueSettings } from '../queue'
 import { ENGINES } from '../registry'
 import { blockedDelay, connectionKind, LIMIT_MAX_TRIES, limitDelay, reconnectDelay, reconnectLimit } from '../retry'
 import type { HostContext, Runtime } from './context'
@@ -47,8 +47,17 @@ const limitAtOf = (queue: readonly QueuedMessage[], paused: boolean): number | u
  * 下一条会自动派发的消息：没暂停时第一条排着、没单独暂停的。没有（队列空、暂停着、只剩单独暂停 / 失败 / 待核对的）就是 undefined，
  * 这时会话算闲着，可以关进程（docs/engine-idle-release.md §2）
  */
-export const nextQueued = (s: { queue: readonly QueuedMessage[]; queuePaused?: boolean }): QueuedMessage | undefined =>
-  s.queuePaused ? undefined : s.queue.find(q => q.status === 'queued' && !q.held)
+export const nextQueued = (snapshot: {
+  queue: readonly QueuedMessage[]
+  queuePaused?: boolean
+}): QueuedMessage | undefined => {
+  if (snapshot.queuePaused) return
+  const item = snapshot.queue.find(entry => entry.status === 'queued' && !entry.held)
+  if (item?.settings.effort !== 'persistent') return item
+  const { engine, model, effort } = item.settings
+  if (engine && !effortForModel(engine, model, effort)) return { ...item, settings: { ...item.settings, effort: null } }
+  return item
+}
 
 /** 累计自动重连的上限是当前 max 的几倍（每次有输出 attempt 都从 1 重算，没有总上限会无限「继续」烧额度） */
 export const RECONNECT_TOTAL_FACTOR = 3
@@ -119,6 +128,7 @@ export class HostQueue {
     if (m.guard.isLocked(rt.snapshot.record.cwd)) throw new Error('工作目录正在维护，请稍后重试')
     if (!statSync(rt.snapshot.record.cwd, { throwIfNoEntry: false })?.isDirectory()) throw new Error('项目目录不存在')
     const v = messageInput(input, rt.snapshot.record, randomUUID)
+    m.sessions.checkDelegationSettings(rt.snapshot.record, v.settings)
     if (v.attachments?.length && !ENGINES[rt.snapshot.record.engine].caps.imageInput)
       throw new Error('当前引擎不支持图片输入')
     const duplicate = rt.receipts.find(r => r.queueId === v.clientMessageId)
@@ -558,13 +568,18 @@ export class HostQueue {
 
   async steerQueued(id: string, queueId: string, expectedTurnId: string): Promise<void> {
     const rt = this.ctx.m.sessions.runtime(id)
+    const execution = rt.execution ?? rt.snapshot.record
+    const item = rt.snapshot.queue.find(queued => queued.id === queueId && queued.status === 'queued')
+    const audio =
+      item?.files?.length && execution.engine === 'codex'
+        ? await this.ctx.m.handoff.nativeAudio(execution, item.files)
+        : undefined
     if (rt.snapshot.state !== 'running' || rt.snapshot.turnId !== expectedTurnId || rt.stopping)
       throw new Error('当前一轮已结束或正在等待审批')
     if (!rt.snapshot.flags.steerAvailable || !rt.session?.steer)
       throw new Error('当前引擎尚未通过运行中引导验证，可等待或插队')
-    const item = rt.snapshot.queue.find(q => q.id === queueId && q.status === 'queued')
-    if (!item) throw new Error('这条消息已经开始交付')
-    const dot = rt.snapshot.record.engine === 'dot'
+    if (!item || !rt.snapshot.queue.includes(item)) throw new Error('这条消息已经开始交付')
+    const dot = execution.engine === 'dot'
     if (dot && rt.snapshot.queue.some(q => q.status === 'delivering' || q.status === 'uncertain'))
       throw new Error('Dot guidance is already sending or its delivery needs verification')
     if (!sameQueueSettings(item.settings, queueSettings(rt.execution ?? rt.snapshot.record)))
@@ -572,6 +587,8 @@ export class HostQueue {
     this.changeQueue(id, queueId, { status: 'delivering', mode: 'guidance' })
     try {
       if (dot) await rt.session.steer(item.text, item.id, item.attachments, item.files)
+      else if (audio)
+        await rt.session.steer(messageWithFiles(item.text, item.files, true), item.id, item.attachments, audio)
       else await rt.session.steer(messageWithFiles(item.text, item.files), item.id, item.attachments)
     } catch (err) {
       this.changeQueue(id, queueId, { status: 'uncertain', error: `引导交付结果待核对：${(err as Error).message}` })

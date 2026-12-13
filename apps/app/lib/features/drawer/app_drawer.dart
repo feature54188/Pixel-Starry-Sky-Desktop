@@ -22,6 +22,7 @@ import '../../data/actions.dart';
 import '../account/account_screen.dart';
 import '../channels/channels_screen.dart';
 import '../new_session/new_session_screen.dart';
+import '../phone/phone_screen.dart';
 import '../session/session_menu.dart';
 import '../settings/settings_screen.dart';
 import '../tools/tools.dart';
@@ -435,6 +436,10 @@ class _ComputerCard extends StatelessWidget {
         onTap: () => showPanel<void>(
           context,
           (_) => _ComputerPicker(
+            onPhone: () {
+              closeDrawer(context);
+              openPhone(context);
+            },
             onAdd: () {
               closeDrawer(context);
               Navigator.of(context).push(
@@ -487,18 +492,25 @@ class _ComputerCard extends StatelessWidget {
 }
 
 class _ComputerPicker extends StatelessWidget {
-  const _ComputerPicker({required this.onAdd});
+  const _ComputerPicker({required this.onAdd, required this.onPhone});
   final VoidCallback onAdd;
+  final VoidCallback onPhone;
 
   @override
   Widget build(BuildContext context) {
     final connections = AppScope.of(context).connections;
     final c = context.colors;
-    return Padding(
+    return SingleChildScrollView(
       padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
       child: Section(
-        title: L('电脑', 'Computers'),
+        title: L('设备', 'Devices'),
         children: [
+          PhoneRow(
+            onTap: () {
+              Navigator.of(context).pop();
+              onPhone();
+            },
+          ),
           for (final p in connections.pairings)
             ListRow(
               title: p.desktopName,

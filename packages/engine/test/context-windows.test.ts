@@ -342,6 +342,26 @@ describe('Codex 经网关：模型目录（§2.3.1）', () => {
     )
   })
 
+  it('同系列不能继承 Astra 6.3 独有的 persistent 和默认值，合法前缀仍保留原档位', () => {
+    const ultra = { effort: 'ultra', description: 'Maximum reasoning' }
+    const persistent = { effort: 'persistent', description: 'Keep working on long-running tasks' }
+    const astra = {
+      slug: 'gpt-6.3-astra',
+      supported_reasoning_levels: [ultra, persistent],
+      default_reasoning_level: 'persistent',
+    }
+    for (const model of ['gpt-6.2-astra', 'gpt-6.4-astra', 'GPT-6.3-ASTRA']) {
+      expect(reasoningFromSibling([astra], model)).toEqual({ supported_reasoning_levels: [ultra] })
+      const derived = catalogWith([astra], model, null, null, 'prompt')!.models.at(-1)!
+      expect(derived.supported_reasoning_levels).toEqual([ultra])
+      expect(derived.default_reasoning_level).toBeUndefined()
+    }
+    expect(reasoningFromSibling([{ ...astra, supported_reasoning_levels: [persistent] }], 'gpt-6.4-astra')).toEqual({})
+    const prefixed = `vendor/v2/${astra.slug}`
+    expect(catalogWith([astra], prefixed, null, null, null)?.models.at(-1)).toMatchObject({ ...astra, slug: prefixed })
+    expect(astra.supported_reasoning_levels).toEqual([ultra, persistent])
+  })
+
   it('取自带目录、实测默认提示词（只测一次，存到磁盘），写出目录文件', async () => {
     const catalog = new CodexCatalog(join(root, 'catalog'))
     const env = { ...process.env }
