@@ -804,6 +804,34 @@ describe('跨引擎接力：图片', () => {
     },
   )
 
+  it.each(['音频任务', '/tmp/sample.wav 转写'])('Codex 接手后压缩续轮失败，已见游标只推进本引擎 %s', async text => {
+    const { host, claude, codex, record, say, snap } = setup({}, true)
+    await say('其它引擎的进度')
+    const prior = snap().record.engineSessions?.claude?.seen
+    await host.update(record.id, { engine: 'codex' })
+    codex.auto = false
+    const image = png('original.png')
+    await host.send(record.id, { text, clientMessageId: 'original', attachments: [image] })
+    await until(() => !!codex.sessions[0]?.active)
+    const session = codex.sessions[0]
+    expect(session.seeds[0]?.turns[0].user).toBe('其它引擎的进度')
+    session.ctx.emit({ type: 'input_ack', id: 'original', state: 'consumed', mode: 'normal' })
+    expect(session.ctx.beginOverflowRecovery?.(session.active!)).toBe(true)
+    session.drop('502 Bad Gateway')
+    expect(snap().record.engineSessions?.codex?.seen).toBe(snap().items.at(-1)?.id)
+    expect(snap().record.engineSessions?.claude?.seen).toBe(prior)
+    expect(snap().record.lastError).toBe('502 Bad Gateway')
+    expect(snap().queue).toEqual([])
+    session.auto = true
+    await say('下一条')
+    expect(session.seeds[1]).toBeUndefined()
+    expect(session.inputs[1]).toBe('下一条')
+    await host.update(record.id, { engine: 'claude' })
+    await say('交还')
+    const seed = claude.sessions.at(-1)!.seeds[0]!
+    expect(seed.turns.flatMap(t => t.images ?? [])).toEqual([image])
+  })
+
   it.each([false, true])('同引擎带图的一轮失败后重试：没有更早的图可带（聊天回放：%s）', async seeds => {
     const cur = png('cur.png')
     const { host, claude, record, say, snap } = setup({}, seeds)

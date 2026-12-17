@@ -32,7 +32,12 @@ const platform: DelegationTemplate = {
   id: 'platform',
   source: { kind: 'platform', groupId: '7', account: 'one@example.test' },
 }
-const settings: DelegationSettings = { templates: [review, design, platform], maxConcurrent: 8, timeoutMinutes: 180 }
+const settings: DelegationSettings = {
+  codexDispatch: 'gateway',
+  templates: [review, design, platform],
+  maxConcurrent: 8,
+  timeoutMinutes: 180,
+}
 
 describe('DelegationStore', () => {
   let directory: string
@@ -44,7 +49,7 @@ describe('DelegationStore', () => {
   afterEach(() => rmSync(directory, { recursive: true, force: true }))
 
   it('默认空模板，存盘和读取只保留约定字段，不影响原生子智能体', () => {
-    expect(store.get()).toEqual({ templates: [], maxConcurrent: 2, timeoutMinutes: 30 })
+    expect(store.get()).toEqual({ codexDispatch: 'gateway', templates: [], maxConcurrent: 2, timeoutMinutes: 30 })
     const nativeFile = join(directory, 'subagents.json')
     writeFileSync(nativeFile, 'original')
     const raw = {
@@ -69,6 +74,23 @@ describe('DelegationStore', () => {
     expect(readFileSync(nativeFile, 'utf8')).toBe('original')
   })
 
+  it('旧文件和缺省写入使用 gateway，三种模式都可持久化，临时标识不能写入', () => {
+    const legacy = { templates: [review], maxConcurrent: 3, timeoutMinutes: 15 }
+    writeFileSync(join(directory, 'delegation.json'), JSON.stringify(legacy))
+    expect(new DelegationStore(directory).get()).toEqual({ ...legacy, codexDispatch: 'gateway' })
+    for (const codexDispatch of ['all', 'off', 'gateway']) {
+      const input = { ...legacy, codexDispatch }
+      expect(store.set(input)).toEqual(input)
+      expect(new DelegationStore(directory).get()).toEqual(input)
+    }
+    expect(store.set(legacy)).toEqual({ ...legacy, codexDispatch: 'gateway' })
+    for (const codexDispatch of [true, null, '', 'auto', 'ALL', 1])
+      expect(() => store.set({ ...legacy, codexDispatch })).toThrow(/调度模式/)
+    const fake = { ...review, id: '_codex_' + 'a'.repeat(43) }
+    expect(() => store.set({ ...legacy, templates: [fake] })).toThrow(/标识/)
+    expect(new DelegationStore(directory).get()).toEqual({ ...legacy, codexDispatch: 'gateway' })
+  })
+
   it('接受 UUID、短标识和上下限，保留来源、模型和顺序', () => {
     const templates = Array.from({ length: 32 }, (_, index) => ({
       ...review,
@@ -78,7 +100,7 @@ describe('DelegationStore', () => {
       source: { kind: 'self' },
       model: 'one/site:model[1m]',
     }))
-    const input = { templates, maxConcurrent: 1, timeoutMinutes: 1 }
+    const input = { codexDispatch: 'all', templates, maxConcurrent: 1, timeoutMinutes: 1 }
     expect(store.set(input)).toEqual(input)
     expect(new DelegationStore(directory).get()).toEqual(input)
   })
@@ -121,17 +143,45 @@ describe('DelegationStore', () => {
     expect(new DelegationStore(directory).get()).toEqual(settings)
   })
 
-  it('写入失败不发布新值；读到坏 JSON 或无效设置时不启用任何模板，不覆盖原文件', () => {
+  it('写入失败不发布新值', () => {
     store.set(settings)
     mkdirSync(join(directory, 'delegation.json.tmp'))
     expect(() => store.set(DEFAULT_DELEGATION_SETTINGS)).toThrow()
     expect(store.get()).toEqual(settings)
-    const file = join(directory, 'delegation.json')
-    for (const text of ['{bad', JSON.stringify({ ...settings, templates: [review, null] })]) {
+  })
+
+  it.each(['{bad', JSON.stringify({ ...settings, templates: [review, null] })])(
+    '坏 JSON 和无效设置均须修好再读，不能静默覆盖 %#',
+    text => {
+      const file = join(directory, 'delegation.json')
       writeFileSync(file, text)
-      expect(new DelegationStore(directory).get()).toEqual(DEFAULT_DELEGATION_SETTINGS)
-      expect(readFileSync(file, 'utf8')).toBe(text)
-    }
+      const invalid = new DelegationStore(directory)
+      expect(invalid.snapshot()).toEqual(DEFAULT_DELEGATION_SETTINGS)
+      expect(invalid.canDispatch).toBe(false)
+      expect(() => invalid.get()).toThrow(/修复.*重试/)
+      expect(() => invalid.set(DEFAULT_DELEGATION_SETTINGS)).toThrow(/修复.*重试/)
+      expect(readFileSync(file)).toEqual(Buffer.from(text))
+      writeFileSync(file, JSON.stringify(settings))
+      expect(invalid.canDispatch).toBe(false)
+      expect(invalid.get()).toEqual(settings)
+      expect(invalid.canDispatch).toBe(true)
+      expect(invalid.snapshot()).toEqual(settings)
+      expect(invalid.set(DEFAULT_DELEGATION_SETTINGS)).toEqual(DEFAULT_DELEGATION_SETTINGS)
+    },
+  )
+
+  it('正常读取后磁盘文件损坏，保存前复核并保留原始字节', () => {
+    store.set(settings)
+    expect(store.get()).toEqual(settings)
+    const file = join(directory, 'delegation.json')
+    const damaged = Buffer.from('{broken')
+    writeFileSync(file, damaged)
+    expect(() => store.set(DEFAULT_DELEGATION_SETTINGS)).toThrow(/修复.*重试/)
+    expect(readFileSync(file)).toEqual(damaged)
+    expect(store.canDispatch).toBe(false)
+    expect(store.snapshot()).toEqual(DEFAULT_DELEGATION_SETTINGS)
+    writeFileSync(file, JSON.stringify(settings))
+    expect(store.get()).toEqual(settings)
   })
 })
 

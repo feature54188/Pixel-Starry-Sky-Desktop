@@ -28,6 +28,7 @@ import { HANDOFF_TAG } from '../src/handoff'
 import { splitIdeContext } from '../src/native/prompt'
 import { QUICK_CLOSE_MS } from '../src/adapter'
 import { NATIVE_TEXT } from '../src/native/text'
+import { continuationId } from '../src/codex/overflow-recovery'
 
 // codexThreadExists 先查创建日的目录；findCodexRollouts（全扫）只在那里没找到时才该被调用
 vi.mock('../src/codex/runs', async importActual => {
@@ -887,6 +888,23 @@ describe('readCodexThread', () => {
       await expect(readCodexThread(failing(other), proj, tid(1)), other).rejects.toThrow(other)
       await expect(newerCodexTurns(failing(other), proj, tid(1), 'a'), other).rejects.toThrow(other)
     }
+  })
+
+  it('自动压缩续轮按专用 clientId 并入原轮，增量同步不重复导入，手写的继续保留', async () => {
+    const turns = [
+      turn('original', [user('u', '听音频', 'original-user')]),
+      turn('compact', [{ type: 'contextCompaction', id: 'c' }]),
+      turn('internal', [user('uc', '继续', continuationId()), agent('a', '完成')]),
+      turn('real', [user('ur', '继续')]),
+    ]
+    const rpc = new FakeRpc().add(thread(tid(1)), turns)
+    const read = (await readCodexThread(rpc, proj, tid(1)))!
+    expect(users(read.items)).toEqual(['original', 'real'])
+    expect(read.turns).toBe(2)
+    expect(read.items).toContainEqual(expect.objectContaining({ kind: 'assistant', text: '完成' }))
+    const newer = (await newerCodexTurns(rpc, proj, tid(1), 'original-user'))!
+    expect(users(newer.items)).toEqual(['real'])
+    expect(newer.items).toHaveLength(1)
   })
 
   it('没有用户消息的 turn 并进前一轮，不计数', async () => {

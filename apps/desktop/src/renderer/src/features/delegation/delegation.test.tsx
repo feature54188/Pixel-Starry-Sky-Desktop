@@ -1,7 +1,8 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { DelegationSettings } from '@/features/settings/DelegationSettings'
+import { DelegationSettings, DelegationSettingsBody } from '@/features/settings/DelegationSettings'
 import { I18nProvider } from '@/i18n/I18nProvider'
+import * as ui from '@/ui'
 import { delegationMessages } from '../../../../shared/i18n/delegationMessages'
 import {
   DEFAULT_DELEGATION_SETTINGS,
@@ -14,7 +15,9 @@ import {
 import { canStop, choicesFor, isParentEngine, parentTasks, sourceKey, validLimits } from './delegation'
 import { DelegationTasks, TaskRow } from './DelegationTasks'
 import { TemplateCapabilities } from './TemplateCapabilities'
-import { createDelegationFeed } from './useDelegation'
+import * as delegationHooks from './useDelegation'
+
+const { createDelegationFeed } = delegationHooks
 
 const options: DelegationOption[] = [
   { engine: 'codex', source: { kind: 'self' }, label: 'Official', model: 'shared' },
@@ -161,6 +164,118 @@ describe('延迟 IPC 与并发刷新', () => {
     expect(bridge.catalog).toHaveBeenCalledOnce()
     closeCatalog()
     close()
+  })
+})
+
+describe('Codex 调度接管范围', () => {
+  afterEach(() => vi.restoreAllMocks())
+
+  const legacy: Settings = { templates: [], maxConcurrent: 5, timeoutMinutes: 47 }
+  const template = { ...options[0], id: 'review', name: 'Review', description: 'Review changes', enabled: true }
+
+  function renderSettings(settings: Settings, failed = false) {
+    const { bridge } = delayedBridge()
+    bridge.get.mockResolvedValue(settings)
+    bridge.set.mockImplementation(async next => next)
+    const publish = vi.fn()
+    const feed = createDelegationFeed(bridge, host => host.get(), publish)
+    const state = { loading: false, failed: false, refresh: feed.refresh, write: feed.write }
+    vi.spyOn(delegationHooks, 'useDelegationData')
+      .mockReturnValueOnce({ ...state, value: settings, failed })
+      .mockReturnValueOnce({ ...state, value: options })
+    const select = vi.spyOn(ui, 'Select')
+    const html = renderToStaticMarkup(
+      <I18nProvider>
+        <DelegationSettingsBody bridge={bridge} />
+      </I18nProvider>,
+    )
+    return { html, bridge, dispatch: select.mock.lastCall![0], feed, publish }
+  }
+
+  it('首次读取失败只提示核对文件和重试，不显示默认设置或写入', () => {
+    const { bridge } = delayedBridge()
+    vi.spyOn(delegationHooks, 'useDelegationData').mockReturnValue({
+      failed: true,
+      loading: false,
+      refresh: vi.fn(),
+      write: vi.fn(),
+    })
+    const html = renderToStaticMarkup(
+      <I18nProvider>
+        <DelegationSettingsBody bridge={bridge} />
+      </I18nProvider>,
+    )
+    expect(html).toContain('无法加载调度设置。请检查 delegation.json 后重试。')
+    expect(html).toContain('>重试</button>')
+    expect(html).not.toContain('role="combobox"')
+    expect(bridge.set).not.toHaveBeenCalled()
+  })
+
+  it.each([true, false])('保存拒绝后重读设置，按读取结果区分错误（读取失败 %s），不重放写入', async failed => {
+    const { bridge, dispatch, feed, publish } = renderSettings(legacy)
+    const close = feed.connect()
+    await Promise.resolve()
+    bridge.set.mockRejectedValueOnce(new Error('write'))
+    if (failed) bridge.get.mockRejectedValueOnce(new Error('read'))
+    await dispatch.onChange('all')
+    expect(bridge.get).toHaveBeenCalledTimes(2)
+    expect(publish).toHaveBeenLastCalledWith({ value: legacy, failed, loading: false })
+    const repaired = { ...legacy, timeoutMinutes: 60 }
+    bridge.get.mockResolvedValueOnce(repaired)
+    await feed.refresh()
+    expect(publish).toHaveBeenLastCalledWith({ value: repaired, failed: false, loading: false })
+    expect(bridge.set).toHaveBeenCalledExactlyOnceWith({ ...legacy, codexDispatch: 'all' })
+    close()
+  })
+
+  it('旧配置默认接管平台和自定义接口，临时模板不计入已保存模板', () => {
+    const { html, bridge, dispatch } = renderSettings(legacy)
+    expect(html).toContain('aria-label="Codex 调度接管范围"')
+    expect(html).toContain('>平台和自定义接口<')
+    expect(html).toContain('下一轮生效')
+    expect(html).toContain('独立会话中运行并返回文本结果')
+    expect(html).toContain('可能产生额外用量')
+    expect(html).toContain('临时模板沿用主会话的来源和模型')
+    expect(html).toContain('暂无已保存的模板')
+    expect(dispatch.value).toBe('gateway')
+    expect(dispatch.options.map(option => option.value)).toEqual(['gateway', 'all', 'off'])
+    expect(bridge.set).not.toHaveBeenCalled()
+  })
+
+  it.each(['all', 'off', 'gateway'] as const)('切换到 %s 只更新接管范围，保留模板和运行限制', async mode => {
+    const settings: Settings = {
+      ...legacy,
+      templates: [template],
+      codexDispatch: mode === 'gateway' ? 'off' : 'gateway',
+    }
+    const { bridge, dispatch } = renderSettings(settings)
+    await dispatch.onChange(mode)
+    expect(bridge.set).toHaveBeenCalledExactlyOnceWith({ ...settings, codexDispatch: mode })
+  })
+
+  it('已保存模板只使用已启用且可用的组合，全部停用时不显示临时模板', () => {
+    const { html } = renderSettings({ ...legacy, templates: [template] })
+    expect(html).toContain('仅使用已启用且可用的模板')
+    expect(html).not.toContain('临时模板')
+    const disabled = renderSettings({ ...legacy, codexDispatch: 'all', templates: [{ ...template, enabled: false }] })
+    expect(disabled.html).toContain('>所有 Codex 来源<')
+    expect(disabled.html).toContain('暂停派发')
+    expect(disabled.html).toContain('不会自动切换来源或恢复原生调度')
+    expect(disabled.html).not.toContain('临时模板')
+  })
+
+  it('英文模式不接管时保留原生调度和已有 MCP，读取失败时禁止保存', async () => {
+    vi.stubGlobal('localStorage', { getItem: () => 'en-US' })
+    const { html, bridge, dispatch } = renderSettings({ ...legacy, codexDispatch: 'off' }, true)
+    expect(html).toContain('>Keep native delegation<')
+    expect(html).toContain('Existing MCP delegation tools are unaffected')
+    expect(html).not.toContain('temporary template')
+    expect(html).toContain('Check delegation.json and try again.')
+    expect(html).toContain('>Retry</button>')
+    expect(html).not.toContain('Could not save')
+    expect(dispatch.disabled).toBe(true)
+    await dispatch.onChange('all')
+    expect(bridge.set).not.toHaveBeenCalled()
   })
 })
 

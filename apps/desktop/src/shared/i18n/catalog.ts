@@ -4318,8 +4318,8 @@ export const catalog = {
     en: 'Maximum automatic retries for temporary model request errors. 0 disables retries. Changes apply from the next turn.',
   },
   'settings.models.RequestRetrySettings.appliesToClaudeCode': {
-    zh: 'Claude Code 按一整轮共用这些次数；Codex 和 Pixel 按每个请求计算。不会自动重新执行整轮任务或工具操作。',
-    en: 'Claude Code shares these retries across a whole turn; Codex and the PixelSky engine count them per request. Entire tasks and tool actions are never replayed automatically.',
+    zh: 'Claude Code 按轮计算重试次数，Codex 和 Pixel 按请求计算。Codex 普通任务的上下文或请求过大时，默认每轮尝试自动压缩一次（可能计费，设为 0 关闭）。成功后客户端只发「继续」，不重放原任务、附件或工具调用。',
+    en: 'Claude Code counts retries per turn, Codex and Pixel per request. By default, Codex tries auto-compaction once per regular turn if the context or request is too large (may incur charges, off at 0). On success, the app sends only “Continue” without replaying the task, attachments, or tool calls.',
   },
   'settings.models.RequestRetrySettings.requestRetryMode': {
     zh: '请求重试模式',

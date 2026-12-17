@@ -9,8 +9,17 @@ import {
   type DelegationTemplate,
 } from '../../shared/types/delegation'
 import { listDelegationAttachments } from '../core/delegation/attachments'
+import {
+  delegationParent,
+  dispatchTemplateId as templatePattern,
+  effectiveSettings,
+  managedRoute,
+  managesCodex,
+} from '../core/delegation/policy'
 import { DelegationDispatchError, type DelegationService } from '../core/delegation/service'
 import { READ_ONLY, localMcpHttp, toolText, type LocalMcpEntry, type ToolArgs } from './local-mcp'
+
+export { delegationParent }
 
 export const DELEGATION_SERVER_NAME = 'pixelsky_delegation'
 
@@ -18,11 +27,13 @@ interface DelegationContext {
   host: EngineHost
   service: DelegationService
   settings: () => DelegationSettings
-  available: () => Promise<DelegationTemplate[]>
-  channelAllowed?: (parentId: string) => boolean
+  available: (parentId: string) => Promise<DelegationTemplate[]>
+  channelAllowed?: (parentId: string) => boolean | undefined
+  canDispatch?: () => boolean
 }
 
 export interface DelegationServer {
+  managesCodex?(record: SessionRecord): boolean
   entry(record: SessionRecord): Promise<LocalMcpEntry | null>
   close(): void
 }
@@ -31,7 +42,6 @@ const MAX_WAIT = 30_000
 const DISPATCH_HELP =
   '派发失败。请调用 list_subagent_templates 查看可用模板，明确传入 templateId；也可调用 list_subagents 检查并发和任务状态。'
 const prompt = { type: 'string', minLength: 1, maxLength: 16_000, description: '交给子会话的具体任务和必要上下文' }
-const templatePattern = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/
 const taskPattern = /^[A-Za-z0-9_-]{1,128}$/
 const templateId = { type: 'string', pattern: templatePattern.source, description: '模板 id，省略时自动匹配' }
 const taskId = { type: 'string', pattern: taskPattern.source, description: '当前会话派发的任务 id' }
@@ -66,7 +76,13 @@ const TOOLS = [
   ),
   tool('list_subagents', '列出当前会话派发的任务及结果摘要。', {}, [], true),
   tool('read_subagent', '读取一个子任务的状态和结果。', { taskId }, ['taskId'], true),
-  tool('wait_subagent', '等待子任务，最多 30 秒，超时返回当前状态。', { taskId, timeoutMs }, ['taskId'], true),
+  tool(
+    'wait_subagent',
+    '最多等待 30 秒。queued、running 仍需继续等待，waiting 需处理审批，completed 后读取结果。',
+    { taskId, timeoutMs },
+    ['taskId'],
+    true,
+  ),
   tool(
     'send_subagent',
     '按原模板和来源给已有子会话追加任务。',
@@ -117,37 +133,47 @@ function validate(name: string, args: ToolArgs): void {
     throw new ToolError('timeoutMs 必须是正整数')
 }
 
-export function delegationParent(record: SessionRecord): boolean {
-  return (
-    resolveModelCapabilities(record).delegationParent &&
-    !!record.id &&
-    !record.id.includes('~') &&
-    !record.projectId.includes('~') &&
-    record.archivedAt == null &&
-    record.delegationParentId == null &&
-    (!record.nextEngine ||
-      resolveModelCapabilities({ engine: record.nextEngine, model: record.model }).delegationParent) &&
-    !record.branch?.copyRemoved
-  )
-}
-
 function parent(ctx: DelegationContext, parentId: string, dispatch = false): SessionRecord {
   const record = ctx.host.record(parentId)
-  if (!record || record.id !== parentId || !delegationParent(record) || ctx.channelAllowed?.(parentId) === false)
+  if (
+    !record ||
+    record.id !== parentId ||
+    !delegationParent(record) ||
+    (ctx.channelAllowed && ctx.channelAllowed(parentId) !== true)
+  )
     throw new ToolError('当前会话不能使用子任务')
   if (dispatch && record.permissionMode === 'plan') throw new ToolError('只规划时不能派发子任务')
   return record
 }
 
-async function templates(ctx: DelegationContext): Promise<DelegationTemplate[]> {
-  if (!ctx.settings().templates.some(template => template.enabled)) return []
-  const available = await ctx.available()
-  const current = ctx.settings().templates
+function candidates(ctx: DelegationContext, parentId: string) {
+  const record = parent(ctx, parentId)
+  const settings = ctx.settings()
+  return {
+    route: managedRoute(settings, record),
+    enabled:
+      ctx.canDispatch?.() === false
+        ? []
+        : effectiveSettings(settings, record).templates.filter(template => template.enabled),
+  }
+}
+
+function stillEnabled(templates: DelegationTemplate[], option: DelegationTemplate): boolean {
+  return templates.some(template => option.id === template.id && sameTarget(option, template))
+}
+
+async function templates(ctx: DelegationContext, parentId: string): Promise<DelegationTemplate[]> {
+  const initial = candidates(ctx, parentId)
+  if (!initial.enabled.length) return []
+  const available = await ctx.available(parentId)
+  const current = candidates(ctx, parentId)
+  if (initial.route !== current.route) return []
   return available.filter(
     option =>
       option.enabled &&
       resolveModelCapabilities(option).delegationTarget &&
-      current.some(template => template.enabled && option.id === template.id && sameTarget(option, template)),
+      stillEnabled(initial.enabled, option) &&
+      stillEnabled(current.enabled, option),
   )
 }
 
@@ -188,7 +214,7 @@ async function call(ctx: DelegationContext, parentId: string, name: string, args
   parent(ctx, parentId, dispatch)
   const { service } = ctx
   if (name === 'list_subagent_templates') {
-    const available = await templates(ctx)
+    const available = await templates(ctx, parentId)
     const { clean } = output(ctx, parentId)
     return available.map(template => {
       const { imageInput, audioInput } = resolveModelCapabilities(template)
@@ -203,10 +229,13 @@ async function call(ctx: DelegationContext, parentId: string, name: string, args
     })
   }
   if (name === 'list_subagent_attachments') {
-    if (!ctx.settings().templates.some(template => template.enabled)) return []
+    const initial = candidates(ctx, parentId)
+    const allowed = initial.route ? await templates(ctx, parentId) : initial.enabled
+    if (!allowed.length) return []
     const attachments = await listDelegationAttachments(ctx.host, parentId)
+    const current = candidates(ctx, parentId)
+    if (initial.route !== current.route || !allowed.some(template => stillEnabled(current.enabled, template))) return []
     const { clean } = output(ctx, parentId)
-    if (!ctx.settings().templates.some(template => template.enabled)) return []
     return attachments.map(({ id, kind, name, bytes }) => ({
       id,
       kind,
@@ -228,7 +257,7 @@ async function call(ctx: DelegationContext, parentId: string, name: string, args
   if (dispatch) {
     const requested = current?.templateId ?? (args.templateId as string | undefined)
     const ids = args.attachmentIds as string[] | undefined
-    if (!ctx.settings().templates.some(template => template.enabled && (!requested || template.id === requested)))
+    if (!candidates(ctx, parentId).enabled.some(template => !requested || template.id === requested))
       throw new ToolError(DISPATCH_HELP)
     result = current
       ? await service.send(parentId, id, args.prompt as string, ids)
@@ -271,15 +300,19 @@ function mcpServer(ctx: DelegationContext, parentId: string): Server {
   return server
 }
 
-export function delegationServer(ctx: DelegationContext): DelegationServer {
+// 频道未就绪时保留接管意图，入口仍须明确获准。只有已知隔离或受限的频道排除接管。
+export function codexManager(ctx: Pick<DelegationContext, 'settings' | 'channelAllowed'>) {
+  return (record: SessionRecord) => managesCodex(ctx.settings(), record) && ctx.channelAllowed?.(record.id) !== false
+}
+
+export function delegationServer(ctx: DelegationContext): Required<DelegationServer> {
   const http = localMcpHttp(parentId => mcpServer(ctx, parentId))
   return {
+    managesCodex: codexManager(ctx),
     async entry(record) {
       try {
-        if (!delegationParent(record)) return null
-        if (!ctx.settings().templates.some(template => template.enabled) && !ctx.service.list(record.id).length)
-          return null
-        parent(ctx, record.id)
+        if (!delegationParent(record) || ctx.service.disabled) return null
+        if (!candidates(ctx, record.id).enabled.length && !ctx.service.list(record.id).length) return null
         return await http.entry(record.id)
       } catch (error) {
         if (!(error instanceof ToolError)) logger('delegation').warn('子任务工具暂不可用')

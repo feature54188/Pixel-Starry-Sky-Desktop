@@ -334,10 +334,12 @@ export class HostEvents {
         const done = rt.snapshot.record
         const engine = rt.execution?.engine ?? done.engine
         const entry = done.engineSessions?.[engine]
-        // 连续被自动审核拦下的一轮引擎收到了（同下面队列的处理），游标照常前进
+        // 连续被审核拦下、Codex 已确认原输入并接管压缩恢复：即使执行失败也已送达。
+        // 游标和队列必须一起结算，否则下一条消息会把原任务连同图片再次注入。
+        const turn = rt.turn
+        const received = event.error === AUTO_REVIEW_TEXT.tooMany || (engine === 'codex' && turn?.overflowRecovery)
         const held =
-          rt.holdCursor === event.turnId ||
-          (event.outcome === 'failed' && event.error !== AUTO_REVIEW_TEXT.tooMany && !!done.engineSessions)
+          rt.holdCursor === event.turnId || (event.outcome === 'failed' && !received && !!done.engineSessions)
         rt.holdCursor = undefined
         const reply = lastTurnReply(rt.snapshot.items)
         this.patchRecord(id, {
@@ -357,7 +359,6 @@ export class HostEvents {
         })
         // 对话检查点记在哪条消息上（下面可能把队列项删掉，先取）：「继续」那一轮接着原消息，
         // 队列项的 messageUuid 就是原消息 id（重试过的是重试那条，不是第一次发的）
-        const turn = rt.turn
         const checkpointId = turn
           ? turn.resume
             ? (rt.snapshot.queue.find(q => q.id === turn.queueId)?.messageUuid ?? turn.queueId)
@@ -367,7 +368,6 @@ export class HostEvents {
         let reconnecting = false
         if (rt.activeId) {
           const item = rt.snapshot.queue.find(q => q.id === rt.activeId)
-          // 连续被自动审核拦下：消息模型收到了也做了，不留成「发送失败」（否则接着发消息时原消息被标成未送达）
           if (item && event.outcome === 'failed' && engine === 'dot') {
             // Dot 的远端任务不会因本地观察失败而停止，不能自动重发消息或发送「继续」。
             m.queue.changeQueue(id, item.id, {
@@ -375,7 +375,7 @@ export class HostEvents {
               error: event.error ?? 'Dot request failed',
               reconnect: undefined,
             })
-          } else if (item && event.outcome === 'failed' && event.error !== AUTO_REVIEW_TEXT.tooMany) {
+          } else if (item && event.outcome === 'failed' && !received) {
             // 额度用完、开了自动换账号：换到下一个账号，这条马上重新派发（下一条消息前按新账号换进程）
             const switched = rt.turn?.usageLimited ? m.accounts.autoSwitch(id, item.id) : null
             // 没换成账号（订阅账号都用完了）、开了「订阅额度都用完时改用平台」：这条先在队首等着，挑好平台线路再重发

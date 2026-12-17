@@ -227,6 +227,44 @@ export const codexMessages = {
   // Codex 重连状态条的原因（session.ts codexRetryState）
   'codex.retryConnectionLost': { zh: '连接断开', en: 'Connection lost' },
   'codex.retryWaitingForNetwork': { zh: '等待网络恢复', en: 'waiting for network' },
+  'codex.overflowNotice': {
+    zh: '上下文或请求过大，正在自动压缩。压缩成功后将继续当前任务。',
+    en: 'The context or request is too large. Codex is compacting the context automatically and will resume the task if successful.',
+  },
+  'codex.compactionUnconfirmed': {
+    zh: '无法确认 Codex 是否已完成上下文压缩',
+    en: 'Codex context compaction was not confirmed',
+  },
+  'codex.compactionTimedOut': {
+    zh: 'Codex 上下文压缩超时',
+    en: 'Codex context compaction timed out',
+  },
+  'codex.continuationTurnMismatch': {
+    zh: 'Codex 继续任务时返回的轮次与预期不符',
+    en: 'Codex continuation turn mismatch',
+  },
+  'codex.compactionStartNoResponse': {
+    zh: 'Codex 未响应启动上下文压缩的请求',
+    en: 'Codex did not respond: thread/compact/start',
+  },
+  'codex.turnStartNoResponse': {
+    zh: 'Codex 未响应本轮启动请求',
+    en: 'Codex did not respond: turn/start',
+  },
+  // describeError 会带上 Error 前缀，中文也保留前缀，切回英文时才能还原原文。
+  'codex.continuationTurnMismatchError': {
+    zh: '错误：Codex 继续任务时返回的轮次与预期不符',
+    en: 'Error Codex continuation turn mismatch',
+  },
+  'codex.compactionStartNoResponseError': {
+    zh: '错误：Codex 未响应启动上下文压缩的请求',
+    en: 'Error Codex did not respond: thread/compact/start',
+  },
+  'codex.turnStartNoResponseError': {
+    zh: '错误：Codex 未响应本轮启动请求',
+    en: 'Error Codex did not respond: turn/start',
+  },
+  'codex.turnFailed': { zh: 'Codex 本轮执行失败', en: 'Codex turn failed' },
   // 重置卡（docs/ui/codex-reset-card.md）
   'resetCard.title': { zh: '重置卡 {n} 张', en: '{n} reset credits' },
   'resetCard.hint': { zh: '用一张会把当前用量清零', en: 'Using one clears your current usage' },

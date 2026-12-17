@@ -24,6 +24,7 @@ export type DelegationTemplate = DelegationTarget & {
 }
 
 export interface DelegationSettings {
+  codexDispatch?: 'gateway' | 'all' | 'off'
   templates: DelegationTemplate[]
   maxConcurrent: number
   timeoutMinutes: number
@@ -57,6 +58,7 @@ export interface DelegationBridge {
 }
 
 export const DEFAULT_DELEGATION_SETTINGS: DelegationSettings = {
+  codexDispatch: 'gateway',
   templates: [],
   maxConcurrent: 2,
   timeoutMinutes: 30,

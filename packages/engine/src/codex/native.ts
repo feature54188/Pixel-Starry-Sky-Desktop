@@ -28,6 +28,7 @@ import { array, object, string, type Message } from './process'
 import type { CodexRpc } from './reader'
 import { findCodexRollouts, threadTime } from './runs'
 import { CodexTranslator } from './translate'
+import { internalContinuation } from './overflow-recovery'
 
 /** 列表里最多给这么多个（按最后活动时间从新到旧） */
 export const LIST_LIMIT = 200
@@ -330,7 +331,7 @@ export async function codexThreadDetail(
     for (const turn of turns) {
       const users = array(turn.items)
         .map(object)
-        .filter(item => item.type === 'userMessage')
+        .filter(item => item.type === 'userMessage' && !internalContinuation(item))
       const text = users.length ? promptLine(userInput(users[users.length - 1]).text) : null
       if (text) {
         last = text
@@ -520,7 +521,7 @@ export async function codexTurnIndex(
     for (const turn of array(reply.data).map(object)) {
       const users = array(turn.items)
         .map(object)
-        .filter(item => item.type === 'userMessage')
+        .filter(item => item.type === 'userMessage' && !internalContinuation(item))
       refs.push({
         id: string(turn.id),
         status: string(turn.status),
@@ -653,6 +654,10 @@ export function codexItems(turns: readonly CodexTurn[], opts: CodexItemsOptions 
     for (const raw of array(turn.items).map(object)) {
       const type = string(raw.type)
       if (type === 'userMessage') {
+        if (internalContinuation(raw)) {
+          users++
+          continue
+        }
         const { text, images } = userInput(raw)
         const parts = splitPrompt(text)
         const ide = splitIdeContext(parts.text)

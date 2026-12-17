@@ -7,7 +7,7 @@ import { TemplateCapabilities } from '@/features/delegation/TemplateCapabilities
 import { LimitsEditor, TemplateEditor } from '@/features/delegation/TemplateEditor'
 import { delegationBridge, useDelegationData, useDelegationText } from '@/features/delegation/useDelegation'
 import { tr } from '@/i18n/core'
-import { Button, cn, EngineIcon, IconButton, Switch } from '@/ui'
+import { Button, cn, EngineIcon, IconButton, Select, Switch } from '@/ui'
 import { ConfirmDialog } from '@/ui/ConfirmDialog'
 import {
   sameTarget,
@@ -45,15 +45,15 @@ export function DelegationSettings() {
           <ChevronDown size={15} className={cn('ml-auto shrink-0 text-fg-muted', open && 'rotate-180')} />
         </button>
       </h4>
-      {open && <SettingsBody bridge={bridge} />}
+      {open && <DelegationSettingsBody bridge={bridge} />}
     </section>
   )
 }
 
-function SettingsBody({ bridge }: { bridge: DelegationBridge }) {
+export function DelegationSettingsBody({ bridge }: { bridge: DelegationBridge }) {
   const text = useDelegationText()
   const capability = useCapabilityText()
-  const { value: settings, failed, refresh, write } = useDelegationData(bridge, readSettings)
+  const { value: settings, failed, loading, refresh, write } = useDelegationData(bridge, readSettings)
   const models = useDelegationData(bridge, readCatalog, false)
   const catalog = models.failed ? undefined : models.value
   const [dialog, setDialog] = useState<Dialog | null>(null)
@@ -63,21 +63,35 @@ function SettingsBody({ bridge }: { bridge: DelegationBridge }) {
     setSaveFailed(false)
     setDialog(next)
   }
-  const retry = (
-    <Button variant="ghost" icon={RefreshCw} className="h-7 text-meta" onClick={refresh}>
-      {tr('channels.task.retry')}
+  const retry = {
+    label: tr('channels.task.retry'),
+    onClick: () => {
+      setSaveFailed(false)
+      void refresh()
+    },
+  }
+  const retryButton = (
+    <Button variant="ghost" icon={RefreshCw} className="h-7 text-meta" disabled={loading} onClick={retry.onClick}>
+      {retry.label}
     </Button>
   )
   if (!settings) {
     return (
       <div role="status" className="flex items-center gap-2 px-4 pb-3 text-meta text-fg-muted">
         {failed ? text('loadFailed') : tr('session.live.SessionStrips.loading')}
-        {failed && retry}
+        {failed && retryButton}
       </div>
     )
   }
 
-  const { templates, maxConcurrent, timeoutMinutes } = settings
+  const { codexDispatch = 'gateway', templates, maxConcurrent, timeoutMinutes } = settings
+  const allDisabled = templates.length > 0 && !templates.some(template => template.enabled)
+  const dispatchHint =
+    codexDispatch === 'off'
+      ? text('keepNative')
+      : allDisabled
+        ? text('allDisabled')
+        : `${text('managed')} ${text(templates.length ? 'savedTemplates' : 'temporaryTemplate')}`
   const full = templates.length >= MAX_TEMPLATES
   const save = async (patch: Partial<Settings>) => {
     if (busy || failed) return
@@ -87,6 +101,7 @@ function SettingsBody({ bridge }: { bridge: DelegationBridge }) {
       await write(() => bridge.set({ ...settings, ...patch }))
       setDialog(null)
     } catch {
+      await refresh()
       setSaveFailed(true)
     } finally {
       setBusy(false)
@@ -101,8 +116,11 @@ function SettingsBody({ bridge }: { bridge: DelegationBridge }) {
       ? text('full')
       : null
   const controls = {
-    busy,
+    busy: busy || (failed && loading),
     error: failed ? text('loadFailed') : saveFailed ? text('saveFailed') : null,
+    // 两个编辑器都会转交给 ConfirmDialog，重试时保留当前表单和草稿。
+    hideConfirm: failed,
+    extra: failed ? retry : undefined,
     onCancel: () => show(null),
   }
   return (
@@ -110,6 +128,30 @@ function SettingsBody({ bridge }: { bridge: DelegationBridge }) {
       <p className="leading-relaxed">{text('intro')}</p>
       <p className="mt-1 leading-relaxed text-fg-muted">{capability('scope')}</p>
       <p className="mt-1 leading-relaxed text-fg-muted">{capability('approval')}</p>
+      <div className="mt-3 rounded-lg bg-subtle px-3 py-2.5">
+        <div className="flex flex-col gap-1.5 @md:flex-row @md:items-center @md:justify-between">
+          <div className="flex flex-wrap items-baseline gap-x-2">
+            <span className="text-ui font-medium text-fg">{text('dispatchScope')}</span>
+            <span className="text-label text-fg-muted">{text('nextTurn')}</span>
+          </div>
+          <Select<NonNullable<Settings['codexDispatch']>>
+            label={text('dispatchScope')}
+            className="w-full @md:w-56 @md:shrink-0"
+            fitContent
+            value={codexDispatch}
+            options={[
+              { value: 'gateway', label: text('dispatchGateway') },
+              { value: 'all', label: text('dispatchAll') },
+              { value: 'off', label: text('dispatchOff') },
+            ]}
+            disabled={busy || failed}
+            onChange={codexDispatch => save({ codexDispatch })}
+          />
+        </div>
+        <p className="mt-1.5 leading-relaxed text-fg-muted" aria-live="polite">
+          {dispatchHint}
+        </p>
+      </div>
       <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
         <Button
           variant="subtle"
@@ -139,7 +181,7 @@ function SettingsBody({ bridge }: { bridge: DelegationBridge }) {
           </Button>
         </div>
       </div>
-      {(failed || models.loading || !catalog?.length) && (
+      {(failed ? !dialog : models.loading || !catalog?.length) && (
         <div role="status" className="mt-2 flex items-center gap-2 text-fg-muted">
           {failed
             ? text('loadFailed')
@@ -148,10 +190,10 @@ function SettingsBody({ bridge }: { bridge: DelegationBridge }) {
               : !catalog
                 ? text('catalogFailed')
                 : text('noModels')}
-          {failed && retry}
+          {failed && retryButton}
         </div>
       )}
-      {saveFailed && !dialog && (
+      {saveFailed && !failed && !dialog && (
         <p role="alert" className="mt-2 text-danger">
           {text('saveFailed')}
         </p>

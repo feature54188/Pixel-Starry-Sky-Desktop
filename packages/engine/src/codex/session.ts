@@ -7,6 +7,7 @@ import {
   type DispatchRequest,
 } from './agnes-dispatch'
 import { agnesEffort } from './agnes-effort'
+import { delegationContext } from './managed-delegation'
 import {
   ADVISOR_FAILURE_TEXT,
   advisorCandidates,
@@ -84,6 +85,14 @@ import { CODEX_WINDOW_ENV, catalogArgs, codexConfigArg, codexContextConfig } fro
 import { pixelAutoWindow } from '../pixel/context-window'
 import type { CatalogExtras } from './model-catalog'
 import { codexGoal, goalUnsupported, sameGoal } from './goal'
+import {
+  contextOverflow,
+  continuationId,
+  overflowNotice,
+  overflowTimeout,
+  restrictPermission,
+  type OverflowRecovery,
+} from './overflow-recovery'
 import { queueSettings } from '../queue'
 import { reviewOrAsk } from '../approval-review'
 
@@ -176,6 +185,7 @@ export function reservedCodexArg(args: readonly string[]): string | null {
   return null
 }
 const log = logger('engine.codex')
+const BILLABLE = ['input', 'cacheRead', 'cacheWrite', 'output'] as const
 
 /** 线程正被别的进程写着（Codex 的报错文字） */
 const ACTIVE_WRITER = /already has an active writer/i
@@ -495,9 +505,14 @@ export async function codexLaunchConfig(
     }
   }
   if (context.limit) config('model_auto_compact_token_limit', context.limit)
-  // 子智能体的默认模型 / 强度：Codex 0.166 的 agents.default_subagent_*（自带模型的角色如 explorer 不受影响）。
-  // 模型名来自自己登录的 Codex 目录，平台线路 / 自定义接口里不一定有，经网关的不带
-  if (!gatewayProvider && !options.subagentFollowAdvisor) {
+  if (ext?.codexDelegation) {
+    // 0.177.4：深度 0 阻止 V1 注册工具，V2 有独立开关。不能关 agents.enabled，
+    // 否则线程会记住 disabled，解除接管后仍无法派发。旧线程使用的版本也可能和当前模型不同。
+    config('agents.max_depth', 0)
+    config('features.multi_agent_v2.disable_native_tools', true)
+  } else if (!gatewayProvider && !options.subagentFollowAdvisor) {
+    // 子智能体的默认模型 / 强度：Codex 0.166 的 agents.default_subagent_*（自带模型的角色如 explorer 不受影响）。
+    // 模型名来自自己登录的 Codex 目录，平台线路 / 自定义接口里不一定有，经网关的不带
     if (options.subagentModel) config('agents.default_subagent_model', options.subagentModel)
     if (
       options.subagentEffort &&
@@ -519,10 +534,13 @@ export class CodexSession implements EngineSession {
   private dispatchNotice: string | null = null
   private dispatchAbort = new AbortController()
 
+  private nativeAdvisor() {
+    if (this.ctx.extensions?.codexDelegation) return null
+    return this.options.currentSubagentAdvisor ? this.options.currentSubagentAdvisor() : this.options.subagentAdvisor
+  }
+
   private async evaluateDispatch(input: DispatchRequest, signal: AbortSignal): Promise<DispatchDecision> {
-    const settings = this.options.currentSubagentAdvisor
-      ? this.options.currentSubagentAdvisor()
-      : this.options.subagentAdvisor
+    const settings = this.nativeAdvisor()
     const mode = this.dispatchMode
     const catalog = this.catalog?.models ?? []
     const ids = catalog.map(model => model.id)
@@ -577,9 +595,7 @@ export class CodexSession implements EngineSession {
       },
     )
     if (!estimate || combined.aborted) return { reason }
-    const current = this.options.currentSubagentAdvisor
-      ? this.options.currentSubagentAdvisor()
-      : this.options.subagentAdvisor
+    const current = this.nativeAdvisor()
     if (JSON.stringify(current) !== JSON.stringify(settings))
       return { reason: 'Agnes configuration changed during evaluation.' }
     const model = selectedAdvisorModel(estimate.difficulty, settings, ids, estimate.model)
@@ -606,6 +622,7 @@ export class CodexSession implements EngineSession {
   /** 当前进程启动时是不是走本机网关：额度的来源按它判断，不读当前记录（换通道要等下一条消息才换进程） */
   private procViaGateway = false
   private readonly launchModel: string | null
+  private readonly dispatchContext: ReturnType<typeof delegationContext>
   private audioModel: string | null = null
   private opening: Promise<void> | null = null
   private closed = false
@@ -625,8 +642,16 @@ export class CodexSession implements EngineSession {
     started: number
     model: string
     baseline: ReturnType<typeof tokenCounts>
+    /** 原生窗口占位把计费字段清零之前，本宿主轮已产生的分段用量。 */
+    beforeReset?: Record<(typeof BILLABLE)[number], number>
     usageSeen: boolean
     activity: boolean
+    /** 从开轮起跟踪用户的降权；不改变原生首轮已经选定的权限。 */
+    continuationPermission: SessionSettings['permissionMode']
+    stopping?: boolean
+    overflow?: OverflowRecovery
+    /** 同一批 stdout 中可能先收到终态，等发起请求的 Promise 确认后再换原生轮。 */
+    pendingStart?: { end?: Message }
     advisorAbort?: AbortController
     /** Codex 自己开的一轮（目标模式接着做），不是像素星空发的 */
     auto?: boolean
@@ -639,7 +664,7 @@ export class CodexSession implements EngineSession {
   private goalSupported: boolean | null = null
   private gen = new GenTimer()
   /** turn/start 发出去了还没回：这时到的 turn/started 是自己发起的，不当成 Codex 自己开的 */
-  private startInFlight = false
+  private startInFlight: symbol | null = null
   /** 跑着的这一轮里改了速度：下一轮才生效的值；没改或改回去了是 null */
   private speedNext: Speed | null = null
   /** 发消息时 Codex 自己开的一轮还在跑：这条消息接管它（这是那一轮的原生 id），run() 用 turn/steer 把消息送进去 */
@@ -705,7 +730,12 @@ export class CodexSession implements EngineSession {
     private readonly ctx: SessionContext,
     private readonly options: CodexLaunchOptions,
   ) {
-    this.settings = { ...ctx.record() }
+    const record = ctx.record()
+    this.settings = { ...record }
+    this.dispatchContext = delegationContext(
+      ctx.extensions?.codexDelegation,
+      !!(record.engineSessionId || record.pendingFork),
+    )
     this.launchModel = this.settings.model ?? options.defaultModel?.() ?? null
     this.mcpReporter = new McpReporter(
       e => ctx.emit(e),
@@ -771,9 +801,7 @@ export class CodexSession implements EngineSession {
     const launched = await codexLaunchConfig(record, this.env, this.ctx, this.options, askFlag)
     this.dispatchBridge?.close()
     this.dispatchBridge = undefined
-    const advisor = this.options.currentSubagentAdvisor
-      ? this.options.currentSubagentAdvisor()
-      : this.options.subagentAdvisor
+    const advisor = this.nativeAdvisor()
     this.dispatchMode = !launched.gatewayProvider ? advisor?.dispatchMode : undefined
     this.dispatchSetupError = null
     this.dispatchNotice = null
@@ -808,13 +836,18 @@ export class CodexSession implements EngineSession {
       record.cwd,
       environment,
       {
-        notification: (method, params) => this.notification(method, params),
-        request: (id, method, params) => this.request(id, method, params),
+        notification: (method, params) => {
+          if (this.proc === proc) this.notification(method, params)
+        },
+        request: (id, method, params) => {
+          if (this.proc === proc) this.request(id, method, params)
+        },
         exit: (_code, tail) => {
           localDispatch?.close()
           // 带开关启动时在 initialize 前退出：connect() 会不带开关重试，不在这里结束这一轮
           if (this.proc !== proc || (askFlag && this.startup === 'pending')) return
-          if (!this.closed && this.active) this.finish('failed', tail || 'Codex process exited')
+          if (this.active?.stopping) this.finish('interrupted', null)
+          else if (!this.closed && this.active) this.finish('failed', tail || 'Codex process exited')
           this.threadId = null
           this.setGoal(null, false)
           this.mcpStartup.clear()
@@ -846,14 +879,23 @@ export class CodexSession implements EngineSession {
         object(object(await proc.request('config/read', {}).catch(() => ({}))).config).approvals_reviewer,
       )
       this.ownReviewer = own === 'auto_review' || own === 'guardian_subagent' ? own : 'user'
+      let developerInstructions = record.extraDirs?.length ? extraDirsNote(record.extraDirs) : ''
+      if (developerInstructions && ext?.codexDelegation) {
+        // developerInstructions 覆盖配置值。单独读取项目层，失败时不能用空串顶掉原指令。
+        const { config } = await proc.request('config/read', { cwd: record.cwd })
+        if (!config || typeof config !== 'object' || Array.isArray(config))
+          throw new Error('Codex did not return the project configuration')
+        const original = object(config).developer_instructions
+        if (original != null && typeof original !== 'string') throw new Error('Invalid Codex developer_instructions')
+        developerInstructions = [original, developerInstructions].filter(Boolean).join('\n\n')
+      }
       const modelProvider = gatewayProvider ?? (string(environment.PIXELSKY_CODEX_PROVIDER) || undefined)
       const threadParams = {
         ...this.reviewer(),
         cwd: record.cwd,
         // 显式带上来源：resume / fork 不带时 Codex 沿用线程自己存的来源，平台会话接以前用别的来源开的线程会绕过网关
         ...(modelProvider ? { modelProvider } : {}),
-        // 附加文件夹：Codex 只靠可写目录不知道它们在哪，开线程时说一声
-        ...(record.extraDirs?.length ? { developerInstructions: extraDirsNote(record.extraDirs) } : {}),
+        ...(developerInstructions ? { developerInstructions } : {}),
         ...(record.model ? { model: record.model } : {}),
         // 线程记着上次的档位：接上旧线程就要盖掉，不然压缩、目标模式的自动轮次还按旧的走
         ...this.serviceTier(),
@@ -1081,8 +1123,8 @@ export class CodexSession implements EngineSession {
     if (id) this.options.ownThread?.(id, true)
   }
   /** 线程会记住审查人，所以每次都明说：切回别的模式时不会留在自动审核 */
-  private reviewer(): { approvalsReviewer: string } {
-    if (this.settings.permissionMode !== 'auto') return { approvalsReviewer: this.ownReviewer }
+  private reviewer(permission = this.settings.permissionMode): { approvalsReviewer: string } {
+    if (permission !== 'auto') return { approvalsReviewer: this.ownReviewer }
     return { approvalsReviewer: this.external() ? 'user' : 'auto_review' }
   }
   /** 审批交给像素星空的审核模型（而不是 Codex 自带的 auto_review） */
@@ -1238,6 +1280,7 @@ export class CodexSession implements EngineSession {
       baseline: { ...this.totals },
       usageSeen: false,
       activity: false,
+      continuationPermission: this.settings.permissionMode,
     }
     this.translator = new CodexTranslator(
       event => this.ctx.emit(event),
@@ -1355,33 +1398,8 @@ export class CodexSession implements EngineSession {
         // 注入期间已经停止（本地已结束）：不再开始压缩
         if (this.active !== active || this.closed) return
       }
-      this.compacting = true
-      this.ctx.emit({
-        type: 'context',
-        context: {
-          model: this.active.model,
-          used: this.last.total || null,
-          window: null,
-          input: null,
-          cacheRead: null,
-          cacheWrite: null,
-          output: null,
-          observedAt: Date.now(),
-          source: 'request',
-          stale: true,
-          compacting: true,
-          diagnostic: null,
-          diagnosticStale: true,
-        },
-      })
       this.flushResumeNotice()
-      try {
-        await this.proc!.request('thread/compact/start', { threadId: this.threadId })
-      } catch (error) {
-        // 没开始压缩：停止时记下的补发中断用不上了
-        this.stoppedCompaction = false
-        throw error
-      }
+      await this.startCompaction(active)
     } else {
       // 跨引擎接力：别的引擎期间的聊天先注入线程；注入不了就把交接材料加在消息前面
       carried()
@@ -1397,12 +1415,12 @@ export class CodexSession implements EngineSession {
       // 模型不能看图：host 以为带上的图片被丢掉了，告诉用户
       if (seed && !sees) this.droppedImages(injected ? seedImageCount(seed) : (seed.fallbackImages?.length ?? 0))
       if (!this.active || this.active !== active || this.closed) return
-      const currentAdvisor = () =>
-        this.options.currentSubagentAdvisor ? this.options.currentSubagentAdvisor() : this.options.subagentAdvisor
+      const currentAdvisor = () => this.nativeAdvisor()
       const advisor = currentAdvisor()
       const catalog = this.catalog?.models ?? []
       const available = catalog.map(model => model.id)
       const follows = () =>
+        !this.ctx.extensions?.codexDelegation &&
         (this.options.currentSubagentFollowAdvisor?.() ?? this.options.subagentFollowAdvisor) === true
       const routeSupportsAdvice =
         !viaGateway(this.ctx.record()) && (this.catalog?.currentProvider ?? 'openai') === 'openai'
@@ -1596,32 +1614,203 @@ export class CodexSession implements EngineSession {
         fast: this.settings.fast,
         ...tier,
       })
-      this.startInFlight = true
-      const result = await this.proc!.request('turn/start', {
-        threadId: this.threadId,
-        clientUserMessageId: userItemId,
-        input: this.input(body, images, audio),
+      const options = {
         ...codexPermission(this.settings.permissionMode, this.ctx.record().cwd, this.ctx.record().extraDirs),
         ...this.reviewer(),
         ...(this.settings.model || audio.length ? { model: modelId } : {}),
         ...(this.settings.effort ? { effort: this.settings.effort } : {}),
         summary: this.settings.thinkingSummaries ? 'concise' : 'none',
+        ...(this.dispatchContext ? { additionalContext: this.dispatchContext } : {}),
         ...collab.params,
         ...tier,
-      }).finally(() => {
-        this.startInFlight = false
-      })
-      // turn/start 被拒绝时不记：Codex 那边没收到，下一轮要照样重带
-      collab.commit()
-      const turnId = string(object(result.turn).id)
-      if (this.active === active) this.nativeTurnId = turnId || this.nativeTurnId
-      else if (turnId) {
-        // 开轮途中已经停止（本地已结束），原生那一轮可能仍在执行：补发中断，并丢弃它之后的事件
-        this.markFinished(turnId)
-        this.proc?.request('turn/interrupt', { threadId: this.threadId, turnId }).catch(() => {})
       }
-      this.ctx.emit({ type: 'input_ack', id: userItemId, state: 'consumed', mode: 'normal' })
-      if (this.active === active) await this.releaseGoal()
+      // /goal、/compact 已在各自的分支处理。绝对路径和纯附件也是普通输入。
+      if (this.ctx.maxRetries !== 0)
+        active.overflow = {
+          phase: 'input',
+          userId: userItemId,
+          observed: false,
+          options,
+          model: modelId ?? this.threadModel,
+          effort: modeEffort,
+          reviewModel: this.nativeReviewModel(),
+        }
+      await this.startTurn(active, userItemId, this.input(body, images, audio), options, collab.commit)
+    }
+  }
+  private async startTurn(
+    active: NonNullable<CodexSession['active']>,
+    userId: string,
+    input: Message[],
+    options: Message,
+    commit: () => void,
+  ): Promise<void> {
+    if (this.active !== active || active.stopping || this.closed) return
+    const proc = this.proc!
+    const threadId = this.threadId
+    const continuing = active.overflow?.phase === 'continue'
+    const start = Symbol()
+    this.startInFlight = start
+    active.pendingStart = {}
+    const result = await proc
+      .request('turn/start', { threadId, clientUserMessageId: userId, input, ...options })
+      .finally(() => {
+        if (this.startInFlight === start) this.startInFlight = null
+      })
+    const turnId = string(object(result.turn).id)
+    if (this.active !== active || this.proc !== proc) {
+      // 开轮途中本地已停止，迟到的回包不能覆盖下一轮的原生 id。
+      if (turnId && !this.finishedTurns.has(turnId)) {
+        this.markFinished(turnId)
+        proc.request('turn/interrupt', { threadId, turnId }).catch(() => {})
+      }
+      return
+    }
+    if (
+      continuing &&
+      (!turnId || this.finishedTurns.has(turnId) || (this.nativeTurnId && turnId !== this.nativeTurnId))
+    ) {
+      this.retireProcess()
+      throw new Error('Codex continuation turn mismatch')
+    }
+    if (this.nativeTurnId && turnId && turnId !== this.nativeTurnId) active.overflow = undefined
+    if (turnId) this.acceptTurnId(turnId)
+    commit()
+    if (!continuing) this.ctx.emit({ type: 'input_ack', id: userId, state: 'consumed', mode: 'normal' })
+    this.startConfirmed(active)
+    if (!continuing && this.active === active && !active.stopping && active.overflow?.phase !== 'compact')
+      await this.releaseGoal()
+  }
+  private startConfirmed(active: NonNullable<CodexSession['active']>): void {
+    const end = active.pendingStart?.end
+    active.pendingStart = undefined
+    if (this.active === active && active.overflow?.phase === 'continue') this.emitFlags(false)
+    if (end && this.active === active) this.notification('turn/completed', end)
+  }
+  /** RPC 和 started 都可能先到。等待 id 时按下的停止，只在首次拿到 id 时补发。 */
+  private acceptTurnId(turnId: string): void {
+    if (this.nativeTurnId === turnId) return
+    this.nativeTurnId = turnId
+    if (this.active?.stopping) this.proc?.request('turn/interrupt', { threadId: this.threadId, turnId }).catch(() => {})
+  }
+  private nativeReviewModel(): string | null | undefined {
+    if (this.settings.permissionMode !== 'auto') return undefined
+    const plan = this.options.reviewPlan?.(this.ctx.record())
+    return plan?.kind === 'native' ? plan.model : undefined
+  }
+  private setCompacting(model: string, compacting: boolean): void {
+    this.compacting = compacting
+    this.ctx.emit({
+      type: 'context',
+      context: {
+        model,
+        used: this.last.total || null,
+        window: compacting ? null : this.contextWindow,
+        input: null,
+        cacheRead: null,
+        cacheWrite: null,
+        output: null,
+        observedAt: Date.now(),
+        source: 'request',
+        stale: true,
+        compacting,
+        diagnostic: null,
+        diagnosticStale: true,
+      },
+    })
+  }
+  private async startCompaction(active: NonNullable<CodexSession['active']>): Promise<void> {
+    this.setCompacting(active.model, true)
+    if (this.active !== active || active.stopping || this.closed) return
+    if (active.overflow) active.pendingStart = {}
+    try {
+      await this.proc!.request('thread/compact/start', { threadId: this.threadId })
+      this.startConfirmed(active)
+    } catch (error) {
+      if (!this.active || this.active === active) this.stoppedCompaction = false
+      throw error
+    }
+  }
+  /** 等原生压缩结束或等 error 后面的终态。超时后不能让未知 id 的迟到轮次被当成新任务。 */
+  private watchOverflow(state: OverflowRecovery, ms: number): void {
+    clearTimeout(state.timer)
+    state.timer = setTimeout(() => {
+      if (this.active?.overflow !== state) return
+      this.retireProcess()
+      const error = state.error ?? {
+        message:
+          state.phase === 'continue' ? 'Codex did not respond: turn/start' : 'Codex context compaction timed out',
+      }
+      this.finishNativeError(error)
+    }, ms)
+  }
+  private retireProcess(): void {
+    this.proc?.kill()
+    this.proc = null
+    this.threadId = null
+    this.own(null)
+  }
+  private finishNativeError(error: Message): void {
+    const text = string(error.message) || string(error.codexErrorInfo) || 'Codex turn failed'
+    this.finish('failed', text, turnErrorDetail(error), turnNoticeError(error, text))
+  }
+  /** A → B → C 共用宿主轮次、翻译器、用量起点和进程；只替换原生轮次。 */
+  private async recoverOverflow(
+    active: NonNullable<CodexSession['active']>,
+    state: OverflowRecovery,
+    next: 'compact' | 'continue',
+  ): Promise<void> {
+    this.markFinished(this.nativeTurnId!)
+    this.nativeTurnId = null
+    this.gen.flush()
+    this.clearRetry()
+    this.reportedError = null
+    clearTimeout(state.timer)
+    state.phase = next
+    state.error = undefined
+    try {
+      if (next === 'compact') {
+        this.translator.finishItems('failed')
+        this.dispatchAbort.abort()
+        this.dispatchAbort = new AbortController()
+        this.emitFlags(false)
+        this.ctx.emit({
+          type: 'item_completed',
+          item: { kind: 'notice', id: 'cx-overflow-' + active.id, level: 'info', text: overflowNotice, detail: null },
+        })
+        this.watchOverflow(state, overflowTimeout.compactMs)
+        await this.startCompaction(active)
+      } else {
+        this.setCompacting(active.model, false)
+        const options = { ...state.options }
+        // 审核方式变化时不把已撤销的自动审批带到续轮，也不自动启用新的审核人。
+        if (
+          options.approvalsReviewer !== this.reviewer(active.continuationPermission).approvalsReviewer ||
+          state.reviewModel !== this.nativeReviewModel()
+        )
+          active.continuationPermission = restrictPermission(active.continuationPermission, 'ask')
+        const permission = active.continuationPermission
+        let commit = () => {}
+        if (permission !== this.settings.permissionMode) {
+          const record = this.ctx.record()
+          const collab = this.collaboration(state.model, state.effort, permission)
+          Object.assign(
+            options,
+            codexPermission(permission, record.cwd, record.extraDirs),
+            { approvalsReviewer: 'user' },
+            collab.params,
+          )
+          commit = collab.commit
+        }
+        const text = this.ctx.continueText?.().trim() || '继续'
+        this.watchOverflow(state, overflowTimeout.startMs)
+        await this.startTurn(active, continuationId(), [{ type: 'text', text, text_elements: [] }], options, commit)
+      }
+    } catch (error) {
+      if (this.active !== active) return
+      // RPC 被拒绝或超时，不能再接收一轮身份不明的通知。
+      if (this.nativeTurnId || /did not respond/.test(describeError(error))) this.retireProcess()
+      this.finish('failed', describeError(error))
     }
   }
   /**
@@ -1645,6 +1834,11 @@ export class CodexSession implements EngineSession {
       ? speedOf({ fast: patch.fast ?? before !== 'off', ultrafast: patch.ultrafast ?? before === 'ultrafast' })
       : before
     if (this.active) {
+      if (patch.permissionMode)
+        this.active.continuationPermission = restrictPermission(
+          this.active.continuationPermission,
+          patch.permissionMode,
+        )
       // 跑着的这一轮改不了档位：记下来告诉界面，下一轮才生效
       if (speedPatched) {
         this.speedNext = speed === speedOf(this.settings) ? null : speed
@@ -1705,8 +1899,8 @@ export class CodexSession implements EngineSession {
       return 'codex_unverified'
     return null
   }
-  private emitFlags(): void {
-    this.dropUltrafast()
+  private emitFlags(checkTier = true): void {
+    if (checkTier) this.dropUltrafast()
     const hint = this.fastHint()
     this.ctx.emit({
       type: 'flags',
@@ -1714,7 +1908,7 @@ export class CodexSession implements EngineSession {
         ...EMPTY_FLAGS,
         compactAvailable: true,
         contextAvailable: false,
-        steerAvailable: this.options.steeringValidated === true,
+        steerAvailable: this.options.steeringValidated === true && !this.recoveryStarting(),
         fastAvailable: true,
         fastState: this.settings.fast ? 'on' : 'off',
         fastBlocked: hint,
@@ -1731,9 +1925,13 @@ export class CodexSession implements EngineSession {
    * 不然线程还按旧的跑。developer_instructions 为 null 时用 Codex 内置的指令。
    * 带过什么要等 turn/start 成功后才记（commit），被拒绝的下一轮照样重带
    */
-  private collaboration(model: string | null, effort: string | null): { params: Message; commit: () => void } {
+  private collaboration(
+    model: string | null,
+    effort: string | null,
+    permission = this.settings.permissionMode,
+  ): { params: Message; commit: () => void } {
     const none = { params: {}, commit: () => {} }
-    const mode = this.settings.permissionMode === 'plan' ? 'plan' : 'default'
+    const mode = permission === 'plan' ? 'plan' : 'default'
     if (mode === 'default') {
       // 从计划切回来必须带；其余只在提问指令还没带过、或带过的模型 / 强度和现在的不一样时带
       const first = !this.modeSent && this.asks()
@@ -1774,13 +1972,17 @@ export class CodexSession implements EngineSession {
       .request('thread/settings/update', { threadId: this.threadId, ...this.serviceTier(speed) })
       .catch(error => log.info('线程的服务档位没改成', { error: describeError(error) }))
   }
+  private recoveryStarting(): boolean {
+    const phase = this.active?.overflow?.phase
+    return phase === 'compact' || (phase === 'continue' && !!this.active?.pendingStart)
+  }
   async steer(
     text: string,
     id: string,
     attachments: ImageAttachment[] = [],
     audio: FileAttachment[] = [],
   ): Promise<void> {
-    if (!this.active || !this.nativeTurnId || !this.options.steeringValidated)
+    if (!this.active || !this.nativeTurnId || !this.options.steeringValidated || this.recoveryStarting())
       throw new Error('Codex active turn cannot accept guidance')
     this.checkAudio(audio)
     this.guidance.set(id, { text, attachments, accepted: false, observed: false })
@@ -2006,8 +2208,23 @@ export class CodexSession implements EngineSession {
     const eventTurn = string(params.turnId || object(params.turn).id)
     if (eventTurn && this.finishedTurns.has(eventTurn)) return
     if (eventTurn && this.nativeTurnId && eventTurn !== this.nativeTurnId) return
-    if (method === 'turn/started') this.nativeTurnId = string(object(params.turn).id)
-    else if (method === 'turn/completed') {
+    const active = this.active
+    const state = active.overflow
+    const recovering = state && state.phase !== 'input'
+    const matched = !!eventTurn && eventTurn === this.nativeTurnId && eventThread === this.threadId
+    if (
+      recovering &&
+      method !== 'turn/started' &&
+      !matched &&
+      (eventTurn || /^(turn|item)\//.test(method) || method === 'error' || method === 'thread/tokenUsage/updated')
+    )
+      return
+    if (active.pendingStart?.end) return
+    if (method === 'turn/started') {
+      if (!eventTurn || (recovering && eventThread !== this.threadId)) return
+      if (state?.phase === 'continue' && !state.error) clearTimeout(state.timer)
+      this.acceptTurnId(eventTurn)
+    } else if (method === 'turn/completed') {
       // 接管的那一轮在消息送进去之前结束了：不算这条消息的结束，run() 接着另开一轮
       if (this.adopting && eventTurn === this.adopting) {
         this.markFinished(eventTurn)
@@ -2015,6 +2232,15 @@ export class CodexSession implements EngineSession {
         return
       }
       const turn = object(params.turn)
+      if (active.stopping || this.closed) return this.finish('interrupted', null)
+      const overflow = turn.status === 'failed' && contextOverflow(turn.error)
+      if (active.pendingStart && matched) {
+        active.pendingStart.end ??= {
+          threadId: eventThread,
+          turn: { id: eventTurn, status: turn.status, error: turn.error },
+        }
+        return
+      }
       // 不是用户点的停止：按失败收尾，会话和频道都能看到原因
       if (this.reviewStopped && turn.status === 'interrupted') return this.finish('failed', AUTO_REVIEW_TEXT.tooMany)
       const blocked = this.blocked ?? this.firewall(string(object(turn.error).message), false)
@@ -2024,6 +2250,31 @@ export class CodexSession implements EngineSession {
           code: 'firewallBlocked',
           status: 403,
         })
+      if (
+        state?.phase === 'input' &&
+        overflow &&
+        matched &&
+        state.observed &&
+        !active.auto &&
+        !this.adopting &&
+        !this.reviewStopped &&
+        !this.reportedError &&
+        !this.approvals.size &&
+        !this.guidance.size &&
+        this.goalState?.status !== 'active' &&
+        this.ctx.beginOverflowRecovery?.(active.id) !== false
+      )
+        return void this.recoverOverflow(active, state, 'compact')
+      if (recovering && turn.status !== 'interrupted') {
+        if (turn.error || state.error || turn.status !== 'completed')
+          return this.finishNativeError({ ...state.error, ...object(turn.error) })
+        if (state.phase === 'compact') {
+          if (!state.compacted || this.goalState?.status === 'active')
+            return this.finish('failed', 'Codex context compaction was not confirmed')
+          return void this.recoverOverflow(active, state, 'continue')
+        }
+      }
+      if (state?.error && turn.status === 'failed' && !turn.error) return this.finishNativeError(state.error)
       this.finish(
         turn.status === 'interrupted' ? 'interrupted' : turn.status === 'failed' ? 'failed' : 'completed',
         string(object(turn.error).message) || null,
@@ -2032,6 +2283,14 @@ export class CodexSession implements EngineSession {
       )
     } else if (method === 'item/started' || method === 'item/completed') {
       const item = object(params.item)
+      if (state?.phase === 'compact' && item.type === 'contextCompaction') {
+        const id = string(item.id)
+        state.compactItem ??= id
+        if (method === 'item/completed' && id && id === state.compactItem) {
+          state.compacted = !item.error && (item.status == null || item.status === 'completed')
+          if (item.error) state.error = object(item.error)
+        }
+      }
       if (this.options.askQuestions && item.type === 'agentMessage' && item.delivery === 'async' && string(item.id)) {
         const questions = array(item.questions).flatMap((value, index) => {
           const raw = object(value)
@@ -2086,6 +2345,7 @@ export class CodexSession implements EngineSession {
       if (item.type === 'userMessage') {
         const id = string(item.clientId || item.clientUserMessageId),
           pending = this.guidance.get(id)
+        if (state?.phase === 'input' && matched && !pending && (!id || id === state.userId)) state.observed = true
         if (pending) {
           pending.observed = true
           if (pending.accepted) this.consume(id)
@@ -2115,7 +2375,22 @@ export class CodexSession implements EngineSession {
     } else if (method === 'turn/plan/updated') this.translator.plan(params)
     else if (method === 'thread/tokenUsage/updated') {
       const usage = object(params.tokenUsage)
-      this.totals = tokenCounts(usage.total)
+      const window = typeof usage.modelContextWindow === 'number' ? usage.modelContextWindow : null
+      const totals = tokenCounts(usage.total)
+      // 0.177.4 在超限 error 之前先报 totalTokens = 窗口，四个计费字段同时归零。
+      // 暂存已经完成的段，首段扣历史，后续段从零开始。重复的零报告不再结一次。
+      if (
+        window &&
+        totals.total === window &&
+        BILLABLE.every(key => totals[key] === 0) &&
+        BILLABLE.some(key => this.totals[key] > 0)
+      ) {
+        const prior = active.beforeReset
+        const saved = prior ?? { input: 0, cacheRead: 0, cacheWrite: 0, output: 0 }
+        for (const key of BILLABLE) saved[key] += Math.max(0, this.totals[key] - (prior ? 0 : active.baseline[key]))
+        active.beforeReset = saved
+      }
+      this.totals = totals
       this.last = tokenCounts(usage.last)
       if (this.gen.running) {
         this.gen.update(this.active.model || 'Codex', this.last.output)
@@ -2130,7 +2405,6 @@ export class CodexSession implements EngineSession {
           this.active.baseline[key] = Math.max(0, this.totals[key] - this.last[key])
         this.active.usageSeen = true
       }
-      const window = typeof usage.modelContextWindow === 'number' ? usage.modelContextWindow : null
       this.contextWindow = window
       if (window && !this.windowOverridden && this.active.model)
         this.options.knownWindows?.set(this.active.model, window)
@@ -2159,7 +2433,7 @@ export class CodexSession implements EngineSession {
           observedAt: Date.now(),
           source: 'request',
           stale: false,
-          compacting: false,
+          compacting: this.compacting,
           diagnostic: null,
           diagnosticStale: true,
         },
@@ -2182,6 +2456,10 @@ export class CodexSession implements EngineSession {
       // Codex 自己在重连：显示成「正在重试 n/m」状态条，不再每次一条红色报错；最后还是失败时 turn/completed 会报
       this.retryShown = true
       this.ctx.emit({ type: 'request_retry', retry: codexRetryState(params.error, this.active.id) })
+    } else if (method === 'error' && state && matched && (recovering || contextOverflow(params.error))) {
+      // 先于 turn/completed 的临时报错不落盘。压缩和续轮的非重试错误即使随后报 completed 也不能吞。
+      state.error = object(params.error)
+      this.watchOverflow(state, overflowTimeout.errorMs)
     } else if (method === 'model/rerouted') {
       const notice = codexRerouteNotice(params)
       if (!notice) return
@@ -2227,7 +2505,18 @@ export class CodexSession implements EngineSession {
     // 每个会话一个 app-server 进程，里面别的线程只能是这一轮派出的子智能体：照常弹审批，标题带上是哪个
     const thread = string(params.threadId),
       subagent = !!thread && !!this.threadId && thread !== this.threadId
-    if (!this.active || (!subagent && params.turnId && this.nativeTurnId && params.turnId !== this.nativeTurnId)) {
+    const state = this.active?.overflow
+    if (
+      !this.active ||
+      this.active.stopping ||
+      state?.phase === 'compact' ||
+      this.finishedTurns.has(string(params.turnId)) ||
+      (state?.phase === 'continue' &&
+        (!this.nativeTurnId ||
+          !thread ||
+          (subagent ? !this.agents.has(thread) : params.turnId !== this.nativeTurnId))) ||
+      (!subagent && params.turnId && this.nativeTurnId && params.turnId !== this.nativeTurnId)
+    ) {
       this.proc?.respondError(id, 'No matching active turn')
       return
     }
@@ -2320,13 +2609,14 @@ export class CodexSession implements EngineSession {
     this.approvals.set(key, { id, method, params, request })
     // 当前轮次的原生沙箱设置不能热切换，完全放行后在适配层处理其余审批。
     // 问答和 MCP 输入仍交给用户填写。
-    if (this.settings.permissionMode === 'full' && request.canAllowAll) {
+    const permission = state?.phase === 'continue' ? this.active.continuationPermission : this.settings.permissionMode
+    if (permission === 'full' && request.canAllowAll) {
       this.answer(key, { type: 'allow' })
       return
     }
     // 外部审核：命令、文件和权限请求先给审核模型，问答和 MCP 表单仍由用户填写
     if (
-      this.settings.permissionMode === 'auto' &&
+      permission === 'auto' &&
       this.external() &&
       (request.kind === 'command' || request.kind === 'file_change' || method === 'item/permissions/requestApproval')
     ) {
@@ -2418,10 +2708,17 @@ export class CodexSession implements EngineSession {
   private finish(outcome: TurnOutcome, error: string | null, detail: string | null = null, info?: NoticeError): void {
     const active = this.active
     if (!active) return
+    clearTimeout(active.overflow?.timer)
+    if (active.stopping) {
+      outcome = 'interrupted'
+      error = null
+    }
+    const restoreSteering = this.recoveryStarting()
     if (active.auto) this.announce(active)
     this.adopting = null
     if (this.nativeTurnId) this.markFinished(this.nativeTurnId)
     this.active = null
+    if (restoreSteering && this.catalog) this.emitFlags(false)
     active.advisorAbort?.abort()
     this.dispatchAbort.abort()
     this.dispatchAbort = new AbortController()
@@ -2441,27 +2738,7 @@ export class CodexSession implements EngineSession {
     this.retryShown = false
     // 第一轮开始时标题才从第一句话定下来；用户改了标题也在这里跟上
     this.syncThreadName()
-    if (this.compacting) {
-      this.compacting = false
-      this.ctx.emit({
-        type: 'context',
-        context: {
-          model: active.model,
-          used: this.last.total || null,
-          window: this.contextWindow,
-          input: null,
-          cacheRead: null,
-          cacheWrite: null,
-          output: null,
-          observedAt: Date.now(),
-          source: 'request',
-          stale: true,
-          compacting: false,
-          diagnostic: null,
-          diagnosticStale: true,
-        },
-      })
-    }
+    if (this.compacting) this.setCompacting(active.model, false)
     if (outcome === 'failed' && error && error !== this.reportedError)
       this.ctx.emit({
         type: 'item_completed',
@@ -2481,8 +2758,12 @@ export class CodexSession implements EngineSession {
       this.ctx.emit({ type: 'input_ack', id, state: 'uncertain', mode: 'guidance' })
     this.guidance.clear()
     this.earlyConsumed.clear()
-    const difference = (key: 'input' | 'cacheRead' | 'cacheWrite' | 'output'): number =>
-      Math.max(0, this.totals[key] - active.baseline[key])
+    // 只有原生确认超限才合并旧段。线程累计值始终保持原样供下一轮校准基线。
+    const overflow = info?.code === 'contextWindowExceeded' || (active.overflow && active.overflow.phase !== 'input')
+    const difference = (key: (typeof BILLABLE)[number]): number =>
+      overflow && active.beforeReset
+        ? active.beforeReset[key] + this.totals[key]
+        : Math.max(0, this.totals[key] - active.baseline[key])
     const models: Record<string, ModelTurnUsage> = {
       [active.model || 'Codex']: {
         input: difference('input'),
@@ -2616,6 +2897,8 @@ export class CodexSession implements EngineSession {
     })
   }
   async interrupt(): Promise<void> {
+    const active = this.active
+    if (active) active.stopping = true
     if (this.opening) await this.opening.catch(() => {})
     // 有进行中的目标先暂停（最多等 2 秒），不然 Codex 马上再开一轮；两轮之间按停止也要暂停。
     // 关进程时暂停的记下来，下次发消息时改回进行中（docs/ui/codex-goal.md §2.1）
@@ -2631,8 +2914,16 @@ export class CodexSession implements EngineSession {
           .catch(() => {}),
         new Promise(resolve => setTimeout(resolve, 2_000)),
       ])
-    if (!this.active) return
+    if (!this.active || this.active !== active) return
     if (!this.nativeTurnId) {
+      if (active.overflow && active.overflow.phase !== 'input') {
+        // 恢复请求已发出但还没有原生 id。保留本轮接收迟到的 started 并立即中断，不能误认成下一条消息。
+        if (!(await this.waitTurnEnd(5_000)) && this.active === active) {
+          this.retireProcess()
+          this.finish('interrupted', null)
+        }
+        return
+      }
       // turn/start 还没返回：本地先结束，返回后 run() 会补发 turn/interrupt。
       // 压缩已经发出去、turn/started 还没到：记下来，压缩那一轮开始时补发 turn/interrupt
       if (this.compacting) this.stoppedCompaction = true
@@ -2643,12 +2934,13 @@ export class CodexSession implements EngineSession {
       await this.proc?.request('turn/interrupt', { threadId: this.threadId, turnId: this.nativeTurnId })
     } catch {
       // 中断请求本身失败：不再等待，直接结束进程，下次发消息时恢复
+      if (this.active !== active) return
       this.proc?.kill()
       this.finish('interrupted', null)
       return
     }
     // 和 Claude 一致：等原生结束轮次（turn/completed）最多 5 秒，超时才强制结束进程
-    if (this.active && !(await this.waitTurnEnd(5_000))) {
+    if (this.active === active && !(await this.waitTurnEnd(5_000)) && this.active === active) {
       this.proc?.kill()
       this.finish('interrupted', null)
     }

@@ -18,6 +18,20 @@ import { AUDIO_SERVER_NAME, audioCandidate, type AudioServer } from '../engine/a
 import type { LocalMcpEntry } from '../engine/local-mcp'
 import { CHANNEL_SERVER_NAME } from '../channels/channel-mcp'
 
+// 接管时本机服务启动失败或超时也要关闭原生派发，下一轮再尝试挂载。
+async function managedEntry(server: DelegationServer, record: SessionRecord): Promise<LocalMcpEntry | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const timeout = new Promise<null>(resolve => (timer = setTimeout(() => resolve(null), 5000)))
+  try {
+    const entry = await Promise.race([server.entry(record), timeout])
+    return entry?.token && /^http:\/\/127\.0\.0\.1:\d+\/mcp$/.test(entry.url) ? entry : null
+  } catch {
+    return null
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 /**
  * 扩展（MCP / 插件 / 技能 / 命令行）的主进程一侧：服务实现在 extensions/service.ts。
  * 服务在第一次用到时才创建（引擎启动会话时、或页面第一次请求时），引擎没加载时环境变量只用进程自己的。
@@ -72,8 +86,17 @@ export class Extensions {
     )
     const only = channel?.tools ? new Set(channel.tools.ids) : undefined
     const channelKnown = !this.ctx.channelTools || channel !== undefined
+    const localCodex = record.engine === 'codex' && !record.id.includes('~') && !record.projectId.includes('~')
+    let codexDelegation: ExtensionLaunch['codexDelegation']
+    // 排队项仍按入队时的 Codex 线路接管。nextEngine 或频道权限可以阻止注入，不能恢复原生派发。
+    if (localCodex && record.delegationParentId) codexDelegation = 'worker'
+    else if (localCodex && !isolated && !only && this.delegation?.managesCodex?.(record))
+      codexDelegation = 'unavailable'
     if (this.delegation && channelKnown && !isolated && !only && delegationParent(record)) {
-      const entry = await this.delegation.entry(record).catch(() => null)
+      const entry =
+        codexDelegation === 'unavailable'
+          ? await managedEntry(this.delegation, record)
+          : await this.delegation.entry(record).catch(() => null)
       if (entry) {
         servers[DELEGATION_SERVER_NAME] = {
           type: 'http',
@@ -103,6 +126,22 @@ export class Extensions {
       only,
       packMcp.servers,
     )
+    // 只认本次自家入口，核对最终传给 Codex 的地址和授权引用；同名扩展不能开启接管。
+    if (codexDelegation === 'unavailable' && servers[DELEGATION_SERVER_NAME]) {
+      const ownServer = servers[DELEGATION_SERVER_NAME]
+      const config = object(launched.codexConfig?.[`mcp_servers.${DELEGATION_SERVER_NAME}`])
+      const auth = object(config.env_http_headers).Authorization
+      if (
+        config.url === ownServer.url &&
+        typeof auth === 'string' &&
+        launched.env?.[auth] === ownServer.headers.Authorization
+      )
+        codexDelegation = 'managed'
+    }
+    if (codexDelegation) {
+      launched.codexDelegation = codexDelegation
+      launched.key += '|codexDelegation:' + codexDelegation
+    }
     // 扩展的连接器变了（同意、改值、停用、更新）要换进程；key 只有哈希
     const base = packMcp.key && !only ? { ...launched, key: launched.key + '|packmcp:' + packMcp.key } : launched
     // 这些工具只读（频道工具只在频道里留记录），不用每次都等用户批准

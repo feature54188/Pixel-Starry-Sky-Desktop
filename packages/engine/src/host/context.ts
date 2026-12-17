@@ -126,6 +126,8 @@ export interface TurnTrack {
   progressed: boolean
   /** 引擎自己重试过这次请求（request_retry）：宿主不再叠加一层重连 */
   engineRetried: boolean
+  /** Codex 确认收到原输入并接管了压缩续轮，失败也不能把已送达的消息再交接或重发。 */
+  overflowRecovery?: boolean
   /** 这一轮报过额度用完（Codex usageLimitExceeded）：失败时看要不要自动换账号（docs/ui/engine-accounts.md §5） */
   usageLimited?: boolean
 }

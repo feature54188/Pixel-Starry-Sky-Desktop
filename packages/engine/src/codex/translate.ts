@@ -476,7 +476,8 @@ export class CodexTranslator {
     this.items.set(id, next)
     this.emit({ type: 'item_completed', item: next })
   }
-  finish(outcome: ItemStatus): void {
+  /** 同一宿主轮内切换原生轮时，只结束未完成的条目，保留已完成工作和子智能体追踪。 */
+  finishItems(outcome: ItemStatus): void {
     for (const item of this.items.values())
       if ('status' in item && item.status === 'running') {
         const finished =
@@ -486,6 +487,9 @@ export class CodexTranslator {
         this.items.set(item.id, finished)
         this.emit({ type: 'item_completed', item: finished })
       }
+  }
+  finish(outcome: ItemStatus): void {
+    this.finishItems(outcome)
     // 进程退出 / 这一轮被中断或失败：还在 running 的子智能体小卡片不能一直转，标成已中断（同 runs.ts 读回磁盘时）。
     // 正常结束（completed）不动：子智能体可能在主轮结束后才跑完；之后到的「跑完」事件会把状态改回 completed
     if (outcome === 'completed') return

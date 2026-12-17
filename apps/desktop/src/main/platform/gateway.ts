@@ -3,7 +3,7 @@ import { once } from 'node:events'
 import { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { describeError, logger, type CompactionRequestReport } from '@pixelsky/engine'
-import { supportsPersistentEffort, type SessionRecord } from '@pixelsky/protocol'
+import { isAstraAudioModel, supportsPersistentEffort, type SessionRecord } from '@pixelsky/protocol'
 import type { ResolvedProvider } from '../core/providers/store'
 import {
   balanceProblem,
@@ -18,7 +18,15 @@ import {
 } from '../core/providers/upstream'
 import { stripLongContextSuffix } from './pixel-env'
 import { speaksPi } from '../../shared/provider-protocols'
-import { trimOldImages } from './codex-images'
+import { codexBody, fullBody, type RequestJson } from './codex-body'
+import { compactToolAudio, isLargeCompaction } from './codex-compact-audio'
+import {
+  audioRoute,
+  CODEX_ERROR_BYTES,
+  codexOverflowCode,
+  CodexAudioLimit,
+  type AudioAttempt,
+} from './codex-audio-limit'
 import { chatUsage, withUsageOption } from './chat-usage'
 import { CacheUsageFix } from './usageFix'
 import { compactionTap, type CompactionTap } from './compaction-tap'
@@ -62,6 +70,8 @@ const responsesFailed = (code = 'stream_interrupted', message = MID_STREAM_TEXT)
 
 /** 本机网关收的请求体上限 */
 export const BODY_LIMIT = 64 * 1024 * 1024
+/** 仅限同线路、同模型的 Codex Astra 音频输入；不影响其它请求和删图读取上限。 */
+export const CODEX_AUDIO_BODY_LIMIT = 80 * 1024 * 1024
 const OPTIONS_BODY_LIMIT = 64 * 1024
 /** Antigravity（agy）的 Gemini 请求：/v1beta/models/{模型}:{方法}，平台线路转到云端同名接口（docs/antigravity-engine.md §13） */
 export const GEMINI_PATH =
@@ -69,7 +79,8 @@ export const GEMINI_PATH =
 /** Codex 超限时最多读进来多大来删旧图；再大就直接回上下文超限 */
 const TRIM_LIMIT = 4 * BODY_LIMIT
 /** Codex 超过上限时的说明（Codex 按错误代码显示它自己的「上下文窗口不够」，这句只进日志和原始事件） */
-const TOO_LARGE_TEXT = 'Request exceeds size limit (64 MB): compact the conversation'
+const tooLargeText = (limit: number) =>
+  `Request exceeds size limit (${limit / (1024 * 1024)} MB): compact the conversation`
 
 /** Chat Completions 中途断开：OpenAI SDK 读到带 error 的数据块就报错 */
 const chatFailed = `data: ${JSON.stringify({ error: { type: 'stream_interrupted', message: MID_STREAM_TEXT } })}\n\n`
@@ -215,9 +226,19 @@ export function platformGateway(options: {
   }
   /** 上游的缓存用量口径（GitHub #34）：按线路 / 接口 + 模型记住，含缓存的改回标准口径 */
   const usageFix = new CacheUsageFix()
+  const audioLimits = new CodexAudioLimit()
   return createServer(async (req, res) => {
     const abort = new AbortController()
-    res.on('close', () => abort.abort())
+    let audioAttempt: AudioAttempt | null = null
+    // 摘要减负后可能不再占用大包额度，但仍含用户原音和文字，不能记录回显或由网关重发。
+    let compactedAudio = false
+    const singleAttempt = () => compactedAudio || audioAttempt !== null
+    const releaseAudio = () => audioAttempt?.release()
+    res.on('close', () => {
+      abort.abort()
+      releaseAudio()
+    })
+    const dispatch = (send: () => Promise<Response>) => (audioAttempt ? audioAttempt.send(send, abort.signal) : send())
     const path = req.url?.split('?')[0] ?? ''
     // 日志（docs/ui/logging.md §4.5）：断在哪一段、什么时候、转发了多少
     const started = Date.now()
@@ -235,9 +256,9 @@ export function platformGateway(options: {
     }
     /** 是压缩请求时读出进度报给会话 */
     let tap: CompactionTap | null = null
-    const startTap = (record: SessionRecord, body: string, requested: unknown): CompactionTap | null => {
+    const startTap = (record: SessionRecord, body: string | Buffer, requested: unknown): CompactionTap | null => {
       const report = options.compaction
-      return report && !responses && !chat && !countTokens
+      return report && !responses && !chat && !countTokens && typeof body === 'string'
         ? compactionTap(r => report(record, r), body, requested)
         : null
     }
@@ -249,13 +270,13 @@ export function platformGateway(options: {
       elapsedMs: Date.now() - started,
       streamMs: headersAt === null ? null : Date.now() - headersAt,
       bytes,
-      ...(error === undefined ? {} : { error: describeError(error) }),
+      ...(error === undefined || compactedAudio ? {} : { error: describeError(error) }),
     })
     const responses = path === '/v1/responses'
     const chat = path === '/v1/chat/completions'
     const countTokens = path === '/v1/messages/count_tokens'
     const gemini = GEMINI_PATH.exec(path)
-    const fail = (status: number, message: string): void => {
+    const fail = (status: number, message: string, code?: string): void => {
       if (gemini) {
         res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }).end(
           JSON.stringify({
@@ -270,16 +291,16 @@ export function platformGateway(options: {
         .end(
           JSON.stringify(
             responses || chat
-              ? { error: { type, ...(status === 402 ? { code: type } : {}), message } }
+              ? { error: { type, code: status === 402 ? type : code, message } }
               : { type: 'error', error: { type, message } },
           ),
         )
     }
     /**
-     * Codex 的请求太大（网关 64 MB 或上游 413）：回它认得的上下文超限（response.failed + context_length_exceeded），
+     * Codex 的请求太大（超过本地上限或上游明确拒绝）：回它认得的上下文超限（response.failed + context_length_exceeded），
      * 下一轮先压缩，压缩请求也超限时它会丢掉最旧的历史再试；回 413 它只当普通错误重试，之后每轮都 413（ui/pixel-request-size.md §5）
      */
-    const codexTooLarge = (message: string): void => {
+    const codexTooLarge = (message = 'Upstream rejected the request as too large: compact the conversation'): void => {
       status = 200
       res
         .writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' })
@@ -310,9 +331,15 @@ export function platformGateway(options: {
       }
       // Responses 线路只有 Codex 和像素星空；像素星空（Pi）认 413，自己压缩重试
       if (responses && !pixel && upstream.status === 413) {
-        const text = await upstream.text()
-        log.warn('上游说请求太大', { ...trace(), upstreamStatus: 413, detail: redactDetail(upstreamMessage(text)) })
-        codexTooLarge('Upstream rejected the request as too large: compact the conversation')
+        // 大包和减负摘要已有明确状态码，不等待完整错误体，也不记录可能回显的音频。
+        if (singleAttempt()) {
+          void upstream.body?.cancel().catch(() => {})
+          log.warn('上游说请求太大', { ...trace(), upstreamStatus: 413 })
+        } else {
+          const text = await upstream.text()
+          log.warn('上游说请求太大', { ...trace(), upstreamStatus: 413, detail: redactDetail(upstreamMessage(text)) })
+        }
+        codexTooLarge()
         return
       }
       const output: Record<string, string> = {
@@ -326,7 +353,10 @@ export function platformGateway(options: {
       status = upstream.status
       headersAt = Date.now()
       tap?.response(upstream.status)
-      res.writeHead(upstream.status, output)
+      // Codex 会重试部分 400/422。只暂存一份小错误体，超过上限立即按原状态流式转发。
+      const codexError = responses && !pixel && (status === 400 || status === 422)
+      let errorBody = codexError ? Buffer.allocUnsafe(CODEX_ERROR_BYTES) : null
+      if (!errorBody) res.writeHead(upstream.status, output)
       // SSE 只按完整事件转发：上游中途断开时能接一个错误事件收尾，而不是掐断连接。Messages 一直这样；
       // Responses / Chat 只对像素星空（掐断的话 Pi 报 terminated、按它的规则重试三次）。Codex 遇到 response.failed 怎么处理没验证过，照旧
       // Gemini 原样转发（agy 自己处理断流），不按 Messages 的事件规则补错误事件
@@ -347,9 +377,20 @@ export function platformGateway(options: {
         if (upstream.body)
           for await (const chunk of upstream.body) {
             if (abort.signal.aborted) break
+            if (errorBody) {
+              if (bytes + chunk.length <= errorBody.length) {
+                errorBody.set(chunk, bytes)
+                bytes += chunk.length
+                continue
+              }
+              res.writeHead(upstream.status, output)
+              if (bytes && !res.write(errorBody.subarray(0, bytes))) await once(res, 'drain', { signal: abort.signal })
+              errorBody = null
+            }
             bytes += chunk.length
             tap?.touch()
-            let out = Buffer.from(chunk)
+            let out = codexError ? Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength) : Buffer.from(chunk)
+            audioAttempt?.observe(out)
             if (chat) chatTail = (chatTail + out.toString('utf8')).slice(-256 * 1024)
             if (whole) {
               held.push(out)
@@ -371,6 +412,7 @@ export function platformGateway(options: {
             if (out.length && !res.write(out)) await once(res, 'drain', { signal: abort.signal })
           }
       } catch (error) {
+        if (!abort.signal.aborted) audioAttempt?.unavailable()
         if (!sse || abort.signal.aborted) throw error
         // 掐断连接的话 Claude Code 当成网络抖动，最多重试十几次，每次都重发整段上下文、重新计费（压缩时尤其贵）；
         // 回 error 事件：普通请求它只改用非流式再试一次，压缩直接失败
@@ -379,6 +421,17 @@ export function platformGateway(options: {
         res.end(failEvent())
         return
       }
+      if (errorBody && !abort.signal.aborted) {
+        tail = errorBody.subarray(0, bytes)
+        const code = codexOverflowCode(tail)
+        if (code) {
+          audioAttempt?.reject()
+          // CLI 能直接处理这一种标准错误，保留上游原文和响应头。
+          if (upstream.status !== 400 || code !== 'context_length_exceeded') return codexTooLarge()
+        }
+        res.writeHead(upstream.status, output)
+      }
+      if (!abort.signal.aborted) audioAttempt?.end()
       if (whole && held.length) res.write(rewriter!.json(Buffer.concat(held).toString('utf8')))
       // 最后一个事件后面没有空行：照样转发（收尾事件可能就在这里）
       if (!terminal && tail.length && TERMINAL[protocol].test(tail.toString('utf8'))) terminal = true
@@ -424,7 +477,8 @@ export function platformGateway(options: {
     }
 
     const reviewRetryModel = (record: SessionRecord, requested: unknown): string | null => {
-      if (!responses || record.engine !== 'codex' || !record.model || typeof requested !== 'string') return null
+      if (singleAttempt() || !responses || record.engine !== 'codex' || !record.model || typeof requested !== 'string')
+        return null
       if (requested === record.model) return null
       return requested === options.reviewModel?.(record) ? record.model : null
     }
@@ -436,8 +490,8 @@ export function platformGateway(options: {
     const forwardCustom = async (
       p: ResolvedProvider,
       record: SessionRecord,
-      parsed: { model?: unknown; reasoning?: { effort?: unknown } },
-      raw: string,
+      parsed: RequestJson,
+      raw: string | Buffer,
     ) => {
       // Chat Completions：流式请求补 include_usage，没有最后那个 usage chunk 就记不上用量
       if (chat) parsed = withUsageOption(parsed as { model?: unknown; stream?: unknown; stream_options?: unknown })
@@ -446,6 +500,7 @@ export function platformGateway(options: {
       const requested = typeof parsed.model === 'string' ? parsed.model : null
       const fallback = providerFallbackModel(p, requested, record.model)
       if (fallback) {
+        parsed = fullBody(raw, parsed)
         if (
           record.engine === 'codex' &&
           parsed.reasoning?.effort === 'persistent' &&
@@ -454,8 +509,10 @@ export function platformGateway(options: {
           delete parsed.reasoning.effort
         body = JSON.stringify({ ...parsed, model: fallback })
       }
-      if (!responses && !chat && !countTokens && options.rewrite) body = await options.rewrite(body, async () => ids)
-      if (pixel) body = withoutLongContextSuffix(body)
+      if (typeof body === 'string') {
+        if (!responses && !chat && !countTokens && options.rewrite) body = await options.rewrite(body, async () => ids)
+        if (pixel) body = withoutLongContextSuffix(body)
+      }
       tap = startTap(record, body, requested)
       const headers = providerHeaders(p, {
         'content-type': 'application/json',
@@ -486,13 +543,12 @@ export function platformGateway(options: {
         })
       let upstream: Response
       try {
-        upstream = await post()
-        const sentModel = (JSON.parse(body) as { model?: unknown }).model
-        const retryWith = sentModel === requested ? reviewRetryModel(record, requested) : null
+        upstream = await dispatch(post)
+        const retryWith = fallback ? null : reviewRetryModel(record, requested)
         if (retryWith && !upstream.ok) {
           await upstream.body?.cancel().catch(() => {})
           log.warn('自动审核模型调不通，改用对话模型重发', { ...trace(), status: upstream.status, model: requested })
-          body = JSON.stringify({ ...parsed, model: retryWith })
+          body = JSON.stringify({ ...fullBody(raw, parsed), model: retryWith })
           upstream = await post()
         }
       } catch (error) {
@@ -513,11 +569,9 @@ export function platformGateway(options: {
           })
         noCountTokens.set(url, Date.now())
       }
-      const model = (JSON.parse(body) as { model?: unknown }).model
-      await pipe(
-        upstream,
-        responses || chat || countTokens ? null : `custom:${p.id}|${String(model ?? record.model ?? '')}`,
-      )
+      if (responses || chat || countTokens) return pipe(upstream)
+      const model = (JSON.parse(body.toString()) as RequestJson).model
+      await pipe(upstream, `custom:${p.id}|${String(model ?? record.model ?? '')}`)
     }
 
     /**
@@ -727,23 +781,92 @@ export function platformGateway(options: {
       let size = 0
       // 超限也读完再回：中途跳出循环会销毁请求，回复可能发不全
       // Codex 的请求超限时要整段读进来删旧图，最多读到 TRIM_LIMIT
-      const keep = responses && record.engine === 'codex' ? TRIM_LIMIT : BODY_LIMIT
+      const codex = responses && record.engine === 'codex'
+      // 分片解析和异步记账都会让出事件循环，原记录本身也可能被就地更新。
+      const original = codex && record.platform ? { ...record.platform } : null
+      const samePlatform = () =>
+        !original ||
+        (options.account() === original.account &&
+          record?.platform?.account === original.account &&
+          record.platform.groupId === original.groupId)
+      const keep = codex ? TRIM_LIMIT : BODY_LIMIT
       for await (const chunk of req) {
         size += chunk.length
-        if (size <= keep) chunks.push(Buffer.from(chunk))
+        if (size <= keep) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+        else chunks.length = 0
       }
-      let body = size <= keep ? Buffer.concat(chunks).toString('utf8') : ''
-      if (size > BODY_LIMIT) {
-        // Codex：历史里的截图每轮原样重发，删掉最早的图片直到放得下（docs/ui/pixel-request-size.md P2）
-        let dropped: number | null = null
-        if (body)
-          try {
-            const json = JSON.parse(body) as { input?: unknown }
-            dropped = trimOldImages(json, size, BODY_LIMIT)
-            if (dropped !== null) body = JSON.stringify(json)
-          } catch {
-            dropped = null
+      const bytesIn = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks)
+      chunks.length = 0
+      let body: string | Buffer
+      let parsed: RequestJson
+      let dropped: number | null = null
+      let rejectedLimit = BODY_LIMIT
+      try {
+        if (codex && size <= keep) {
+          // 只有原会话同型号直发才能精简工具音频或试用大包。排除审核换站、子智能体和自定义兜底。
+          const compact = isLargeCompaction(size, req.headers)
+          const model = record.model
+          let route: string | undefined
+          const source = record
+          if (
+            (size > BODY_LIMIT || compact) &&
+            !session?.target &&
+            model &&
+            isAstraAudioModel(model) &&
+            !(provider && providerFallbackModel(provider, model, model))
+          ) {
+            route = audioRoute({ platform: original }, provider)
           }
+          const sameTarget = (requested: unknown) => {
+            // 分片校验会让出事件循环，改写或占用线路前再确认目标和兜底规则。
+            if (!model || requested !== model || source.model !== model || abort.signal.aborted) return false
+            if (compact && (session?.target || (provider && source.provider?.id !== provider.id))) return false
+            if (!provider && !source.platform) return false
+            if (provider && providerFallbackModel(provider, model, model)) return false
+            return audioRoute(source, provider) === route
+          }
+          // 压缩先减负再按实际字节数走原限额。限内摘要不占大包通道，冷却期间也能发送。
+          const summary = compact && route ? await compactToolAudio(bytesIn, sameTarget) : null
+          if (abort.signal.aborted) return
+          if (summary) {
+            compactedAudio = true
+            log.info('Codex 压缩省略工具音频', { count: summary.count, before: size, after: summary.bytes.length })
+            size = summary.bytes.length
+          }
+          const key = size > BODY_LIMIT && route && audioLimits.status(route) !== 'limited' ? route : undefined
+          const allowAudio = (requested: unknown) => {
+            if (!key || !sameTarget(requested) || audioLimits.status(key) === 'limited') return false
+            if (size <= CODEX_AUDIO_BODY_LIMIT) return true
+            rejectedLimit = CODEX_AUDIO_BODY_LIMIT
+            return false
+          }
+          const result = await codexBody(summary?.bytes ?? bytesIn, BODY_LIMIT, key ? allowAudio : undefined)
+          if (abort.signal.aborted) return
+          if (!samePlatform()) return fail(401, '平台账号已退出或切换，请重新登录原账号')
+          if (summary && result && !sameTarget(result.parsed.model)) return fail(403, '请求目标与当前会话不一致')
+          if (key && result?.dropped === 0) {
+            audioAttempt = audioLimits.begin(key)
+            if (!audioAttempt) {
+              const state = audioLimits.status(key)
+              if (state === 'limited') return codexTooLarge(tooLargeText(BODY_LIMIT))
+              // CLI 会反复重试 5xx；这里明确结束本轮，避免重复上传和误触发压缩。
+              if (state === 'unavailable')
+                return fail(400, '该线路的上游刚刚出错，音频请求暂未转发，请稍后重试', 'audio_route_unavailable')
+              return fail(400, '该线路正在处理另一个大音频请求，请稍后重试', 'audio_route_busy')
+            }
+          }
+          dropped = result?.dropped ?? null
+          body = result?.body ?? ''
+          parsed = result?.parsed ?? {}
+        } else {
+          body = bytesIn.toString('utf8')
+          parsed = size <= keep ? JSON.parse(body) : {}
+        }
+      } catch {
+        fail(400, 'Invalid JSON request')
+        return
+      }
+      if (size > BODY_LIMIT && dropped !== 0) {
         log.warn('请求超过本机网关的大小上限', {
           ...trace(),
           size,
@@ -752,17 +875,15 @@ export function platformGateway(options: {
           droppedImages: dropped,
         })
         if (dropped === null) {
-          if (responses && record.engine === 'codex') codexTooLarge(TOO_LARGE_TEXT)
+          if (codex)
+            codexTooLarge(
+              size > keep && isAstraAudioModel(record.model)
+                ? 'Request exceeds size limit (64 MB, up to 80 MB for eligible audio): compact the conversation'
+                : tooLargeText(rejectedLimit),
+            )
           else fail(413, 'Request exceeds size limit')
           return
         }
-      }
-      let parsed: { model?: unknown }
-      try {
-        parsed = JSON.parse(body)
-      } catch {
-        fail(400, 'Invalid JSON request')
-        return
       }
       // Codex 自带 auto_review 的请求：设了共用审核目标时整条换到目标的线路或接口（不看会话走哪条）
       const reviewRoute =
@@ -772,7 +893,7 @@ export function platformGateway(options: {
           ? ((await options.reviewRoute?.(record)) ?? null)
           : null
       if (reviewRoute) {
-        parsed = { ...parsed, model: reviewRoute.model }
+        parsed = { ...fullBody(body, parsed), model: reviewRoute.model }
         body = JSON.stringify(parsed)
         if (reviewRoute.kind === 'custom') {
           const p = options.provider?.(reviewRoute.providerId) ?? null
@@ -806,7 +927,7 @@ export function platformGateway(options: {
       if (responses && record.engine === 'codex' && parsed.model === 'codex-auto-review') {
         const review = options.reviewModel?.(record) ?? (provider ? record.model : null)
         if (review) {
-          parsed = { ...parsed, model: review }
+          parsed = { ...fullBody(body, parsed), model: review }
           body = JSON.stringify(parsed)
         }
       }
@@ -836,7 +957,8 @@ export function platformGateway(options: {
         if (models.includes(String(parsed.model))) reviewFallback = back
         else {
           log.info('自动审核模型不在这个分组里，改用对话模型', { ...trace(), model: parsed.model })
-          body = JSON.stringify({ ...parsed, model: back })
+          parsed = { ...fullBody(body, parsed), model: back }
+          body = JSON.stringify(parsed)
         }
       }
       const headers = new Headers({
@@ -845,12 +967,14 @@ export function platformGateway(options: {
         'X-PixelSky-Group': platform.groupId,
       })
       for (const [name, value] of Object.entries(passthrough())) headers.set(name, value)
-      if (!responses && options.rewrite)
-        body = await options.rewrite(body, () => options.routeModels?.(platform.groupId) ?? Promise.resolve([]))
-      if (pixel) body = withoutLongContextSuffix(body)
+      if (typeof body === 'string') {
+        if (!responses && options.rewrite)
+          body = await options.rewrite(body, () => options.routeModels?.(platform.groupId) ?? Promise.resolve([]))
+        if (pixel) body = withoutLongContextSuffix(body)
+      }
       // DeepSeek 这类线路没有 Claude 模型：Claude Code 请求的 claude-* 换成线路里的模型（haiku 后台请求换小模型）
       if (!responses && options.routeModels) {
-        const sent = JSON.parse(body) as { model?: unknown }
+        const sent = JSON.parse(body.toString()) as RequestJson
         const fallback = vendorFallbackModel(
           await options.routeModels(platform.groupId),
           typeof sent.model === 'string' ? sent.model : null,
@@ -859,7 +983,8 @@ export function platformGateway(options: {
         if (fallback) body = JSON.stringify({ ...sent, model: fallback })
       }
       requestId = `pixelsky-${randomUUID()}`
-      let model = String((JSON.parse(body) as { model?: string }).model ?? record.model ?? 'unknown')
+      const sent = codex ? parsed : (JSON.parse(body.toString()) as RequestJson)
+      let model = String(sent.model ?? record.model ?? 'unknown')
       const modelApi = platformModelApi(model)
       if (modelApi && modelApi !== api) {
         fail(403, '线路协议与当前引擎不兼容')
@@ -869,6 +994,11 @@ export function platformGateway(options: {
       tap = startTap(record, body, parsed.model)
       // 先记下再发：记不上（SSH 断了）就不发，免得扣了费却对不上这一轮
       await trackRequest?.(requestId, model)
+      if (!reviewRoute && !samePlatform()) return fail(401, '平台账号已退出或切换，请重新登录原账号')
+      if (compactedAudio) {
+        abort.signal.throwIfAborted()
+        if (record.model !== model || session?.target) return fail(403, '请求目标与当前会话不一致')
+      }
       const send = (): Promise<Response> =>
         options.fetch(responses ? '/v1/platform/responses' : '/v1/platform/messages', {
           method: 'POST',
@@ -877,11 +1007,16 @@ export function platformGateway(options: {
           signal: abort.signal,
         })
       sentAccount = platform.account
-      let upstream = await send()
+      let upstream = await dispatch(send)
       // 刚断开过一个请求（插队、停了马上再发）就被在途预留拒了：旧请求的预留几秒后才释放，等一下原样重发一次，
       // 引擎看不到这次拒绝（docs/ui/queue-jump-balance-403.md）。还被拒就照常转给引擎
       const aborted = recentAborts.get(platform.account)
-      if (upstream.status === 403 && aborted !== undefined && Date.now() - aborted <= reservationRetry.windowMs) {
+      if (
+        !singleAttempt() &&
+        upstream.status === 403 &&
+        aborted !== undefined &&
+        Date.now() - aborted <= reservationRetry.windowMs
+      ) {
         const text = await upstream.text()
         if (reservationConflict(upstream.status, text)) {
           log.info('平台的在途预留还没释放，稍后重发一次', { ...trace(), abortedMsAgo: Date.now() - aborted })
@@ -889,10 +1024,10 @@ export function platformGateway(options: {
           upstream = await send()
         } else upstream = new Response(text, { status: upstream.status, headers: upstream.headers })
       }
-      if (reviewFallback && !upstream.ok) {
+      if (!singleAttempt() && reviewFallback && !upstream.ok) {
         await upstream.body?.cancel().catch(() => {})
         log.warn('自动审核模型调不通，改用对话模型重发', { ...trace(), status: upstream.status, model })
-        body = JSON.stringify({ ...parsed, model: reviewFallback })
+        body = JSON.stringify({ ...fullBody(body, parsed), model: reviewFallback })
         model = reviewFallback
         requestId = `pixelsky-${randomUUID()}`
         headers.set('X-Client-Request-ID', requestId)
@@ -917,6 +1052,8 @@ export function platformGateway(options: {
       if (!res.headersSent)
         fail((error as { code?: unknown }).code === 'AUTH_EXPIRED' ? 401 : 502, (error as Error).message)
       else res.destroy()
+    } finally {
+      releaseAudio()
     }
   })
 }

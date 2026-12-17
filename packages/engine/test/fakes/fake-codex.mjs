@@ -287,22 +287,48 @@ const models = [
     isDefault: false,
   },
 ]
-function finish(status = 'completed') {
-  if (!turn) return
-  const together = process.env.FAKE_CODEX_GOAL_GAP === '0' && goal?.status === 'active' && !batching
-  if (together) batching = []
-  const current = turn
-  turn = null
-  clearTimeout(current.timer)
-  emit('item/completed', {
-    threadId: thread,
-    turnId: current.id,
-    item: { type: 'agentMessage', id: current.item, text: current.text },
+// 0.177.4 工具后超限：重复累计值、费用清零的窗口占位、压缩前后重复上报，再接续轮。
+const metering = process.env.FAKE_CODEX_METER
+let paid = 0,
+  windowOffset = 0
+function meteredUsage(id) {
+  const counts = n => ({
+    inputTokens: 120 * n,
+    outputTokens: 9 * n,
+    totalTokens: 129 * n,
+    cachedInputTokens: metering === 'cache' ? 20 * n : 0,
+    cacheWriteInputTokens: metering === 'cache' ? 10 * n : 0,
   })
+  const report = last =>
+    emit('thread/tokenUsage/updated', {
+      threadId: thread,
+      turnId: id,
+      tokenUsage: {
+        total: { ...counts(paid), totalTokens: windowOffset + 129 * paid },
+        last,
+        modelContextWindow: 258400,
+      },
+    })
+  if (id === compactId && windowOffset) report({ ...counts(0), totalTokens: 258271 })
+  if (id !== failedId || metering !== 'first') {
+    paid++
+    report(counts(1))
+    if (id === failedId) report(counts(1))
+    if (id === compactId) report({ ...counts(0), totalTokens: 12709 })
+  }
+  if (id === failedId && metering !== 'normal') {
+    const gap = 258400 - 129 * paid
+    paid = 0
+    windowOffset = 258400
+    report({ ...counts(0), totalTokens: gap })
+  }
+}
+function usage(id) {
+  if (metering) return meteredUsage(id)
   total += 100
   emit('thread/tokenUsage/updated', {
     threadId: thread,
-    turnId: current.id,
+    turnId: id,
     tokenUsage: {
       total: {
         inputTokens: total,
@@ -315,6 +341,23 @@ function finish(status = 'completed') {
       modelContextWindow: 128000,
     },
   })
+}
+function finish(status = 'completed') {
+  if (!turn) return
+  const together = process.env.FAKE_CODEX_GOAL_GAP === '0' && goal?.status === 'active' && !batching
+  if (together) batching = []
+  const current = turn
+  turn = null
+  clearTimeout(current.timer)
+  if (current.compact) usage(current.id)
+  emit('item/completed', {
+    threadId: thread,
+    turnId: current.id,
+    item: current.compact
+      ? { type: 'contextCompaction', id: current.item, status }
+      : { type: 'agentMessage', id: current.item, text: current.text },
+  })
+  if (!current.compact) usage(current.id)
   emit('turn/completed', { threadId: thread, turn: { id: current.id, status, error: null } })
   if (together) {
     continueGoal()
@@ -327,6 +370,53 @@ function finish(status = 'completed') {
 }
 function response(message, result) {
   out({ id: message.id, result })
+}
+// Codex 0.177.4：先确认用户输入，随后 error + turn/completed；压缩自己有另一轮。
+const overflow = process.env.FAKE_CODEX_OVERFLOW
+const tooLarge = { message: 'Codex ran out of room', codexErrorInfo: 'contextWindowExceeded' }
+let failedId, compactId
+function failure(error, status = 'failed') {
+  const { id } = turn
+  turn = null
+  emit('error', { threadId: thread, turnId: id, error, willRetry: false })
+  emit('turn/completed', { threadId: thread, turn: { id, status, error: status === 'failed' ? error : null } })
+}
+function stale(id) {
+  emit('error', { threadId: thread, turnId: id, error: { message: 'stale error' }, willRetry: false })
+  emit('turn/completed', { threadId: thread, turn: { id, status: 'failed', error: tooLarge } })
+  out({
+    id: 'stale-' + id,
+    method: 'item/commandExecution/requestApproval',
+    params: { threadId: thread, turnId: id, command: 'echo old' },
+  })
+}
+function overflowInput(m, id) {
+  const p = m.params
+  const retry = overflow === 'retry' && !p.clientUserMessageId.includes('-retry-')
+  if (!retry) failedId = id
+  const result = { turn: { id, status: 'inProgress' } }
+  if (overflow !== 'late') response(m, result)
+  turn = { id, item: 'overflow-' + id }
+  emit('turn/started', { threadId: thread, ...result })
+  const item = {
+    type: 'userMessage',
+    id: 'input-' + id,
+    clientId: overflow === 'empty-id' ? null : p.clientUserMessageId,
+    content: p.input,
+  }
+  if (overflow !== 'missing') {
+    emit('item/started', { threadId: thread, turnId: id, item })
+    emit('item/completed', { threadId: thread, turnId: id, item })
+  }
+  if (overflow === 'tool' || (metering && metering !== 'first')) {
+    const tool = { id: 'audio-read', type: 'mcpToolCall', server: 'audio', tool: 'read_audio' }
+    emit('item/started', { threadId: thread, turnId: id, item: tool })
+    emit('item/completed', { threadId: thread, turnId: id, item: { ...tool, status: 'completed' } })
+  }
+  usage(id)
+  if (overflow === 'stop-input') return
+  failure(retry || overflow === 'text' ? { message: 'contextWindowExceeded' } : tooLarge)
+  if (overflow === 'late') setTimeout(() => response(m, result), 30)
 }
 readline.createInterface({ input: process.stdin }).on('line', line => {
   let m
@@ -414,6 +504,10 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
       })
       break
     case 'config/read':
+      if (p.cwd && process.env.FAKE_CODEX_PROJECT_ERROR) {
+        rpcError(m, process.env.FAKE_CODEX_PROJECT_ERROR)
+        break
+      }
       response(m, {
         config: {
           ...(process.env.FAKE_CODEX_NO_MODEL ? {} : { model: process.env.FAKE_CODEX_CURRENT_MODEL ?? 'fake-codex' }),
@@ -439,6 +533,9 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
               }
             : {}),
           ...(process.env.FAKE_CODEX_REVIEWER ? { approvals_reviewer: process.env.FAKE_CODEX_REVIEWER } : {}),
+          ...(p.cwd && process.env.FAKE_CODEX_DEVELOPER
+            ? { developer_instructions: process.env.FAKE_CODEX_DEVELOPER }
+            : {}),
         },
         // includeLayers 时：命令行 -c 在 sessionFlags 层；FAKE_CODEX_USER_ASK 模拟用户 config.toml 里也开了同一个功能
         ...(p.includeLayers
@@ -518,6 +615,8 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
         bindProvider(thread, p.modelProvider)
       } else thread = p.threadId ?? (resumeFails() ? 'fake-thread-new' : 'fake-thread')
       if (m.method === 'thread/start') holdThread(thread)
+      if (overflow === 'opening')
+        return setTimeout(() => response(m, { thread: { id: thread, turns: [] }, ...threadReport(false) }), 180)
       response(m, {
         thread: {
           id: thread,
@@ -701,6 +800,44 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
           .filter(i => i.type === 'text')
           .map(i => i.text)
           .join('\n')
+      if (overflow === 'batch') {
+        batching = []
+        turn = { id, item: 'msg-' + next, text: 'done' }
+        const result = { turn: { id, status: 'inProgress' } }
+        response(m, result)
+        emit('turn/started', { threadId: thread, ...result })
+        finish()
+        const lines = batching
+        batching = null
+        return process.stdout.write(lines.join('\n') + '\n')
+      }
+      if (overflow && !failedId && overflow !== 'manual' && text !== 'warmup') return overflowInput(m, id)
+      if (overflow && p.clientUserMessageId?.startsWith('pixelsky-overflow-continue-')) {
+        if (overflow === 'continue-timeout') return response(m, { turn: { id, status: 'inProgress' } })
+        if (overflow === 'stop-continue-late') {
+          const current = { id, item: 'msg-' + next, text: '', waiting: true }
+          turn = current
+          response(m, { turn: { id, status: 'inProgress' } })
+          return setTimeout(() => {
+            if (turn !== current) return
+            current.waiting = false
+            emit('turn/started', { threadId: thread, turn: { id, status: 'inProgress' } })
+            if (current.cancelled) finish('interrupted')
+          }, 200)
+        }
+        if (overflow === 'continue-rpc') return rpcError(m, '502 Bad Gateway')
+        if (overflow === 'again' || overflow === 'limited') {
+          response(m, { turn: { id, status: 'inProgress' } })
+          turn = { id }
+          emit('turn/started', { threadId: thread, turn: { id, status: 'inProgress' } })
+          return failure(
+            overflow === 'again'
+              ? tooLarge
+              : { message: '429 rate limit exceeded', codexErrorInfo: 'usageLimitExceeded' },
+          )
+        }
+        if (overflow === 'late') stale(compactId)
+      }
       if (text.includes('延迟')) {
         // turn/start 的响应晚到：期间不推送任何通知，模拟开轮途中就点了停止
         turn = { id, item: 'msg-' + next, text: '收到：' + text, timer: null, slow: false }
@@ -1075,6 +1212,10 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
         emitGoal()
       }
       const current = turn
+      if (current?.waiting) {
+        current.cancelled = true
+        break
+      }
       if (current?.slow) setTimeout(() => turn === current && finish('interrupted'), 1000)
       else finish('interrupted')
       break
@@ -1132,23 +1273,43 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
       else response(m, {})
       break
     case 'thread/compact/start': {
+      if (overflow === 'compact-rpc') return rpcError(m, 'compact rejected')
+      if (overflow === 'exit') process.exit(3)
+      if (overflow === 'timeout') return response(m, {})
       const start = () => {
-        turn = { id: 'compact-' + ++next, item: 'compact-item-' + next, text: 'Compacted', timer: null }
+        turn = { id: 'compact-' + ++next, item: 'compact-item-' + next, compact: true, timer: null }
+        compactId = turn.id
+        if (overflow === 'late') stale(failedId)
         emit('turn/started', { threadId: thread, turn: { id: turn.id, status: 'inProgress' } })
         emit('item/started', { threadId: thread, turnId: turn.id, item: { type: 'contextCompaction', id: turn.item } })
+        const current = turn
+        if (overflow === 'stop-compact') return
+        if (overflow === 'error-only')
+          return emit('error', {
+            threadId: thread,
+            turnId: current.id,
+            error: { message: 'compact error only' },
+            willRetry: false,
+          })
+        current.timer = setTimeout(() => {
+          if (turn !== current) return
+          if (overflow === 'manual' || overflow === 'compact-fail') return failure(tooLarge)
+          if (overflow === 'passive') return failure({ message: 'compact failed' }, 'completed')
+          if (overflow === 'no-item') {
+            turn = null
+            return emit('turn/completed', { threadId: thread, turn: { id: current.id, status: 'completed' } })
+          }
+          finish()
+        }, 50)
       }
       // FAKE_CODEX_COMPACT_DELAY：先回应，过这么多毫秒才开始（turn/started 晚到）
       const delay = Number(process.env.FAKE_CODEX_COMPACT_DELAY) || 0
       if (delay) {
         response(m, {})
-        setTimeout(() => {
-          start()
-          setTimeout(() => finish(), 50)
-        }, delay)
+        setTimeout(start, delay)
       } else {
         start()
         response(m, {})
-        setTimeout(() => finish(), 50)
       }
       break
     }

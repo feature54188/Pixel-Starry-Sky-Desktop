@@ -5,6 +5,7 @@ import type { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { CHAT_PROJECT_ID } from '@pixelsky/protocol'
 import { describe, expect, it, vi } from 'vitest'
 import type { DelegationTask, DelegationTemplate } from '../../shared/types/delegation'
+import * as delegation from '../core/delegation/service'
 import { delegationFixture, listener, templates } from './delegation-fixtures.test-support'
 
 type ToolTask = Pick<DelegationTask, 'id' | 'sessionId' | 'templateId' | 'engine' | 'status' | 'result' | 'error'>
@@ -210,6 +211,7 @@ describe('跨引擎派遣：MCP 回环 → 会话宿主 → CLI 协议 → 任�
     ] as const) {
       expect((await second.callTool({ name, arguments: args })).isError, name).toBe(true)
     }
+    expect(await call(first, 'wait_subagent', { taskId, timeoutMs: 10 })).toMatchObject({ status: 'running' })
     expect(await call(first, 'read_subagent', { taskId })).toMatchObject({ status: 'running' })
     const other = await call(second, 'spawn_subagent', { prompt: '编译检查慢' })
     await streaming(other.sessionId)
@@ -224,5 +226,208 @@ describe('跨引擎派遣：MCP 回环 → 会话宿主 → CLI 协议 → 任�
     expect(await call(second, 'list_subagents')).toMatchObject([{ id: other.id, status: 'completed' }])
     const follow = await first.callTool({ name: 'send_subagent', arguments: { taskId: other.id, prompt: '越界跟进' } })
     expect(follow.isError).toBe(true)
+  }, 15000)
+})
+
+const platform = { model: templates[0].model, platform: { groupId: '42', account: 'test@example.invalid' } }
+const custom = { model: 'gpt-test-custom', provider: { id: 'fixture-codex' } }
+
+describe('Codex 本机接管：真实设置、扩展和 CLI 启动', () => {
+  it.each([platform, custom])(
+    '$model 无模板时同线路独立派发，子进程不递归，结果可读并可跟进',
+    async route => {
+      const { host, codexParent, connect, launches, checkCodexDispatch, codexPid, store, checkLaunch, server } =
+        await delegationFixture()
+      const owner = codexParent(route)
+      const client = await connect(owner)
+      expect(launches.get(owner.id)?.codexDelegation).toBe('managed')
+      checkCodexDispatch('managed')
+      const listed = await call<{ id: string; engine: string }[]>(client, 'list_subagent_templates')
+      expect(listed).toMatchObject([{ engine: 'codex' }])
+      expect(JSON.stringify(listed)).not.toContain(platform.platform.account)
+      expect(JSON.stringify(listed)).not.toContain(custom.provider.id)
+      const task = await call(client, 'spawn_subagent', { templateId: listed[0].id, prompt: '第一轮核对' })
+      const taskId = task.id
+      expect(await wait(client, taskId)).toMatchObject({ status: 'completed', result: '收到：第一轮核对' })
+      const child = host.record(task.sessionId)!
+      expect(child).toMatchObject({
+        engine: 'codex',
+        delegationParentId: owner.id,
+        model: owner.model,
+        provider: owner.provider ?? null,
+        platform: owner.platform ?? null,
+        permissionMode: 'ask',
+      })
+      expect(codexPid(owner.id)).not.toBe(codexPid(child.id))
+      checkLaunch(child)
+      expect(await server.entry(child)).toBeNull()
+      const workerThread = checkCodexDispatch('worker')
+      await call(client, 'send_subagent', { taskId, prompt: '跟进核对' })
+      expect(await wait(client, taskId)).toMatchObject({ status: 'completed' })
+      expect(checkCodexDispatch('worker')).toBe(workerThread)
+      expect(await call(client, 'read_subagent', { taskId })).toMatchObject({
+        sessionId: child.id,
+        result: '收到：跟进核对',
+      })
+      expect(store.get().templates).toEqual([])
+      expect(host.sessions()).toHaveLength(2)
+    },
+    15000,
+  )
+
+  it('接管时保留额外目录、原有项目指令及逐次审批，调度说明单独传递', async () => {
+    const { codexParent, connect, checkCodexDispatch } = await delegationFixture({ extraFolder: true })
+    await connect(codexParent(platform))
+    checkCodexDispatch('managed')
+  })
+
+  it('显式派给 Claude，审批留在子会话，批准后才能收回结果并跟进', async () => {
+    const { host, codexParent, connect, checkLaunch, launches, checkCodexDispatch } = await configured()
+    const owner = codexParent(platform)
+    const client = await connect(owner)
+    expect(launches.get(owner.id)?.codexDelegation).toBe('managed')
+    checkCodexDispatch('managed')
+    const listed = await call<{ id: string }[]>(client, 'list_subagent_templates')
+    expect(listed.map(item => item.id).sort()).toEqual(['compiler', 'editor'])
+    const task = await call(client, 'spawn_subagent', { templateId: 'editor', prompt: '写文件' })
+    const taskId = task.id
+    expect(await wait(client, taskId)).toMatchObject({ engine: 'claude', status: 'waiting' })
+    expect(host.open(owner.id).pending).toEqual([])
+    const child = host.open(task.sessionId)
+    expect(child.pending).toHaveLength(1)
+    expect(child.record.permissionMode).toBe('ask')
+    expect(launches.get(task.sessionId)?.codexDelegation).toBeUndefined()
+    await host.answer(task.sessionId, child.pending[0].requestId, { type: 'allow' })
+    expect(await wait(client, taskId)).toMatchObject({ status: 'completed', result: '完成' })
+    checkLaunch(host.record(task.sessionId)!)
+    await call(client, 'send_subagent', { taskId, prompt: '复核文案' })
+    expect(await wait(client, taskId)).toMatchObject({ status: 'completed' })
+    expect(await call(client, 'read_subagent', { taskId })).toMatchObject({
+      sessionId: task.sessionId,
+      result: '收到：复核文案',
+    })
+  }, 15000)
+
+  it('自有默认不接管，同一入口切换 all 和 off 均换进程并保留 MCP', async () => {
+    const { parent, connect, launches, checkCodexDispatch, codexPid, store } = await configured()
+    const owner = parent('codex')
+    await connect(owner)
+    const original = launches.get(owner.id)!
+    expect(original.codexDelegation).toBeUndefined()
+    const threadId = checkCodexDispatch('ordinary')
+    expect(threadId).toBeTruthy()
+    const first = codexPid(owner.id)
+    store.set({ ...store.get(), codexDispatch: 'all' })
+    await connect(owner)
+    expect(launches.get(owner.id)?.codexDelegation).toBe('managed')
+    expect(checkCodexDispatch('managed')).toBe(threadId)
+    const second = codexPid(owner.id)
+    expect(second).not.toBe(first)
+    store.set({ ...store.get(), codexDispatch: 'off' })
+    const client = await connect(owner)
+    expect(codexPid(owner.id)).not.toBe(second)
+    expect(launches.get(owner.id)?.key).toBe(original.key)
+    expect(launches.get(owner.id)?.codexDelegation).toBeUndefined()
+    expect(checkCodexDispatch('released')).toBe(threadId)
+    expect(await call(client, 'list_subagents')).toEqual([])
+  }, 15000)
+
+  it.each(['omp', 'dot'] as const)(
+    '排队 Codex 后切到 %s：旧队列项禁用派发，新引擎正常接手',
+    async engine => {
+      const { host, extensions, codexParent, launches, codexPid, checkCodexDispatch, codexInputs, outcomes } =
+        await delegationFixture()
+      const prepare = vi.spyOn(extensions, 'prepare')
+      const { id } = codexParent(platform)
+      await host.send(id, '首轮等待审批')
+      await vi.waitFor(() => expect(host.open(id).pending).toHaveLength(1), { timeout: 5000 })
+      const firstPid = codexPid(id)
+      expect(launches.get(id)?.codexDelegation).toBe('managed')
+      checkCodexDispatch('managed')
+      await host.send(id, '排队的 Codex 消息等待审批')
+      await host.update(id, { engine, model: null, platform: null })
+      const snapshot = host.open(id)
+      expect(snapshot.record).toMatchObject({ engine: 'codex', nextEngine: engine, platform: null })
+      expect(snapshot.queue[1]).toMatchObject({ status: 'queued', settings: { engine: 'codex', ...platform } })
+      await host.answer(id, snapshot.pending[0].requestId, { type: 'allow' })
+      await vi.waitFor(
+        () => {
+          expect(outcomes(id)).toEqual(['completed'])
+          expect(host.open(id).pending).toHaveLength(1)
+        },
+        { timeout: 5000 },
+      )
+      expect(prepare).toHaveBeenLastCalledWith(
+        expect.objectContaining({ engine: 'codex', nextEngine: engine, ...platform }),
+      )
+      expect(codexInputs().at(-1)).toContainEqual(
+        expect.objectContaining({ type: 'text', text: '排队的 Codex 消息等待审批' }),
+      )
+      expect(codexPid(id)).not.toBe(firstPid)
+      checkCodexDispatch('unavailable')
+      expect(launches.get(id)?.codexDelegation).toBe('unavailable')
+
+      await host.send(id, '切换后的消息')
+      await host.answer(id, host.open(id).pending[0].requestId, { type: 'allow' })
+      await vi.waitFor(() => expect(outcomes(id)).toEqual(['completed', 'completed', 'completed']), { timeout: 5000 })
+      expect(prepare).toHaveBeenLastCalledWith(expect.objectContaining({ engine, nextEngine: null, platform: null }))
+      expect(launches.get(id)?.codexDelegation).toBeUndefined()
+      expect(launches.get(id)?.key).not.toContain('pixelsky_delegation')
+      expect(host.open(id).record.engine).toBe(engine)
+      expect(codexInputs()).toHaveLength(2)
+    },
+    15000,
+  )
+
+  it('下一轮不能委派时，归档、非本机、自有默认和 off 仍不接管', async () => {
+    const { extensions, codexParent, server, store } = await delegationFixture()
+    const entry = vi.spyOn(server, 'entry')
+    const queued = { ...codexParent(platform), nextEngine: 'omp' as const }
+    for (const record of [
+      { ...queued, archivedAt: 1 },
+      { ...queued, id: 'ssh-abc~other' },
+      { ...queued, projectId: 'wsl-abc~other' },
+      { ...queued, platform: null },
+    ]) {
+      expect((await extensions.prepare(record)).codexDelegation).toBeUndefined()
+    }
+    store.set({ ...store.get(), codexDispatch: 'off' })
+    expect((await extensions.prepare(queued)).codexDelegation).toBeUndefined()
+    expect(entry).not.toHaveBeenCalled()
+  })
+
+  it('本机服务构造失败仍关闭原生派发，off 保留原启动参数', async () => {
+    const constructor = vi.spyOn(delegation, 'DelegationService').mockImplementationOnce(function () {
+      throw new Error('fixture')
+    })
+    const { codexParent, runParent, checkCodexDispatch, store } = await delegationFixture().finally(() =>
+      constructor.mockRestore(),
+    )
+    const owner = codexParent(platform)
+    expect((await runParent(owner)).codexDelegation).toBe('unavailable')
+    checkCodexDispatch('unavailable')
+    store.set({ ...store.get(), codexDispatch: 'off' })
+    expect((await runParent(owner)).codexDelegation).toBeUndefined()
+    checkCodexDispatch('released')
+  })
+
+  it('频道尚未就绪时禁用派发，就绪后恢复；全停用不换线路或恢复原生', async () => {
+    const { context, codexParent, runParent, checkCodexDispatch, connect, store } = await delegationFixture()
+    const owner = codexParent(platform)
+    const channels = context.channels
+    context.channels = null
+    const unavailable = await runParent(owner)
+    expect(unavailable.codexDelegation).toBe('unavailable')
+    checkCodexDispatch('unavailable')
+    context.channels = channels
+    await connect(owner)
+    checkCodexDispatch('managed')
+    store.set({ ...store.get(), templates: templates.map(template => ({ ...template, enabled: false })) })
+    const disabled = await runParent(owner)
+    expect(disabled.codexDelegation).toBe('unavailable')
+    checkCodexDispatch('unavailable')
+    store.set({ ...store.get(), codexDispatch: 'off' })
+    expect((await runParent(owner)).codexDelegation).toBeUndefined()
+    checkCodexDispatch('released')
   }, 15000)
 })

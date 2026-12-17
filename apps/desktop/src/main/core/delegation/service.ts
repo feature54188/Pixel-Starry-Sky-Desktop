@@ -15,6 +15,7 @@ import {
   type DelegationTemplate,
 } from '../../../shared/types/delegation'
 import { resolveDelegationAttachments } from './attachments'
+import { effectiveSettings, managedRoute } from './policy'
 import { clip, finished, TaskRecords, type Entry } from './records'
 import { canDelegateAuto, checkTemplate, childOf, createChild, matches, ownUser, parentRecord, round } from './session'
 
@@ -86,6 +87,10 @@ export class DelegationService {
     }
   }
 
+  get disabled(): boolean {
+    return this.closed || this.records.disabled
+  }
+
   private track(entry: Entry, seq: number): Run {
     const run: Run = { entry, seq, turnId: null, waiters: new Set() }
     this.runs.set(entry.task.sessionId, run)
@@ -97,7 +102,7 @@ export class DelegationService {
   }
 
   private parent(parentId: string, launching = false) {
-    if (this.closed || this.records.disabled) throw new Error('子任务服务不可用')
+    if (this.disabled) throw new Error('子任务服务不可用')
     const parent = parentRecord(this.host, parentId, launching)
     if (launching && this.options.channelAllowed?.(parentId) === false) throw new Error('当前会话不能派发子任务')
     return parent
@@ -179,22 +184,35 @@ export class DelegationService {
     attachmentIds?: readonly string[],
     previous?: Entry,
   ): Promise<DelegationTask> {
-    this.parent(parentId, true)
+    const owner = this.parent(parentId, true)
     if (typeof prompt !== 'string' || !prompt.trim() || prompt.length > 1_000_000 || prompt.includes('\0'))
       throw new Error('子任务内容无效')
     if (attachmentIds !== undefined && (!Array.isArray(attachmentIds) || !attachmentIds.length))
       throw new DelegationDispatchError('expired')
     const id = previous?.task.id ?? randomUUID()
-    const initial = this.options.settings()
+    const initial = effectiveSettings(this.options.settings(), owner)
+    const route = managedRoute(initial, owner)
     if (!initial.templates.some(item => item.enabled && (templateId === undefined || item.id === templateId)))
       throw new Error('子任务模板不可用')
     const limit = initial.maxConcurrent
     if (this.selecting.has(id) || !(this.runs.size + this.selecting.size < limit)) throw new Error('子任务并发已达上限')
     const reservation = Symbol()
     this.selecting.set(id, reservation)
-    const confirm = () => {
+    const confirm = (selected?: DelegationTemplate) => {
       if (this.selecting.get(id) !== reservation) throw unavailable()
-      return this.parent(parentId, true)
+      const parent = this.parent(parentId, true)
+      const settings = effectiveSettings(this.options.settings(), parent)
+      const stored = route && this.host.loaded?.(parentId)?.record
+      if (route !== managedRoute(settings, parent) || (stored && route !== managedRoute(settings, stored)))
+        throw new Error('父会话的调度线路已变更')
+      if (
+        selected &&
+        ![initial, settings].every(config =>
+          config.templates.some(item => item.id === selected.id && item.enabled && sameTarget(item, selected)),
+        )
+      )
+        throw new Error('子任务模板已变更')
+      return { parent, settings }
     }
     try {
       const ids = attachmentIds === undefined ? undefined : [...attachmentIds]
@@ -207,22 +225,15 @@ export class DelegationService {
         if (error instanceof DelegationDispatchError) throw error
         throw new Error('未能匹配可用模板，请检查并明确指定模板')
       }
-      if (ids) confirm()
       checkTemplate(template, templateId, previous)
+      if (ids) confirm(template)
       if (!supportsDelegationInput(template, kinds)) throw new DelegationDispatchError('unsupported')
       const resolved = ids ? await this.resolve(parentId, ids) : undefined
       if (resolved && resolved.kinds.some((kind, index) => kind !== kinds[index]))
         throw new DelegationDispatchError('expired')
-      const parent = confirm()
-      const settings = this.options.settings()
+      const { parent, settings } = confirm(template)
       if (this.runs.size >= settings.maxConcurrent) throw new Error('子任务并发已达上限')
       if (!(settings.timeoutMinutes > 0 && settings.timeoutMinutes <= 180)) throw new Error('子任务超时设置无效')
-      if (
-        ![initial, settings].every(config =>
-          config.templates.some(item => item.id === template.id && item.enabled && sameTarget(item, template)),
-        )
-      )
-        throw new Error('子任务模板已变更')
       if (previous && this.owned(parentId, id) !== previous) throw unavailable()
       const sessionId = previous?.task.sessionId ?? createChild(this.host, parent, template).id
       const now = Date.now()
@@ -255,7 +266,7 @@ export class DelegationService {
         throw unavailable()
       }
       const { snapshot, seq } = opened
-      const latestParent = confirm()
+      const { parent: latestParent } = confirm(template)
       if (!childOf(latestParent, snapshot.record, sessionId) || !matches(snapshot.record, entry)) throw unavailable()
       if (
         snapshot.state !== 'idle' ||

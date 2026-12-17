@@ -2,7 +2,7 @@
 import { describe, expect, it } from 'vitest'
 import { readdirSync, readFileSync } from 'node:fs'
 import { join, relative, sep } from 'node:path'
-import { allMessages } from '../../../shared/i18n/translate'
+import { allMessages, translateMessage } from '../../../shared/i18n/translate'
 import { catalog } from '../../../shared/i18n/catalog'
 import { systemMessages } from '../../../shared/i18n/systemMessages'
 import { pluginMessages } from '../../../shared/i18n/pluginMessages'
@@ -324,6 +324,40 @@ function extractStrings(code: string): Array<{ value: string; start: number }> {
 }
 
 describe('i18n 防回归', () => {
+  it.each([
+    [
+      '上下文或请求过大，正在自动压缩。压缩成功后将继续当前任务。',
+      'The context or request is too large. Codex is compacting the context automatically and will resume the task if successful.',
+    ],
+    ['无法确认 Codex 是否已完成上下文压缩', 'Codex context compaction was not confirmed'],
+    ['Codex 上下文压缩超时', 'Codex context compaction timed out'],
+    ['Codex 继续任务时返回的轮次与预期不符', 'Codex continuation turn mismatch'],
+    ['错误：Codex 继续任务时返回的轮次与预期不符', 'Error Codex continuation turn mismatch'],
+    ['Codex 未响应启动上下文压缩的请求', 'Codex did not respond: thread/compact/start'],
+    ['错误：Codex 未响应启动上下文压缩的请求', 'Error Codex did not respond: thread/compact/start'],
+    ['Codex 未响应本轮启动请求', 'Codex did not respond: turn/start'],
+    ['错误：Codex 未响应本轮启动请求', 'Error Codex did not respond: turn/start'],
+    ['Codex 本轮执行失败', 'Codex turn failed'],
+  ])('Codex 自动压缩提示按界面语言显示：%s', (zh, en) => {
+    for (const source of [zh, en]) {
+      expect(translateMessage(source, 'zh-CN')).toBe(zh)
+      expect(translateMessage(source, 'en-US')).toBe(en)
+    }
+  })
+
+  it('其他 Codex 请求的错误保留原文和 Error 前缀', () => {
+    const error = 'Error Codex did not respond: thread/read'
+    expect(translateMessage(error, 'zh-CN')).toBe(error)
+  })
+
+  it('请求重试提示说明 Codex 超限恢复的次数、费用和续发内容', () => {
+    const { zh, en } = allMessages['settings.models.RequestRetrySettings.appliesToClaudeCode']
+    expect(zh).toMatch(/默认每轮.*一次.*可能计费.*0 关闭.*客户端只发「继续」.*不重放/)
+    expect(en).toMatch(
+      /By default.*once per regular turn.*may incur charges.*off at 0.*app sends only “Continue” without replaying/,
+    )
+  })
+
   it('各词典之间没有重复 key（白名单除外）', () => {
     const owners = new Map<string, string[]>()
     for (const [name, dict] of Object.entries(dictionaries)) {

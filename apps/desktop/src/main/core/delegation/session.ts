@@ -10,21 +10,11 @@ import {
   type TurnOutcome,
 } from '@pixelsky/protocol'
 import { sameTarget, type DelegationTemplate } from '../../../shared/types/delegation'
+import { delegationParent } from './policy'
 import { clip, validEngine, validSource, type Entry } from './records'
 
 function validParent(parent: SessionRecord, id: string, launching: boolean): boolean {
-  return (
-    parent.id === id &&
-    !id.includes('~') &&
-    !parent.projectId.includes('~') &&
-    parent.archivedAt == null &&
-    parent.delegationParentId == null &&
-    resolveModelCapabilities(parent).delegationParent &&
-    (!parent.nextEngine ||
-      resolveModelCapabilities({ engine: parent.nextEngine, model: parent.model }).delegationParent) &&
-    !parent.branch?.copyRemoved &&
-    (!launching || parent.permissionMode !== 'plan')
-  )
+  return parent.id === id && delegationParent(parent) && (!launching || parent.permissionMode !== 'plan')
 }
 
 export function parentRecord(host: EngineHost, id: string, launching = false): SessionRecord {

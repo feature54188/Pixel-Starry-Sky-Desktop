@@ -53,6 +53,10 @@ export interface SessionContext {
   extensions?: import('@pixelsky/protocol').ExtensionLaunch
   /** 本轮的请求重试策略，创建会话连接时固定，null 跟随引擎。 */
   maxRetries?: number | null
+  /** 本机引擎在同一轮压缩后继续，沿用宿主的界面语言。 */
+  continueText?: () => string
+  /** 仅当前用户轮可接手续跑。返回 true 后宿主不再为这轮排自动重试。 */
+  beginOverflowRecovery?(turnId: string): boolean
   /** 当前的会话记录（cwd、设置、引擎会话 id 都从这里取最新值） */
   record(): SessionRecord
   /** 自动审核权限请求；返回 null 时交给用户处理。 */

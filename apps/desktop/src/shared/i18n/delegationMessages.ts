@@ -6,13 +6,38 @@ export const delegationMessages = {
     en: 'The main model in Codex, Claude, Pixel or Antigravity can call a tool to match tasks to enabled templates by specialty. OMP can only receive tasks. Dot is not supported.',
   },
   caution: {
-    zh: '任务在本机独立子会话中运行，不跨设备。同一项目内会共用工作目录，避免同时改写同一文件。权限为「问我」，请在子会话中审批。',
-    en: 'Child sessions run on this computer only. Sessions in the same project share a working directory. Avoid editing the same file in parallel. Permissions are set to Ask. Review requests in the child session.',
+    zh: '子会话仅在本机运行，同一项目共用工作目录，请避免同时改写同一文件。需要人工审批时，请打开子会话处理。',
+    en: 'Child sessions run locally and share the project folder. Avoid editing the same file in parallel. Open the child session for manual approvals.',
   },
-  empty: { zh: '尚未添加调度模板', en: 'No delegation templates yet' },
+  dispatchScope: { zh: 'Codex 调度接管范围', en: 'Manage Codex delegation' },
+  nextTurn: { zh: '下一轮生效', en: 'Applies next turn' },
+  dispatchGateway: { zh: '平台和自定义接口', en: 'Platform and custom APIs' },
+  dispatchAll: { zh: '所有 Codex 来源', en: 'All Codex sources' },
+  dispatchOff: { zh: '不接管', en: 'Keep native delegation' },
+  managed: {
+    zh: '接管后，子任务在本机独立会话中运行并返回文本结果，可能产生额外用量。',
+    en: 'Managed subtasks run in separate local sessions, return text results and may count toward your usage.',
+  },
+  temporaryTemplate: {
+    zh: '无已保存模板时，临时模板沿用主会话的来源和模型。',
+    en: 'If no templates are saved, a temporary one uses the parent session’s source and model.',
+  },
+  savedTemplates: {
+    zh: '仅使用已启用且可用的模板。全部停用后不会自动切换来源。',
+    en: 'Only enabled, available templates are used. Disabling them all pauses delegation without switching sources.',
+  },
+  allDisabled: {
+    zh: '所有模板均已停用，接管范围内暂停派发，不会自动切换来源或恢复原生调度。',
+    en: 'All templates are disabled. Managed tasks cannot start. Codex will not switch sources or fall back to native delegation.',
+  },
+  keepNative: {
+    zh: '保留 Codex 原生调度，不影响已有的 MCP 调度工具。',
+    en: 'Codex keeps its native delegation. Existing MCP delegation tools are unaffected.',
+  },
+  empty: { zh: '暂无已保存的模板', en: 'No saved templates yet' },
   noModels: {
-    zh: '没有可用模型，请先在模型通道中配置来源。',
-    en: 'No models available. Configure a source in Model channels first.',
+    zh: '没有可用于新建模板的模型，请先在模型通道中配置来源。',
+    en: 'No models available for new templates. Configure a source in Model channels first.',
   },
   unavailable: { zh: '不可用', en: 'Unavailable' },
   reselect: {
@@ -32,7 +57,10 @@ export const delegationMessages = {
   timeout: { zh: '超时', en: 'Timeout' },
   timeoutMinutes: { zh: '超时（分钟）', en: 'Timeout (minutes)' },
   integers: { zh: '请填写范围内的整数。', en: 'Enter whole numbers within the indicated ranges.' },
-  loadFailed: { zh: '无法加载调度设置。', en: 'Could not load delegation settings.' },
+  loadFailed: {
+    zh: '无法加载调度设置。请检查 delegation.json 后重试。',
+    en: 'Could not load delegation settings. Check delegation.json and try again.',
+  },
   catalogFailed: { zh: '无法加载可用模型。', en: 'Could not load available models.' },
   refresh: { zh: '刷新可用模型', en: 'Refresh available models' },
   saveFailed: { zh: '未能保存，请重试。', en: 'Could not save. Please try again.' },

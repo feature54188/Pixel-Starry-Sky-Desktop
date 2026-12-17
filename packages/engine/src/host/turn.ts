@@ -317,6 +317,21 @@ export class HostTurn {
     return adapter.createSession({
       extensions,
       maxRetries,
+      continueText: this.ctx.opts.continueText,
+      beginOverflowRecovery: turnId => {
+        const turn = rt.turn
+        if (
+          turn?.turnId !== turnId ||
+          turn.resume ||
+          !turn.delivered ||
+          turn.overflowRecovery ||
+          rt.stopping ||
+          this.ctx.closing
+        )
+          return false
+        turn.overflowRecovery = true
+        return true
+      },
       record: () => ({ ...m.sessions.runtime(id).snapshot.record, ...(m.sessions.runtime(id).execution ?? {}) }),
       reviewApproval: async request => {
         const review = this.ctx.opts.reviewApproval

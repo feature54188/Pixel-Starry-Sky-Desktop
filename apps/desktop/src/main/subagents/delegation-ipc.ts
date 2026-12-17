@@ -1,8 +1,9 @@
 import { logger, type EngineHost } from '@pixelsky/engine'
 import type { HostEvent } from '@pixelsky/protocol'
 import type { AppContext } from '../app/context'
+import { effectiveSettings } from '../core/delegation/policy'
 import { DelegationService } from '../core/delegation/service'
-import { delegationParent, delegationServer } from '../engine/delegation-mcp'
+import { codexManager, delegationParent, delegationServer } from '../engine/delegation-mcp'
 import * as ipc from '../ipc/guard'
 import { delegationCatalog } from './catalog'
 import { availableTemplates, DelegationStore, selectTemplate } from './templates'
@@ -16,16 +17,16 @@ function identifier(raw: unknown): string {
 
 export function initDelegation(ctx: AppContext, host: EngineHost, settingsDir: string, directory: string) {
   const store = new DelegationStore(settingsDir)
-  const settings = () => store.get()
+  const settings = () => store.snapshot()
   const changed = () => ctx.events.broadcast('delegation:changed')
-  const available = async () => {
-    const options = await delegationCatalog(ctx, settings())
-    return availableTemplates(settings(), options)
-  }
-  const channelAllowed = (parentId: string): boolean => {
-    if (!ctx.channels) return false
-    const member = ctx.channels.sessionMember(parentId)
-    return !member?.isolated && !member?.tools
+  const channelAllowed = (parentId: string): boolean | undefined => {
+    if (!ctx.channels) return undefined
+    try {
+      const member = ctx.channels.sessionMember(parentId)
+      return !member?.isolated && !member?.tools
+    } catch {
+      return undefined
+    }
   }
   const parent = (raw: unknown): string | null => {
     if (typeof raw === 'string' && raw.includes('~')) return null
@@ -33,12 +34,19 @@ export function initDelegation(ctx: AppContext, host: EngineHost, settingsDir: s
     const record = host.record(id)
     return record && record.id === id && delegationParent(record) && channelAllowed(id) ? id : null
   }
+  const available = async (parentId: string) => {
+    const record = host.record(parentId)
+    if (!store.canDispatch || !record || record.id !== parentId || !channelAllowed(parentId)) return []
+    const config = effectiveSettings(store.get(), record)
+    if (!config.templates.some(template => template.enabled)) return []
+    return availableTemplates(config, await delegationCatalog(ctx, config))
+  }
   let service: DelegationService | null = null
   const tasks = (): DelegationService => {
     if (!service) throw new Error('子任务服务不可用')
     return service
   }
-  ipc.handle('delegation:get', settings)
+  ipc.handle('delegation:get', () => store.get())
   ipc.handle('delegation:set', (_event, input: unknown) => {
     const saved = store.set(input)
     changed()
@@ -59,10 +67,11 @@ export function initDelegation(ctx: AppContext, host: EngineHost, settingsDir: s
     service = new DelegationService({
       host,
       directory,
-      settings,
-      channelAllowed,
+      // 选择、附件复核和创建子会话之间可能发生外部修改，派发时必须读到有效配置。
+      settings: () => store.get(),
+      channelAllowed: id => channelAllowed(id) === true,
       choose: async (prompt, templateId, parentId, kinds) => {
-        const templates = await available()
+        const templates = await available(parentId)
         if (!parent(parentId)) throw new Error('当前会话不能使用子任务')
         return selectTemplate(templates, prompt, templateId, kinds)
       },
@@ -70,9 +79,21 @@ export function initDelegation(ctx: AppContext, host: EngineHost, settingsDir: s
     })
   } catch {
     log.warn('子任务服务初始化失败')
-    return null
+    return {
+      managesCodex: codexManager({ settings, channelAllowed }),
+      entry: async () => null,
+      close() {},
+      async recover() {},
+    }
   }
-  const server = delegationServer({ host, service, settings, available, channelAllowed })
+  const server = delegationServer({
+    host,
+    service,
+    settings,
+    available,
+    channelAllowed,
+    canDispatch: () => store.canDispatch,
+  })
   const onEvent = (event: HostEvent): void => {
     try {
       service?.event(event)
@@ -91,6 +112,7 @@ export function initDelegation(ctx: AppContext, host: EngineHost, settingsDir: s
   ctx.lifecycle.onShutdown(close)
   return {
     entry: server.entry,
+    managesCodex: server.managesCodex,
     close,
     async recover() {
       try {

@@ -97,6 +97,8 @@ export const codexMcpName = (name: string): string => name.replace(/[^A-Za-z0-9_
 
 export interface ExtensionLaunch {
   codexConfig?: Record<string, unknown>
+  /** 由宿主决定，不从 MCP 名推断。三种状态都禁用 Codex 原生派发，只有 managed 可使用本机调度。 */
+  codexDelegation?: 'managed' | 'worker' | 'unavailable'
   /** 只加进引擎进程环境的变量（MCP 凭据），配置里按名字引用，不进命令行 */
   env?: Record<string, string>
   skillRoots?: string[]
