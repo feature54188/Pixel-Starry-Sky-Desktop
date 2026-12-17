@@ -215,6 +215,8 @@ export interface SessionRecord extends SessionSettings {
   id: string
   projectId: string
   delegationParentId?: string
+  /** 仅供委派子会话使用。旧记录缺省时保留原权限和原有审核限制 */
+  delegationPermission?: 'inherit' | 'custom'
   /** 工作目录（创建时从项目复制，项目路径以后变了也不影响已有会话） */
   cwd: string
   /** 项目的附加文件夹（创建时从项目复制，之后给项目加减文件夹不影响已有会话；docs/ui/multi-root-projects.md §3.2） */

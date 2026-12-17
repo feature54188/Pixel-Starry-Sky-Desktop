@@ -10,6 +10,7 @@ import type {
   GoalAction,
   InterruptOptions,
   SessionGoal,
+  SessionRecord,
   Item,
   SendReceipt,
   McpOp,
@@ -18,6 +19,7 @@ import type {
   TaskOutput,
 } from '@pixelsky/protocol'
 import {
+  ENGINES,
   GOAL_NO_ENGINE,
   GOAL_NO_PROCESS,
   codedError,
@@ -27,7 +29,7 @@ import {
 } from '@pixelsky/protocol'
 import { queueSettings, sameQueueSettings } from '../queue'
 import type { EngineAdapter, EngineSession } from '../adapter'
-import type { HostContext, TurnTrack } from './context'
+import type { HostContext, Runtime, TurnTrack } from './context'
 import { mergeContext } from './branch'
 import { nextQueued, reconnectedCount } from './queue'
 import { NEW_TITLE, titleFrom } from './title'
@@ -37,6 +39,18 @@ export class HostTurn {
   private readonly answering = new Map<string, Promise<void>>()
   readonly nativeReviewTurns = new WeakSet<TurnTrack>()
   constructor(private readonly ctx: HostContext) {}
+
+  clearExecution(rt: Runtime): void {
+    const execution = rt.execution
+    if (!execution) return
+    rt.execution = null
+    if (
+      !execution.delegationParentId &&
+      (execution.permissionMode !== rt.snapshot.record.permissionMode ||
+        execution.planReturn !== rt.snapshot.record.planReturn)
+    )
+      this.ctx.m.sessions.syncDelegatedPermissions(rt.snapshot.record.id)
+  }
 
   async pump(id: string): Promise<void> {
     const { ctx } = this
@@ -85,7 +99,41 @@ export class HostTurn {
       const plan = m.queue.reconnectPlan(id, item)
       if (plan.kind === 'fail') throw new Error(plan.error)
       const resume = plan.kind === 'resume'
-      let record = { ...rt.snapshot.record, ...settings }
+      let record: SessionRecord = { ...rt.snapshot.record, ...settings }
+      const delegationStart = record.delegationParentId
+        ? {
+            parentId: record.delegationParentId,
+            permissionMode: record.permissionMode,
+            planReturn: record.planReturn,
+            delegationPermission: record.delegationPermission,
+            auto: record.permissionMode === 'auto',
+            autoTarget: record.permissionMode === 'auto' ? m.settings.autoReviewTarget() : null,
+          }
+        : null
+      const checkChildGrant = (candidate: SessionRecord): void => {
+        if (!delegationStart) return
+        const samePermission = (value: SessionRecord) =>
+          value.delegationParentId === delegationStart.parentId &&
+          value.permissionMode === delegationStart.permissionMode &&
+          value.planReturn === delegationStart.planReturn &&
+          value.delegationPermission === delegationStart.delegationPermission
+        const authorized = (value: SessionRecord) => {
+          const mode = value.permissionMode === 'plan' ? value.planReturn : value.permissionMode
+          return m.sessions.childGrant(value) === mode
+        }
+        if (
+          !samePermission(rt.snapshot.record) ||
+          !samePermission(candidate) ||
+          !authorized(rt.snapshot.record) ||
+          !authorized(candidate)
+        )
+          throw new Error('子会话权限已变更，请重新发送')
+        if (
+          delegationStart.auto &&
+          JSON.stringify(delegationStart.autoTarget) !== JSON.stringify(m.settings.autoReviewTarget())
+        )
+          throw new Error('自动审核目标已变更，请重新发送')
+      }
       const adapter = ctx.adapters[record.engine]
       if (!adapter) throw new Error('这个引擎暂不支持')
       const info = await (adapter.infoForSession?.(record) ?? adapter.info())
@@ -109,8 +157,7 @@ export class HostTurn {
       const maxRetries = m.settings.file.maxRetries
       // 在换引擎之后准备：新引擎的第一条消息就带上按新记录（engineSessions 等）决定的扩展
       const extensions = (preparedExtensions = await ctx.opts.extensions?.(record))
-      const autoTarget =
-        record.delegationParentId && record.permissionMode === 'auto' ? m.settings.autoReviewTarget() : null
+      const autoTarget = delegationStart?.autoTarget ?? null
       const launch =
         m.settings.launchKey(record.engine, record.engine === 'dot' ? record.dot?.account : undefined) +
         m.settings.modelLaunchKey(record) +
@@ -129,9 +176,16 @@ export class HostTurn {
         await m.sessions.closeForSwitch(id, old, rt.sessionSource !== source ? 'source' : 'restart')
       }
       if (!stillCurrent()) return
+      checkChildGrant(record)
       m.sessions.checkDelegationSettings(rt.snapshot.record, settings)
       // 执行设置里的引擎就是正在用的这个，nextEngine（还没生效的选择）不带进来
       rt.execution = { ...rt.snapshot.record, ...settings, nextEngine: null }
+      if (
+        !rt.execution.delegationParentId &&
+        (rt.execution.permissionMode !== rt.snapshot.record.permissionMode ||
+          rt.execution.planReturn !== rt.snapshot.record.planReturn)
+      )
+        m.sessions.syncDelegatedPermissions(id)
       if (!rt.session) {
         rt.sessionSource = source
         rt.sessionMaxRetries = maxRetries
@@ -172,15 +226,17 @@ export class HostTurn {
       }
       let nativeReview = false
       if (rt.execution.delegationParentId) {
-        m.sessions.checkDelegationSettings(rt.snapshot.record, rt.execution)
         if (rt.execution.permissionMode === 'auto') {
-          if (JSON.stringify(autoTarget) !== JSON.stringify(m.settings.autoReviewTarget()))
-            throw new Error('自动审核目标已变更，请重新发送')
           if (resolveModelCapabilities(rt.execution).review === 'native') {
-            nativeReview = ctx.opts.codexReviewPlan?.(rt.execution)?.kind === 'native'
+            const reviewPlan = ctx.opts.codexReviewPlan?.(rt.execution)
+            nativeReview = reviewPlan ? reviewPlan.kind === 'native' : autoTarget === null
             if (!ctx.opts.reviewApproval && !nativeReview) throw new Error('子会话自动审核不可用')
           }
         }
+      }
+      if (delegationStart) {
+        if (!rt.execution) throw new Error('子会话权限已变更，请重新发送')
+        checkChildGrant(rt.execution)
       }
       const handoff = m.handoff.plan(
         id,
@@ -291,7 +347,7 @@ export class HostTurn {
       finishPump()
       // 派发中会话被删掉（deleteSession 不等 pumpFinished）：不再按 id 改队列，免得从磁盘重建出幽灵运行时
       if (!rt.activeId && ctx.runtimes.get(id) === rt) {
-        rt.execution = null
+        this.clearExecution(rt)
         if (rt.snapshot.queue.find(q => q.id === item.id)?.status === 'dispatching')
           m.queue.changeQueue(id, item.id, { status: 'queued', direct: false })
         if (rt.snapshot.state === 'starting') m.events.apply(id, { type: 'status', state: 'idle' })
@@ -335,18 +391,31 @@ export class HostTurn {
       record: () => ({ ...m.sessions.runtime(id).snapshot.record, ...(m.sessions.runtime(id).execution ?? {}) }),
       reviewApproval: async request => {
         const review = this.ctx.opts.reviewApproval
-        if (!review) return null
         const record = { ...rt.snapshot.record, ...(rt.execution ?? {}) }
         const { delegationParentId, engine, model } = record
-        const allowed = () =>
+        const turnId = rt.snapshot.turnId
+        const activeId = rt.activeId
+        const target = JSON.stringify(m.settings.autoReviewTarget())
+        const allowed = (current = record) =>
+          this.ctx.opts.reviewApproval === review &&
+          rt.snapshot.turnId === turnId &&
+          rt.activeId === activeId &&
           rt.snapshot.record.permissionMode === 'auto' &&
-          (!delegationParentId || m.sessions.canDelegateAuto(delegationParentId, engine, model))
-        if (record.permissionMode !== 'auto' || resolveModelCapabilities(record).review === 'none' || !allowed())
-          return null
-        const target = m.settings.autoReviewTarget()
-        const task = rt.snapshot.queue.find(q => q.id === rt.activeId)?.text ?? ''
+          current.permissionMode === 'auto' &&
+          current.planReturn === record.planReturn &&
+          current.delegationPermission === record.delegationPermission &&
+          current.delegationParentId === delegationParentId &&
+          current.engine === engine &&
+          current.model === model &&
+          sourceKey(current) === sourceKey(record) &&
+          resolveModelCapabilities(current).review !== 'none' &&
+          (!delegationParentId || m.sessions.canReviewChild(current)) &&
+          JSON.stringify(m.settings.autoReviewTarget()) === target
+        if (!review || !allowed()) return null
+        const task = rt.snapshot.queue.find(q => q.id === activeId)?.text ?? ''
         const result = await review(record, request, task)
-        return allowed() && JSON.stringify(target) === JSON.stringify(m.settings.autoReviewTarget()) ? result : null
+        const latest = { ...rt.snapshot.record, ...(rt.execution ?? {}) }
+        return allowed(latest) ? result : null
       },
       emit: e => m.events.onEngineEvent(id, e),
       runs: () => rt.snapshot.runs,
@@ -371,27 +440,44 @@ export class HostTurn {
       setPermissionMode: (reported, chosen) => {
         // 计划批准后引擎自己退回的档（Claude 回 default 等）换成进计划前那档，再推回引擎（docs/ui/plan-mode-split.md §7）
         const current = rt.snapshot.record
-        const returning = current.permissionMode === 'plan' && current.planReturn === 'auto' && reported === 'auto'
-        let { permissionMode, planReturn, push } =
-          current.delegationParentId && reported !== 'ask' && reported !== 'plan' && !returning
-            ? { permissionMode: current.permissionMode, planReturn: current.planReturn, push: true }
-            : reportedMode(current, reported, chosen === true, rt.planApproved)
-        if (
-          current.delegationParentId &&
-          (permissionMode === 'auto' || planReturn === 'auto') &&
-          !m.sessions.canDelegateAuto(current.delegationParentId, current.engine, current.model)
-        ) {
-          if (permissionMode === 'plan') planReturn = 'ask'
-          else permissionMode = 'ask'
-          push = permissionMode !== reported
+        const executionWasDifferent =
+          !!rt.execution &&
+          (rt.execution.permissionMode !== current.permissionMode || rt.execution.planReturn !== current.planReturn)
+        const next = reportedMode(
+          current,
+          reported,
+          current.delegationParentId ? false : chosen === true,
+          rt.planApproved,
+        )
+        const grant = current.delegationParentId ? m.sessions.childGrant(current) : null
+        if (current.delegationParentId) {
+          if (reported === 'plan' && grant !== null) {
+            next.permissionMode = 'plan'
+            next.planReturn = grant
+            next.push = false
+          } else {
+            next.permissionMode = grant ?? 'ask'
+            next.planReturn = null
+            next.push = next.permissionMode !== reported
+          }
         }
+        const deferredChildPermission =
+          !!current.delegationParentId &&
+          grant === 'ask' &&
+          !!rt.execution &&
+          (rt.snapshot.state !== 'idle' || rt.pumping) &&
+          !ENGINES[rt.execution.engine].caps.livePermissionSwitch &&
+          rt.execution.permissionMode !== current.permissionMode
+        const { permissionMode, planReturn, push } = next
         rt.planApproved = false
+        const changed = current.permissionMode !== permissionMode || current.planReturn !== planReturn
         if (rt.execution) Object.assign(rt.execution, { permissionMode, planReturn })
-        m.events.patchRecord(id, { permissionMode, planReturn })
+        if (!deferredChildPermission) m.events.patchRecord(id, { permissionMode, planReturn })
+        if (!current.delegationParentId && (changed || executionWasDifferent)) m.sessions.syncDelegatedPermissions(id)
         if (current.permissionMode === 'auto' && permissionMode !== 'auto' && !current.delegationParentId)
           m.sessions.stopNativeChildren(id)
         const session = rt.session
-        if (push && session)
+        if (push && permissionMode !== reported && session)
           void Promise.resolve()
             .then(() => (rt.session === session ? session.update({ permissionMode }) : undefined))
             // 推不过去时引擎照它自己那档继续（最多多问几次），记录已经是用户要的档，下一轮启动时会带上
@@ -519,7 +605,7 @@ export class HostTurn {
     } finally {
       rt.stopping = false
       if (!rt.snapshot.turnId && !rt.pumping) {
-        rt.execution = null
+        m.turn.clearExecution(rt)
         m.events.apply(id, { type: 'status', state: 'idle' })
       }
     }

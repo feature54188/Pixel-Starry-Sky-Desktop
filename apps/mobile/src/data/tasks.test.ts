@@ -1,6 +1,15 @@
 import { describe, expect, it } from 'vitest'
 import type { ProjectRecord, SessionSummary } from '@pixelsky/protocol'
-import { filterTasks, projectGroups, projectNameOf, sessionList, sessionStatus, taskProjects } from './tasks'
+import { slimSession } from './listCache'
+import {
+  filterTasks,
+  isNestedSubtask,
+  projectGroups,
+  projectNameOf,
+  sessionList,
+  sessionStatus,
+  taskProjects,
+} from './tasks'
 
 const task = (
   id: string,
@@ -24,6 +33,136 @@ const sessions = [
   task('d', '归档了的登录', 'web', 10, 'idle', 'claude', 7),
 ]
 const name = (s: SessionSummary) => projects.find(p => p.id === s.record.projectId)?.name ?? ''
+
+describe('委派子会话分组', () => {
+  const child = (s: SessionSummary, parentId = 'parent'): SessionSummary => ({
+    ...s,
+    record: { ...s.record, delegationParentId: parentId, delegationPermission: 'inherit' },
+  })
+  const rows = (list: SessionSummary[]) => list.map(s => [s.record.id, isNestedSubtask(s)])
+
+  it('同组子会话紧跟父会话，保留同级时间顺序，不改原始摘要', () => {
+    const parent = task('parent', '主任务', 'web', 2)
+    const first = child(task('first', '子任务一', 'web', 5, 'running'))
+    const second = child(task('second', '子任务二', 'web', 3))
+    const other = task('other', '其他', 'web', 4)
+    const input = [second, parent, first, other]
+    const list = sessionList(input)
+    expect(rows(list.rest)).toEqual([
+      ['other', false],
+      ['parent', false],
+      ['first', true],
+      ['second', true],
+    ])
+    expect(list.rest[1]).toBe(parent)
+    expect(list.rest[2]).not.toBe(first)
+    expect(list.rest[2]).toEqual(first)
+    expect(input.some(isNestedSubtask)).toBe(false)
+    expect(input.map(s => s.record.id)).toEqual(['second', 'parent', 'first', 'other'])
+    expect(rows(projectGroups(input, projects, () => 10)[0].sessions)).toEqual(rows(list.rest))
+  })
+
+  it('先截断再挂接，父会话不可见时子会话独立显示', () => {
+    const parent = task('parent', '主任务', 'web', 1)
+    const sub = child(task('sub', '子任务', 'web', 3))
+    const other = task('other', '其他', 'web', 2)
+    const input = [sub, other, parent]
+    const page = sessionList(input, 2)
+    expect(page.more).toBe(1)
+    expect(rows(page.rest)).toEqual([
+      ['sub', false],
+      ['other', false],
+    ])
+    const expanded = sessionList(input, 3)
+    expect(expanded.more).toBe(0)
+    expect(rows(expanded.rest)).toEqual([
+      ['other', false],
+      ['parent', false],
+      ['sub', true],
+    ])
+    expect(rows(sessionList([expanded.rest[2]]).rest)).toEqual([['sub', false]])
+    expect(isNestedSubtask(expanded.rest[2])).toBe(true)
+  })
+
+  it('孤儿、跨项目、自指和多层委派均不误挂或丢行', () => {
+    const input = [
+      child(task('orphan', '孤儿', 'web', 6), 'missing'),
+      child(task('cross', '跨项目', 'app', 5)),
+      child(task('self', '自指', 'web', 4), 'self'),
+      child(task('deep', '二级委派', 'web', 3), 'sub'),
+      child(task('sub', '一级委派', 'web', 2)),
+      task('parent', '主任务', 'web', 1),
+    ]
+    expect(rows(sessionList(input).rest)).toEqual([
+      ['orphan', false],
+      ['cross', false],
+      ['self', false],
+      ['deep', false],
+      ['parent', false],
+      ['sub', true],
+    ])
+  })
+
+  it('待审和置顶状态不同的父子保持各自排序，同组待审子会话可挂接', () => {
+    const parent = task('parent', '主任务', 'web', 1)
+    const waiting = child(task('waiting', '待审子任务', 'web', 5, 'waiting'))
+    const pinned = child(task('pinned', '置顶子任务', 'web', 2))
+    pinned.record.pinnedAt = 1
+    const other = task('other', '其他', 'web', 4)
+    const list = sessionList([parent, waiting, pinned, other])
+    expect(rows(list.waiting)).toEqual([['waiting', false]])
+    expect(rows(list.rest)).toEqual([
+      ['pinned', false],
+      ['other', false],
+      ['parent', false],
+    ])
+
+    const waitingParent = task('parent', '待审主任务', 'web', 1, 'waiting')
+    expect(rows(sessionList([waiting, waitingParent]).waiting)).toEqual([
+      ['parent', false],
+      ['waiting', true],
+    ])
+    const pinnedParent = task('parent', '置顶主任务', 'web', 1)
+    pinnedParent.record.pinnedAt = 2
+    expect(rows(sessionList([pinned, other, pinnedParent]).rest)).toEqual([
+      ['parent', false],
+      ['pinned', true],
+      ['other', false],
+    ])
+  })
+
+  it('项目归档列表独立挂接，未归档子会话不跨组缩进', () => {
+    const parent = task('parent', '归档主任务', 'web', 1, 'idle', 'claude', 7)
+    const archived = child(task('archived', '归档子任务', 'web', 3, 'idle', 'claude', 8))
+    const live = child(task('live', '未归档子任务', 'web', 4))
+    const other = task('other', '其他归档', 'web', 2, 'idle', 'claude', 9)
+    const group = projectGroups([parent, archived, live, other], projects, () => 10)[0]
+    expect(rows(group.sessions)).toEqual([['live', false]])
+    expect(rows(group.archived)).toEqual([
+      ['other', false],
+      ['parent', false],
+      ['archived', true],
+    ])
+  })
+
+  it('缓存保留委派关系和权限档，缩进由当前可见列表重新计算', () => {
+    const parent = task('parent', '主任务', 'web', 1)
+    const sub = child(task('sub', '子任务', 'web', 2))
+    expect(slimSession(sub).record.delegationPermission).toBe('inherit')
+    sub.record.delegationPermission = 'custom'
+    const nested = sessionList([sub, parent]).rest[1]
+    expect(isNestedSubtask(nested)).toBe(true)
+    const cached = slimSession(nested)
+    expect(cached.record).toMatchObject({ delegationParentId: 'parent', delegationPermission: 'custom' })
+    expect(isNestedSubtask(cached)).toBe(false)
+    expect(Object.getOwnPropertySymbols(cached)).toHaveLength(0)
+    expect(rows(sessionList([cached]).rest)).toEqual([['sub', false]])
+    expect(rows(sessionList([cached, slimSession(parent)]).rest)).toEqual([
+      ['parent', false],
+      ['sub', true],
+    ])
+  })
+})
 
 describe('任务搜索和筛选', () => {
   it('标题、项目名、引擎名都能搜，多个词都要有，不分大小写', () => {

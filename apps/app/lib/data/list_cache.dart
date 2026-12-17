@@ -66,6 +66,8 @@ const _recordKeys = [
   'model',
   'effort',
   'permissionMode',
+  'delegationParentId',
+  'delegationPermission',
   'ultracode',
   'fast',
   'thinkingSummaries',

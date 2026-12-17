@@ -6,6 +6,7 @@ import {
   supportsPersistentEffort,
   type Effort,
   type EngineCatalog,
+  type PermissionMode,
 } from '@pixelsky/protocol'
 import { useComposerController, type ComposerController } from './hooks'
 
@@ -23,7 +24,15 @@ const bridge = vi.hoisted(() => ({
 let catalog: EngineCatalog | null
 let defaults: { model: string | null; effort: Effort }
 let route: { source: string; selfModel: string | null; model?: string; customModel?: string }
-let record: { id: string; engine: 'codex'; model: string | null; effort: Effort | null }
+let record: {
+  id: string
+  engine: 'codex'
+  model: string | null
+  effort: Effort | null
+  delegationParentId?: string
+  delegationPermission?: 'inherit' | 'custom'
+}
+let sessions: Array<{ record: { id: string; permissionMode?: PermissionMode } }> | undefined
 let empty: boolean
 let report: { model: string | null; efforts: Effort[] } | undefined
 
@@ -37,10 +46,11 @@ vi.mock('./store', () => ({
   getEngineState: () => ({ currentProjectId: 'project' }),
   useEngineState: (select: (state: unknown) => unknown) =>
     select({
+      ...(sessions ? { sessions } : {}),
       defaults: { engine: 'codex', ...EFFORT_PANEL_FACTORY, ...defaults },
       engines: [{ id: 'codex', status: 'ready', caps: ENGINES.codex.caps }],
       snapshots: {
-        session: {
+        [record.id]: {
           record,
           flags: { efforts: report },
           state: 'idle',
@@ -106,6 +116,7 @@ beforeEach(() => {
   empty = false
   defaults = { model: null, effort: 'high' }
   record = { id: 'session', engine: 'codex', model: astra, effort: 'ultra' }
+  sessions = undefined
   catalog = null
   report = undefined
 })
@@ -113,6 +124,38 @@ beforeEach(() => {
 afterEach(() => {
   vi.clearAllMocks()
   vi.unstubAllGlobals()
+})
+
+describe('调度子会话权限控制器', () => {
+  it('普通会话没有委派状态，且缺少 sessions 摘要时可正常创建', () => {
+    const controller = composer()
+    expect(controller.delegation).toBeUndefined()
+  })
+
+  it('父摘要可见时读取父权限档位', () => {
+    record.id = 'child'
+    record.delegationParentId = 'parent'
+    record.delegationPermission = 'inherit'
+    sessions = [{ record: { id: 'parent', permissionMode: 'full' } }]
+
+    expect(composer('child').delegation?.parentMode).toBe('full')
+  })
+
+  it('父摘要不可见时权限档位未知，并将手动设置与恢复跟随发给子会话', () => {
+    record.id = 'child'
+    record.delegationParentId = 'parent'
+    record.delegationPermission = 'custom'
+    const controller = composer('child')
+
+    expect(controller.delegation?.parentMode).toBeUndefined()
+    controller.setPermissionMode('ask')
+    controller.delegation?.follow()
+
+    expect(bridge.updateSession.mock.calls).toEqual([
+      ['child', { permissionMode: 'ask' }],
+      ['child', { delegationPermission: 'inherit' }],
+    ])
+  })
 })
 
 describe('Codex 模型推理档位', () => {

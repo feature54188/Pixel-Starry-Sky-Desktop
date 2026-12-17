@@ -10,6 +10,7 @@ import {
   RECENT_STEP,
   ago,
   filterTasks,
+  isNestedSubtask,
   projectNameOf,
   sessionList,
   sessionStatus,
@@ -275,6 +276,8 @@ function Group({
           preview={s.record.lastReply}
           status={sessionStatus(s)}
           pinned={!!s.record.pinnedAt && s.state !== 'waiting'}
+          subtask={!!s.record.delegationParentId}
+          nestedSubtask={isNestedSubtask(s)}
           onClick={() => onOpen(s.record.id)}
         />
       ))}

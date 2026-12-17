@@ -103,7 +103,9 @@ export function SessionItem({
           data-branch-tag={session.branch.tag}
           className={cn(
             'mr-auto inline-flex h-[18px] shrink-0 items-center rounded-full px-1.5 text-[10.5px] font-medium',
-            session.branch.tag === 'copy' ? 'bg-accent-soft text-accent-fg' : 'bg-subtle text-fg-muted',
+            session.branch.tag === 'copy' || session.branch.tag === 'delegation'
+              ? 'bg-accent-soft text-accent-fg'
+              : 'bg-subtle text-fg-muted',
           )}
         >
           {tr(`branch.tag.${session.branch.tag}`)}

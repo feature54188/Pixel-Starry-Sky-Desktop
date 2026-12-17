@@ -434,6 +434,13 @@ export interface ComposerController {
   suggestion: string | null
   permissionMode: PermissionMode
   permissionModes: PermissionMode[]
+  /** 仅委派子会话有此项。父权限只用于确认提示，实际继承由宿主计算 */
+  delegation?: {
+    sessionId: string
+    following: boolean
+    parentMode: PermissionMode | undefined
+    follow(): void
+  }
   /** 这个引擎新会话的默认权限（完全放行的确认和「改回」用，docs/ui/full-access-confirm.md） */
   defaultPermissionMode: PermissionMode
   setPermissionMode(m: PermissionMode): void
@@ -500,6 +507,10 @@ export function useComposerController(
   onOpenSession?: (id: string) => void,
   draftKey?: string,
 ): ComposerController | undefined {
+  const delegationParentMode = useEngineState(s => {
+    const parentId = sessionId ? s.snapshots[sessionId]?.record.delegationParentId : undefined
+    return parentId ? s.sessions?.find(item => item.record.id === parentId)?.record.permissionMode : undefined
+  })
   const account = useAccount()
   const engines = useEngineState(s => s.engines)
   const defaults = useEngineState(s => s.defaults)
@@ -1065,6 +1076,16 @@ export function useComposerController(
     suggestion: snap?.suggestion ?? null,
     permissionMode: mode,
     permissionModes: engine?.caps.permissionModes ?? ENGINES[engineId].caps.permissionModes,
+    delegation: record?.delegationParentId
+      ? {
+          sessionId: record.id,
+          following: record.delegationPermission === 'inherit',
+          parentMode: delegationParentMode,
+          follow: () => {
+            void b.updateSession(record.id, { delegationPermission: 'inherit' }).catch(updateFailed)
+          },
+        }
+      : undefined,
     defaultPermissionMode:
       config?.[engineId]?.defaults.permissionMode ??
       (defaults?.engine === engineId ? defaults.permissionMode : null) ??

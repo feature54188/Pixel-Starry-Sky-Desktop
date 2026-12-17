@@ -26,27 +26,70 @@ export function parentRecord(host: EngineHost, id: string, launching = false): S
   return parent
 }
 
+function currentParentRecord(
+  host: EngineHost,
+  parent: SessionRecord,
+  requireSamePermission = true,
+): SessionRecord | null {
+  const execution = host.record(parent.id)
+  const stored = host.loaded?.(parent.id)?.record
+  if (
+    !execution ||
+    !validParent(execution, parent.id, true) ||
+    (stored && !validParent(stored, parent.id, true)) ||
+    (requireSamePermission &&
+      ((stored && stored.permissionMode !== execution.permissionMode) ||
+        execution.permissionMode !== parent.permissionMode))
+  )
+    return null
+  return execution
+}
+
 export function canDelegateAuto(
   host: EngineHost,
   parent: SessionRecord,
-  child: { engine: EngineId; model?: string | null },
+  child: {
+    engine: EngineId
+    model?: string | null
+    delegationPermission?: 'inherit' | 'custom'
+  },
 ): boolean {
-  if (parent.permissionMode !== 'auto') return false
   try {
     const { delegationTarget, review } = resolveModelCapabilities(child)
     if (!delegationTarget || review === 'none') return false
-    const execution = host.record ? host.record(parent.id) : parent
-    const stored = host.loaded?.(parent.id)?.record ?? execution
-    return (
-      execution?.permissionMode === 'auto' &&
-      stored?.permissionMode === 'auto' &&
-      validParent(execution, parent.id, true) &&
-      validParent(stored, parent.id, true) &&
-      !!host.engineConfig?.().codex?.autoReviewTarget
-    )
+    const custom = child.delegationPermission === 'custom'
+    const execution = currentParentRecord(host, parent, !custom)
+    if (!execution || (!custom && execution.permissionMode !== 'auto')) return false
+    if (child.delegationPermission === 'inherit' || custom) return true
+    return !!host.engineConfig?.().codex?.autoReviewTarget
   } catch {
     return false
   }
+}
+
+function currentParentPermission(host: EngineHost, parent: SessionRecord): SessionRecord['permissionMode'] {
+  return currentParentRecord(host, parent)?.permissionMode ?? 'ask'
+}
+
+export function autoReviewTargetKey(host: EngineHost): string | null {
+  const config = host.engineConfig?.()
+  if (!config) throw new Error('无法读取自动审核目标')
+  const target = config.codex?.autoReviewTarget
+  if (target == null) return null
+  const key = JSON.stringify(target)
+  if (key === undefined) throw new Error('无法读取自动审核目标')
+  return key
+}
+
+export function inheritedPermissionMode(
+  host: EngineHost,
+  parent: SessionRecord,
+  child: { engine: EngineId; model?: string | null; delegationPermission?: 'inherit' | 'custom' },
+): 'ask' | 'edits' | 'full' | 'auto' {
+  const mode = currentParentPermission(host, parent)
+  if (mode === 'auto') return canDelegateAuto(host, parent, child) ? 'auto' : 'ask'
+  if (mode === 'ask' || mode === 'edits' || mode === 'full') return mode
+  return 'ask'
 }
 
 function sameWorkspace(parent: SessionRecord, child: SessionRecord): boolean {
@@ -78,8 +121,14 @@ export function childOf(parent: SessionRecord, child: SessionRecord | null, id: 
 export function matches(child: SessionRecord, entry: Entry, inFlight = false): boolean {
   const { task, source } = entry
   const mode = inFlight && child.permissionMode === 'plan' ? (child.planReturn ?? 'ask') : child.permissionMode
+  const trackedPermission = child.delegationPermission === 'inherit' || child.delegationPermission === 'custom'
   if (child.nextEngine || child.tui || child.platformFallback) return false
-  if (mode !== 'ask' && !(mode === 'auto' && resolveModelCapabilities(child).review !== 'none')) return false
+  if (
+    mode !== 'ask' &&
+    !(trackedPermission && (mode === 'edits' || mode === 'full')) &&
+    !(mode === 'auto' && resolveModelCapabilities(child).review !== 'none')
+  )
+    return false
   if (child.engine !== task.engine || child.model !== task.model) return false
   if (source.kind === 'custom') return !child.platform && child.provider?.id === source.providerId
   if (source.kind === 'platform')
@@ -112,7 +161,7 @@ export function createChild(host: EngineHost, parent: SessionRecord, template: D
         rememberChoices: false,
         engine: template.engine,
         model: template.model,
-        permissionMode: canDelegateAuto(host, parent, template) ? 'auto' : 'ask',
+        permissionMode: inheritedPermissionMode(host, parent, { ...template, delegationPermission: 'inherit' }),
         provider: source.kind === 'custom' ? { id: source.providerId } : null,
         platform: source.kind === 'platform' ? { groupId: source.groupId, account: source.account } : null,
       },

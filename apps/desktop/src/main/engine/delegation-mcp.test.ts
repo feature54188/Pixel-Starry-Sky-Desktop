@@ -71,7 +71,9 @@ async function fixture(corrupt?: 'delegation' | 'delegation-tasks') {
   const owner = record('owner')
   const sibling = record('sibling', { engine: 'codex' })
   const snapshot = (id: string) => ({ record: records.get(id), state: 'idle', pending: [], queue: [], items: [] })
-  const createSession = vi.fn((input: Partial<SessionRecord>) => record(`child-${records.size}`, input))
+  const createSession = vi.fn((input: Partial<SessionRecord>) =>
+    record(`child-${records.size}`, input.delegationParentId ? { ...input, delegationPermission: 'inherit' } : input),
+  )
   const host = {
     record: (id: string) => records.get(id) ?? null,
     engineConfig: () => ({ codex: { autoReviewTarget: { source: 'claude' } } }),
@@ -388,7 +390,8 @@ describe('Codex 临时模板', () => {
         model: parent.model,
         platform: parent.platform,
         provider: source.kind === 'custom' ? provider : null,
-        permissionMode: 'ask',
+        permissionMode: 'full',
+        delegationPermission: 'inherit',
       })
       expect(server.managesCodex(child)).toBe(false)
       expect(await server.entry(child)).toBeNull()
@@ -416,12 +419,21 @@ describe('Codex 临时模板', () => {
     expect(createSession).not.toHaveBeenCalled()
     stored.platform = platform
     const task = await call(client, 'spawn_subagent', { prompt: '同线路' })
-    expect(records.get(task.sessionId)?.permissionMode).toBe('auto')
+    expect(records.get(task.sessionId)).toMatchObject({
+      delegationParentId: parent.id,
+      permissionMode: 'auto',
+      delegationPermission: 'inherit',
+    })
     await call(client, 'stop_subagent', { taskId: task.id })
+    const stopped = await call(client, 'read_subagent', { taskId: task.id })
+    expect(stopped).toMatchObject({ status: 'stopped' })
     stored.permissionMode = 'ask'
     const follow = await call(client, 'send_subagent', { taskId: task.id, prompt: '降权' }, true)
-    expect(follow.error).toMatch(/自动审核/)
-    expect(await call(client, 'read_subagent', { taskId: task.id })).toMatchObject({ status: 'stopped' })
+    expect(follow.error).toBeTypeOf('string')
+    expect(follow.error).toMatch(/自动审核.*询问模式.*重新派发/)
+    expect(createSession).toHaveBeenCalledTimes(1)
+    expect(records.get(task.sessionId)?.permissionMode).toBe('auto')
+    expect(await call(client, 'read_subagent', { taskId: task.id })).toEqual(stopped)
   })
 
   it('同名模型不能借用其他来源或账号，换组后旧模板和跟进失效，仍可查停', async () => {

@@ -257,6 +257,7 @@ describe('Codex 本机接管：真实设置、扩展和 CLI 启动', () => {
         provider: owner.provider ?? null,
         platform: owner.platform ?? null,
         permissionMode: 'ask',
+        delegationPermission: 'inherit',
       })
       expect(codexPid(owner.id)).not.toBe(codexPid(child.id))
       checkLaunch(child)
@@ -274,6 +275,53 @@ describe('Codex 本机接管：真实设置、扩展和 CLI 启动', () => {
     },
     15000,
   )
+
+  it('父会话提权后子会话跟随、手动降权，再恢复继承', async () => {
+    const { host, codexParent, connect, checkCodexDispatch } = await delegationFixture()
+    const owner = codexParent(platform)
+    const client = await connect(owner)
+    await host.update(owner.id, { permissionMode: 'full' })
+    expect(host.record(owner.id)?.permissionMode).toBe('full')
+
+    const listed = await call<{ id: string }[]>(client, 'list_subagent_templates')
+    const task = await call(client, 'spawn_subagent', {
+      templateId: listed[0].id,
+      prompt: '检查完整权限的继承',
+    })
+    expect(await wait(client, task.id)).toMatchObject({ status: 'completed' })
+
+    const child = host.record(task.sessionId)!
+    expect(child).toMatchObject({
+      delegationParentId: owner.id,
+      delegationPermission: 'inherit',
+      permissionMode: 'full',
+    })
+    const thread = checkCodexDispatch('worker', 'full')
+
+    await host.update(child.id, { permissionMode: 'ask', delegationPermission: 'custom' })
+    expect(host.record(child.id)).toMatchObject({
+      delegationPermission: 'custom',
+      permissionMode: 'ask',
+    })
+    await call(client, 'send_subagent', { taskId: task.id, prompt: '按手动权限跟进' })
+    expect(await wait(client, task.id)).toMatchObject({ status: 'completed' })
+    expect(await call<{ sessionId: string }>(client, 'read_subagent', { taskId: task.id })).toMatchObject({
+      sessionId: child.id,
+    })
+    expect(checkCodexDispatch('worker')).toBe(thread)
+
+    await host.update(child.id, { delegationPermission: 'inherit' })
+    expect(host.record(child.id)).toMatchObject({
+      delegationPermission: 'inherit',
+      permissionMode: 'full',
+    })
+    await call(client, 'send_subagent', { taskId: task.id, prompt: '恢复继承后跟进' })
+    expect(await wait(client, task.id)).toMatchObject({ status: 'completed' })
+    expect(await call<{ sessionId: string }>(client, 'read_subagent', { taskId: task.id })).toMatchObject({
+      sessionId: child.id,
+    })
+    expect(checkCodexDispatch('worker', 'full')).toBe(thread)
+  }, 15000)
 
   it('接管时保留额外目录、原有项目指令及逐次审批，调度说明单独传递', async () => {
     const { codexParent, connect, checkCodexDispatch } = await delegationFixture({ extraFolder: true })

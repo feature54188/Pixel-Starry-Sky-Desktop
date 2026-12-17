@@ -16,4 +16,6 @@ export interface PhoneSources {
   canPickSource?: boolean
   composer?: boolean
   desktopPermissions?: boolean
+  /** 电脑支持恢复子会话权限跟随，操作仍需 desktopPermissions 授权 */
+  supportsDelegationFollow?: boolean
 }

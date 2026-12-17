@@ -17,7 +17,18 @@ import {
 import { resolveDelegationAttachments } from './attachments'
 import { effectiveSettings, managedRoute } from './policy'
 import { clip, finished, TaskRecords, type Entry } from './records'
-import { canDelegateAuto, checkTemplate, childOf, createChild, matches, ownUser, parentRecord, round } from './session'
+import {
+  canDelegateAuto,
+  checkTemplate,
+  childOf,
+  createChild,
+  inheritedPermissionMode,
+  autoReviewTargetKey,
+  matches,
+  ownUser,
+  parentRecord,
+  round,
+} from './session'
 
 type ResolvedAttachments = Awaited<ReturnType<typeof resolveDelegationAttachments>>
 export type DelegationInputKind = ResolvedAttachments['kinds'][number]
@@ -26,6 +37,7 @@ const dispatchErrors = {
   expired: '附件不可用或已过期，请调用 list_subagent_attachments 重新选择本轮附件。',
   unsupported: '子会话模板不支持所选附件，请调用 list_subagent_templates 查看可用模板的输入能力。',
   auto: '子会话已不符合自动审核条件，请将子会话切换为询问模式或重新派发任务。',
+  permission: '子会话权限已变更或尚未同步，请确认当前权限后重试。',
 }
 
 export class DelegationDispatchError extends Error {
@@ -185,6 +197,23 @@ export class DelegationService {
     previous?: Entry,
   ): Promise<DelegationTask> {
     const owner = this.parent(parentId, true)
+    const previousChild = previous ? this.host.record(previous.task.sessionId) : null
+    if (previous && !childOf(owner, previousChild, previous.task.sessionId)) throw unavailable()
+    const readReviewTarget = () => {
+      try {
+        return autoReviewTargetKey(this.host)
+      } catch {
+        throw new DelegationDispatchError('auto')
+      }
+    }
+    const followAuthorization = previousChild
+      ? {
+          permissionMode: previousChild.permissionMode,
+          delegationPermission: previousChild.delegationPermission ?? null,
+          parentPermissionMode: owner.permissionMode,
+          reviewTarget: previousChild.permissionMode === 'auto' ? readReviewTarget() : null,
+        }
+      : null
     if (typeof prompt !== 'string' || !prompt.trim() || prompt.length > 1_000_000 || prompt.includes('\0'))
       throw new Error('子任务内容无效')
     if (attachmentIds !== undefined && (!Array.isArray(attachmentIds) || !attachmentIds.length))
@@ -276,7 +305,36 @@ export class DelegationService {
         snapshot.queue.some(item => item.status !== 'failed')
       )
         throw new Error('子会话正忙')
-      if (snapshot.record.permissionMode === 'auto' && !canDelegateAuto(this.host, latestParent, snapshot.record))
+      const currentChild = this.host.record(sessionId)
+      if (!currentChild || !childOf(latestParent, currentChild, sessionId) || !matches(currentChild, entry))
+        throw unavailable()
+      const before = followAuthorization
+      const childMode = currentChild.permissionMode
+      const followsParent = currentChild.delegationPermission === 'inherit'
+      const followChanged =
+        before &&
+        (childMode !== before.permissionMode ||
+          (currentChild.delegationPermission ?? null) !== before.delegationPermission ||
+          (before.delegationPermission === 'inherit' && latestParent.permissionMode !== before.parentPermissionMode))
+      if (
+        snapshot.record.permissionMode !== childMode ||
+        snapshot.record.delegationPermission !== currentChild.delegationPermission ||
+        followChanged ||
+        (followsParent && childMode !== inheritedPermissionMode(this.host, latestParent, currentChild))
+      ) {
+        const auto =
+          childMode === 'auto' ||
+          snapshot.record.permissionMode === 'auto' ||
+          before?.permissionMode === 'auto' ||
+          (before?.delegationPermission === 'inherit' && before.parentPermissionMode === 'auto') ||
+          (followsParent && latestParent.permissionMode === 'auto')
+        throw new DelegationDispatchError(auto ? 'auto' : 'permission')
+      }
+      if (
+        childMode === 'auto' &&
+        ((before && readReviewTarget() !== before.reviewTarget) ||
+          !canDelegateAuto(this.host, latestParent, currentChild))
+      )
         throw new DelegationDispatchError('auto')
       this.records.start(entry)
       const run = this.track(entry, seq)

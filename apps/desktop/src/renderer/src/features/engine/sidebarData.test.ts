@@ -332,3 +332,165 @@ describe('开分支的会话挂在上级下面（docs/ui/branch-merge.md §4）'
     ])
   })
 })
+
+describe('侧栏调度子会话', () => {
+  const projects: ProjectRecord[] = [
+    { id: 'p', name: '项目', path: 'test', addedAt: 1 },
+    { id: 'q', name: '项目', path: 'other', addedAt: 2 },
+  ]
+  const rec = (id: string, updatedAt: number, more = {}): SessionSummary =>
+    ({
+      record: { id, projectId: 'p', title: id, updatedAt, ...more },
+      state: 'idle',
+    }) as SessionSummary
+
+  it('新旧子任务紧跟主会话，保留同级顺序和最近记录的时间顺序', () => {
+    const sessions = [
+      rec('new', 9, { delegationParentId: 'main', delegationPermission: 'inherit' }),
+      rec('other', 8),
+      rec('old', 7, { delegationParentId: 'main' }),
+      rec('main', 6),
+      rec('manual', 5, { delegationParentId: 'main', delegationPermission: 'custom' }),
+    ]
+    const data = sidebarData(projects, sessions, {}, String)
+    const rows = data.projects[0].sessions
+    expect(rows.map(r => [r.id, r.branch?.depth ?? null, r.branch?.tag ?? null])).toEqual([
+      ['other', null, null],
+      ['main', null, null],
+      ['new', 1, 'delegation'],
+      ['old', 1, 'delegation'],
+      ['manual', 1, 'delegation'],
+    ])
+    expect(data.recent.map(r => r.id)).toEqual(['new', 'other', 'old', 'main', 'manual'])
+    expect(sessions[0].record.branch).toBeUndefined()
+    expect(sessions[0].record.forkedFrom).toBeUndefined()
+  })
+
+  it('真实分支和子任务可以按实际父子关系混排', () => {
+    const fork = (parent: string) => ({
+      forkedFrom: { sessionId: parent, title: parent },
+      branch: {
+        copyId: null,
+        gitBranch: null,
+        baseBranch: 'main',
+        startCommit: null,
+        startAfter: null,
+        mergedAt: null,
+      },
+    })
+    const sessions = [
+      rec('nested', 9, fork('worker')),
+      rec('worker', 8, { delegationParentId: 'branch' }),
+      rec('other', 7),
+      rec('branch', 6, fork('main')),
+      rec('main', 5),
+    ]
+    const rows = sidebarData(projects, sessions, {}, String).projects[0].sessions
+    expect(rows.map(r => [r.id, r.branch?.depth ?? null, r.branch?.tag ?? null])).toEqual([
+      ['other', null, null],
+      ['main', null, null],
+      ['branch', 1, 'shared'],
+      ['worker', 2, 'delegation'],
+      ['nested', 3, 'shared'],
+    ])
+  })
+
+  it('上级归档、置顶或移除时独立显示，同组归档后重新嵌套', () => {
+    const sessions = [
+      rec('active', 9, { delegationParentId: 'archived' }),
+      rec('missing', 8, { delegationParentId: 'removed' }),
+      rec('separate', 7, { delegationParentId: 'pin' }),
+      rec('archivedChild', 6, { delegationParentId: 'archived', archivedAt: 2 }),
+      rec('archived', 5, { archivedAt: 1 }),
+      rec('pin', 4, { pinnedAt: 1 }),
+    ]
+    const data = sidebarData(projects, sessions, {}, String)
+    expect(data.projects[0].sessions.map(r => [r.id, r.branch?.depth, r.branch?.tag])).toEqual([
+      ['active', 0, 'delegation'],
+      ['missing', 0, 'delegation'],
+      ['separate', 0, 'delegation'],
+    ])
+    expect(data.projects[0].archived?.map(r => [r.id, r.branch?.depth ?? null])).toEqual([
+      ['archived', null],
+      ['archivedChild', 1],
+    ])
+    expect(data.pinned.map(r => r.id)).toEqual(['pin'])
+  })
+
+  it('项目和会话同名时依照 ID 区分，不跨项目挂接', () => {
+    const sessions = [
+      rec('childQ', 9, { projectId: 'q', title: '子任务', delegationParentId: 'parentP' }),
+      rec('childP', 8, { title: '子任务', delegationParentId: 'parentP' }),
+      rec('parentQ', 7, { projectId: 'q', title: '主会话' }),
+      rec('parentP', 6, { title: '主会话' }),
+    ]
+    const data = sidebarData(projects, sessions, {}, String)
+    expect(data.projects[0].sessions.map(r => [r.id, r.branch?.depth ?? null])).toEqual([
+      ['parentP', null],
+      ['childP', 1],
+    ])
+    expect(data.projects[1].sessions.map(r => [r.id, r.branch?.depth ?? null])).toEqual([
+      ['childQ', 0],
+      ['parentQ', null],
+    ])
+  })
+
+  it('置顶列表只嵌套同项目的父子，保留项目信息且不重复列入项目', () => {
+    const sessions = [
+      rec('worker', 9, { pinnedAt: 3, delegationParentId: 'main' }),
+      rec('foreign', 8, { projectId: 'q', pinnedAt: 2, delegationParentId: 'main' }),
+      rec('main', 7, { pinnedAt: 1 }),
+    ]
+    const data = sidebarData(projects, sessions, {}, String)
+    const ids = data.pinned.map(r => r.id)
+    expect(ids).toHaveLength(3)
+    expect(ids.indexOf('worker')).toBe(ids.indexOf('main') + 1)
+    expect(data.pinned.find(r => r.id === 'worker')).toMatchObject({
+      projectId: 'p',
+      project: '项目',
+      branch: { depth: 1, tag: 'delegation' },
+    })
+    expect(data.pinned.find(r => r.id === 'foreign')).toMatchObject({
+      projectId: 'q',
+      branch: { depth: 0, tag: 'delegation' },
+    })
+    expect(data.projects.flatMap(p => p.sessions)).toEqual([])
+  })
+
+  it('普通对话和已归档对话分别嵌套，跨组子任务保持可见', () => {
+    const sessions = [
+      rec('worker', 9, { projectId: 'chat', delegationParentId: 'main' }),
+      rec('other', 8, { projectId: 'chat' }),
+      rec('main', 7, { projectId: 'chat' }),
+      rec('orphan', 6, { projectId: 'chat', delegationParentId: 'archived' }),
+      rec('archivedChild', 5, { projectId: 'chat', delegationParentId: 'archived', archivedAt: 2 }),
+      rec('archived', 4, { projectId: 'chat', archivedAt: 1 }),
+    ]
+    const data = sidebarData([], sessions, {}, String)
+    expect(data.chats.map(r => [r.id, r.branch?.depth ?? null, r.branch?.tag ?? null])).toEqual([
+      ['other', null, null],
+      ['main', null, null],
+      ['worker', 1, 'delegation'],
+      ['orphan', 0, 'delegation'],
+    ])
+    expect(data.chatsArchived.map(r => [r.id, r.branch?.depth ?? null])).toEqual([
+      ['archived', null],
+      ['archivedChild', 1],
+    ])
+  })
+
+  it('冻结最近排序时保留冻结后的同级顺序', () => {
+    const sessions = [
+      rec('first', 9, { delegationParentId: 'main' }),
+      rec('second', 8, { delegationParentId: 'main' }),
+      rec('main', 7),
+    ]
+    const frozen = new Map([
+      ['first', 5],
+      ['second', 6],
+      ['main', 7],
+    ])
+    const data = sidebarData(projects, sessions, {}, String, frozen)
+    expect(data.projects[0].sessions.map(r => r.id)).toEqual(['main', 'second', 'first'])
+  })
+})

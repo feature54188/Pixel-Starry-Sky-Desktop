@@ -39,14 +39,51 @@ export interface SessionList {
   more: number
 }
 
+// 只标记列表中的副本，原始摘要和缓存都不携带缩进状态
+const nestedSubtasks = new WeakSet<SessionSummary>()
+
+export function isNestedSubtask(s: SessionSummary): boolean {
+  return nestedSubtasks.has(s)
+}
+
+/** 在已排序、已截断的同一组内挂接一层委派子会话 */
+function nestSubtasks(rows: SessionSummary[]): SessionSummary[] {
+  const parents = new Map<string, SessionSummary>()
+  for (const s of rows) {
+    if (!s.record.delegationParentId) parents.set(s.record.id, s)
+  }
+
+  const roots: SessionSummary[] = []
+  const groups = new Map<SessionSummary, SessionSummary[]>()
+  for (const s of rows) {
+    const { id, delegationParentId, projectId, pinnedAt } = s.record
+    const parent = delegationParentId ? parents.get(delegationParentId) : undefined
+    if (
+      !parent ||
+      parent.record.id === id ||
+      parent.record.projectId !== projectId ||
+      Boolean(parent.record.pinnedAt) !== Boolean(pinnedAt)
+    ) {
+      roots.push(isNestedSubtask(s) ? { ...s } : s)
+      continue
+    }
+    const child = { ...s }
+    nestedSubtasks.add(child)
+    const group = groups.get(parent)
+    if (group) group.push(child)
+    else groups.set(parent, [parent, child])
+  }
+  return roots.flatMap(s => groups.get(s) ?? s)
+}
+
 export function sessionList(sessions: readonly SessionSummary[], limit = RECENT_STEP): SessionList {
   const live = sessions.filter(s => !s.record.archivedAt)
   const byTime = (a: SessionSummary, b: SessionSummary) => b.record.updatedAt - a.record.updatedAt
   const pinned = (s: SessionSummary) => (s.record.pinnedAt ? 1 : 0)
   const rest = live.filter(s => s.state !== 'waiting').sort((a, b) => pinned(b) - pinned(a) || byTime(a, b))
   return {
-    waiting: live.filter(s => s.state === 'waiting').sort(byTime),
-    rest: rest.slice(0, limit),
+    waiting: nestSubtasks(live.filter(s => s.state === 'waiting').sort(byTime)),
+    rest: nestSubtasks(rest.slice(0, limit)),
     more: Math.max(0, rest.length - limit),
   }
 }
@@ -144,7 +181,9 @@ export function projectGroups(
     const mine = sessions.filter(s => (project ? s.record.projectId === project.id : !known.has(s.record.projectId)))
     const list = sessionList(mine, limitOf(project?.id ?? ''))
     const latest = Math.max(0, ...mine.filter(s => !s.record.archivedAt).map(s => s.record.updatedAt))
-    const archived = mine.filter(s => s.record.archivedAt).sort((a, b) => b.record.updatedAt - a.record.updatedAt)
+    const archived = nestSubtasks(
+      mine.filter(s => s.record.archivedAt).sort((a, b) => b.record.updatedAt - a.record.updatedAt),
+    )
     return { group: { project, sessions: [...list.waiting, ...list.rest], more: list.more, archived }, latest }
   }
   const built = projects.map(build)

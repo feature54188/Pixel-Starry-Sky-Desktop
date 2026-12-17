@@ -19,6 +19,8 @@ export function SessionRow({
   preview,
   status,
   pinned,
+  subtask,
+  nestedSubtask,
   active,
   onClick,
 }: {
@@ -32,6 +34,10 @@ export function SessionRow({
   /** 不是空闲时的状态：前面的点和第二行的文字 */
   status?: { tone: SessionTone; text: string; pulse?: boolean } | null
   pinned?: boolean
+  /** 委派子会话，即使父项不可见也显示标记 */
+  subtask?: boolean
+  /** 父项同组且可见时额外缩进 */
+  nestedSubtask?: boolean
   /** 正打开着（高亮） */
   active?: boolean
   onClick(): void
@@ -44,10 +50,19 @@ export function SessionRow({
       type="button"
       onClick={onClick}
       aria-current={active ? 'page' : undefined}
-      className={cn('block w-full px-5 pt-2.5 text-left active:bg-hover', active && 'bg-subtle')}
+      className={cn(
+        'block w-full px-5 pt-2.5 text-left active:bg-hover',
+        nestedSubtask && 'pl-[34px]',
+        active && 'bg-subtle',
+      )}
     >
       <span className="flex min-w-0 items-baseline gap-2.5">
         <span className="min-w-0 flex-1 truncate text-list font-medium">{title}</span>
+        {subtask && (
+          <span className="max-w-14 shrink-0 truncate rounded bg-accent-soft px-1 py-0.5 text-[10px] leading-tight text-accent-fg">
+            {L('子任务', 'Subtask')}
+          </span>
+        )}
         {pinned && <Pin size={12} aria-label={L('已置顶', 'Pinned')} className="shrink-0 self-center text-fg-faint" />}
         <span className="shrink-0 text-label text-fg-faint">{time}</span>
       </span>

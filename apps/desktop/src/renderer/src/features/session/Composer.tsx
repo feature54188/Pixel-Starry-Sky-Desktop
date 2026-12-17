@@ -1361,9 +1361,11 @@ export function Composer({
             // 外包一层 contents：窄宽时 composerCompact.css 靠它把权限按钮收成只剩图标
             <span data-composer-permission className="contents">
               <PermissionMenu
+                key={live.delegation?.sessionId}
                 mode={live.level}
                 modes={live.permissionModes}
                 onSelect={live.setLevel}
+                delegation={live.delegation}
                 planning={live.planning}
                 onPlanning={live.setPlanning}
                 engine={live.engine?.id}

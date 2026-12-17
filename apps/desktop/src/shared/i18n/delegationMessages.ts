@@ -6,8 +6,8 @@ export const delegationMessages = {
     en: 'The main model in Codex, Claude, Pixel or Antigravity can call a tool to match tasks to enabled templates by specialty. OMP can only receive tasks. Dot is not supported.',
   },
   caution: {
-    zh: '子会话仅在本机运行，同一项目共用工作目录，请避免同时改写同一文件。需要人工审批时，请打开子会话处理。',
-    en: 'Child sessions run locally and share the project folder. Avoid editing the same file in parallel. Open the child session for manual approvals.',
+    zh: '新子会话默认跟随主会话权限，可在子会话中独立调整；同一项目共用工作目录，请避免同时改写同一文件。需要人工审批时，请打开子会话处理。',
+    en: 'New child sessions follow the parent permissions by default and can be adjusted independently. They share the project folder. Avoid editing the same file in parallel. Open the child session for manual approvals.',
   },
   dispatchScope: { zh: 'Codex 调度接管范围', en: 'Manage Codex delegation' },
   nextTurn: { zh: '下一轮生效', en: 'Applies next turn' },

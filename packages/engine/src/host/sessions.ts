@@ -34,6 +34,29 @@ import { logger } from '../log'
 
 const log = logger('engine.sessions')
 
+const childPermissionUpdateQueues = new WeakMap<EngineSession, Promise<void>>()
+
+function enqueueChildPermissionUpdate(session: EngineSession, update: () => Promise<void>): Promise<void> {
+  const previous = childPermissionUpdateQueues.get(session) ?? Promise.resolve()
+  const pending = previous.catch(() => undefined).then(update)
+  childPermissionUpdateQueues.set(session, pending)
+  return pending
+}
+
+type ChildMode = Exclude<SessionSettings['permissionMode'], 'plan'>
+
+function isChildMode(mode: unknown): mode is ChildMode {
+  return mode === 'ask' || mode === 'edits' || mode === 'full' || mode === 'auto'
+}
+
+function permissionRank(mode: SessionSettings['permissionMode']): number {
+  if (mode === 'plan') return 0
+  if (mode === 'ask') return 1
+  if (mode === 'edits') return 2
+  if (mode === 'auto') return 3
+  return 4
+}
+
 function supportsDelegation(parent: SessionRecord): boolean {
   return (
     resolveModelCapabilities(parent).delegationParent &&
@@ -93,19 +116,14 @@ export class HostSessions {
     const project = m.projects.find(opts.projectId)
     if (!project) throw new Error('项目不存在')
     let parent: SessionRecord | undefined
+    let inherited: SessionSettings['permissionMode'] = 'ask'
+    let delegationPermission: NonNullable<SessionRecord['delegationPermission']> = 'inherit'
+    if ('delegationPermission' in opts) throw new Error('创建时不能指定子会话权限来源')
     if (opts.delegationParentId !== undefined) {
-      parent = ctx.records.get(opts.delegationParentId)
-      if (
-        !parent ||
-        parent.archivedAt != null ||
-        parent.branch?.copyRemoved ||
-        !supportsDelegation(parent) ||
-        parent.permissionMode === 'plan' ||
-        this.record(parent.id)?.permissionMode === 'plan' ||
-        ctx.changingSessions.has(parent.id)
-      )
-        throw new Error('父会话不存在或不可用')
-      if (parent.delegationParentId != null) throw new Error('子会话不能再创建子会话')
+      if (ctx.records.get(opts.delegationParentId)?.delegationParentId != null)
+        throw new Error('子会话不能再创建子会话')
+      parent = this.delegationParent(opts.delegationParentId)
+      if (!parent) throw new Error('父会话不存在或不可用')
       if (parent.projectId !== project.id) throw new Error('父会话不属于此项目')
       if (
         !parent.cwd ||
@@ -120,12 +138,10 @@ export class HostSessions {
         throw new Error('子会话引擎无效')
       if (typeof opts.model !== 'string' || !opts.model || /[\s\p{Cc}]/u.test(opts.model))
         throw new Error('子会话必须指定模型')
-      if (
-        opts.permissionMode !== undefined &&
-        opts.permissionMode !== 'ask' &&
-        !(opts.permissionMode === 'auto' && this.canDelegateAuto(parent.id, opts.engine, opts.model))
-      )
-        throw new Error('子会话必须使用询问模式')
+      inherited = this.inheritedMode(parent.id, opts.engine, opts.model)
+      if (opts.permissionMode === 'ask' && inherited !== 'ask') delegationPermission = 'custom'
+      else if (opts.permissionMode !== undefined && opts.permissionMode !== inherited)
+        throw new Error('子会话不能自行指定高于或不同于父会话的权限')
       if (
         opts.platform != null &&
         (typeof opts.platform.groupId !== 'string' ||
@@ -147,14 +163,14 @@ export class HostSessions {
       throw new Error('无效的自定义接口')
     const d = m.settings.engineDefaults(engine)
     const model = opts.model !== undefined ? opts.model : d.model
-    const permissionMode = opts.permissionMode ?? (parent ? 'ask' : d.permissionMode)
+    const permissionMode = opts.permissionMode ?? (parent ? inherited : d.permissionMode)
     const extraDirs = parent ? parent.extraDirs?.slice() : project.folders?.map(folder => folder.path)
     if (ownFolder) mkdirSync(workspacePath!, { recursive: true })
     const now = Date.now()
     const record: SessionRecord = {
       id,
       projectId: project.id,
-      ...(parent ? { delegationParentId: parent.id } : {}),
+      ...(parent ? { delegationParentId: parent.id, delegationPermission } : {}),
       cwd: workspacePath ?? project.path,
       ...(extraDirs?.length ? { extraDirs } : {}),
       engine,
@@ -361,17 +377,183 @@ export class HostSessions {
     return this.ctx.runtimes.get(id)?.execution ?? this.ctx.records.get(id) ?? null
   }
 
-  canDelegateAuto(parentId: string, engine: EngineId, model: string | null): boolean {
+  private delegationParent(parentId: string): SessionRecord | undefined {
     const parent = this.ctx.records.get(parentId)
+    const active = this.record(parentId)
+    if (
+      !parent ||
+      !active ||
+      !parent.cwd ||
+      parent.archivedAt != null ||
+      parent.delegationParentId != null ||
+      parent.branch?.copyRemoved ||
+      !supportsDelegation(parent) ||
+      !supportsDelegation(active) ||
+      parent.permissionMode === 'plan' ||
+      active.permissionMode === 'plan' ||
+      this.ctx.changingSessions.has(parentId)
+    )
+      return
+    return parent
+  }
+
+  /** 只继承存储和实际执行一致的权限。审核目标由正常会话的审核流程选择 */
+  inheritedMode(parentId: string, engine: EngineId, model: string | null): ChildMode {
+    const parent = this.delegationParent(parentId)
+    if (
+      !parent ||
+      !isChildMode(parent.permissionMode) ||
+      this.record(parentId)?.permissionMode !== parent.permissionMode ||
+      !Object.hasOwn(ENGINES, engine) ||
+      !model?.trim()
+    )
+      return 'ask'
+    const capabilities = resolveModelCapabilities({ engine, model })
+    if (!capabilities.delegationTarget || (parent.permissionMode === 'auto' && capabilities.review === 'none'))
+      return 'ask'
+    return parent.permissionMode
+  }
+
+  /** 消息只能使用已保存且仍有效的权限。null 表示父会话或委派关系已经不可用 */
+  childGrant(record: SessionRecord): ChildMode | null {
+    const stored = this.ctx.records.get(record.id)
+    if (
+      !stored ||
+      stored.delegationParentId !== record.delegationParentId ||
+      stored.permissionMode !== record.permissionMode ||
+      stored.planReturn !== record.planReturn ||
+      stored.delegationPermission !== record.delegationPermission ||
+      stored.engine !== record.engine ||
+      stored.model !== record.model ||
+      stored.cwd !== record.cwd ||
+      sourceKey(stored) !== sourceKey(record)
+    )
+      return null
+    const parentId = stored.delegationParentId
+    if (!parentId || !stored.model?.trim() || !stored.cwd || !Object.hasOwn(ENGINES, stored.engine)) return null
+    const parent = this.delegationParent(parentId)
+    const guard = this.ctx.m.guard
+    const project = this.ctx.m.projects.find(stored.projectId)
+    const sameWorkspace = !!parent && guard.workspaceKey(parent.cwd) === guard.workspaceKey(stored.cwd)
+    const separateChatWorkspaces =
+      !!parent &&
+      project?.id === CHAT_PROJECT_ID &&
+      parent.cwd === join(project.path, parent.id) &&
+      stored.cwd === join(project.path, stored.id)
+    if (!parent || parent.projectId !== stored.projectId || (!sameWorkspace && !separateChatWorkspaces)) return null
+    const capabilities = resolveModelCapabilities(stored)
+    if (!capabilities.delegationTarget) return null
+    const mode = stored.permissionMode === 'plan' ? stored.planReturn : stored.permissionMode
+    if (!isChildMode(mode) || (mode === 'auto' && capabilities.review === 'none')) return 'ask'
+    if (mode === 'ask') return mode
+    // 不支持实时切换时，已保存的提权只能从下一轮开始生效
+    const activeChild = this.ctx.runtimes.get(stored.id)
+    if (
+      activeChild?.execution &&
+      (activeChild.snapshot.state !== 'idle' || activeChild.pumping) &&
+      !ENGINES[activeChild.execution.engine].caps.livePermissionSwitch &&
+      activeChild.execution.permissionMode !== stored.permissionMode
+    )
+      return 'ask'
+    if (stored.delegationPermission === 'custom') return mode
+    if (mode !== this.inheritedMode(parentId, stored.engine, stored.model)) return 'ask'
+    if (stored.delegationPermission === 'inherit') return mode
+    // 旧子会话仅允许 ask，自动审核仍要求父自动模式和显式审核目标
+    if (stored.delegationPermission === undefined && mode === 'auto' && this.ctx.m.settings.autoReviewTarget())
+      return mode
+    return 'ask'
+  }
+
+  /** 更新单个子会话的权限，不串行化普通会话设置 */
+  private updateChildPermissionSession(id: string, session: EngineSession, interruptOnFailure: boolean): Promise<void> {
+    const turnId = this.ctx.runtimes.get(id)?.snapshot.turnId
+    return enqueueChildPermissionUpdate(session, async () => {
+      const child = this.ctx.records.get(id)
+      const runtime = this.ctx.runtimes.get(id)
+      if (!child?.delegationParentId || runtime?.session !== session) return
+      const mode = child.permissionMode === 'plan' ? child.planReturn : child.permissionMode
+      if (!isChildMode(mode)) return
+      const settings =
+        runtime.execution?.permissionMode === 'plan' || child.permissionMode === 'plan'
+          ? { permissionMode: 'plan' as const, planReturn: mode }
+          : { permissionMode: mode }
+      // 实时降权必须让适配器上抛错误，才能中断仍持有旧权限的轮次
+      if (interruptOnFailure) await session.update(settings, true)
+      else await session.update(settings)
+    }).catch(error => {
+      log.warn('委派子会话权限更新失败')
+      const runtime = this.ctx.runtimes.get(id)
+      if (
+        interruptOnFailure &&
+        turnId &&
+        runtime?.session === session &&
+        runtime.snapshot.turnId === turnId &&
+        !runtime.stopping
+      )
+        void this.ctx.m.turn.interruptTurn(id, turnId).catch(() => log.warn('中断权限更新失败的委派子会话失败'))
+      throw error
+    })
+  }
+
+  /** 同步直接跟随父会话的子项，不创建运行时，也不读取历史记录 */
+  syncDelegatedPermissions(parentId: string): void {
+    for (const [id, child] of this.ctx.records) {
+      if (child.delegationParentId !== parentId || child.delegationPermission !== 'inherit') continue
+      const mode = this.inheritedMode(parentId, child.engine, child.model)
+      const childPlan = child.permissionMode === 'plan'
+      const recordChanged = childPlan ? child.planReturn !== mode : child.permissionMode !== mode
+      const runtime = this.ctx.runtimes.get(id)
+      const execution = runtime?.execution
+      const executionPlan = execution?.permissionMode === 'plan'
+      const executionChanged =
+        !!execution && (executionPlan ? execution.planReturn !== mode : execution.permissionMode !== mode)
+      if (!recordChanged && !executionChanged) continue
+      if (recordChanged) {
+        const patch = childPlan ? { planReturn: mode } : { permissionMode: mode }
+        this.ctx.m.events.patchRecord(id, patch)
+      }
+      let needsInterrupt = false
+      let livePermissionSwitch = true
+      if (runtime && execution) {
+        const wasBusy = runtime.snapshot.state !== 'idle' || runtime.pumping
+        const executionMode = execution.permissionMode
+        needsInterrupt = executionMode !== 'plan' && permissionRank(executionMode) > permissionRank(mode)
+        livePermissionSwitch = ENGINES[execution.engine].caps.livePermissionSwitch
+        if (!executionChanged) continue
+        // 运行中无法切换权限时，提权只保存到下轮，降权立即收紧并中断
+        if (wasBusy && !livePermissionSwitch && !needsInterrupt && !executionPlan) continue
+        const patch = executionMode === 'plan' ? { planReturn: mode } : { permissionMode: mode }
+        runtime.execution = { ...execution, ...patch }
+        this.ctx.m.events.apply(id, { type: 'execution', settings: queueSettings(runtime.execution) })
+        if (wasBusy && !livePermissionSwitch) {
+          if (needsInterrupt && runtime.snapshot.turnId && !runtime.stopping)
+            void this.ctx.m.turn
+              .interruptTurn(id, runtime.snapshot.turnId)
+              .catch(() => log.warn('中断权限已变化的委派子会话失败'))
+          continue
+        }
+      }
+      const session = runtime?.session
+      if (session)
+        void this.updateChildPermissionSession(id, session, needsInterrupt && livePermissionSwitch).catch(
+          () => undefined,
+        )
+    }
+  }
+
+  canReviewChild(record: SessionRecord): boolean {
+    const stored = this.ctx.records.get(record.id)
     return (
-      parent?.permissionMode === 'auto' &&
-      this.record(parentId)?.permissionMode === 'auto' &&
-      parent.archivedAt == null &&
-      parent.delegationParentId == null &&
-      !parent.branch?.copyRemoved &&
-      supportsDelegation(parent) &&
-      resolveModelCapabilities({ engine, model }).review !== 'none' &&
-      !!this.ctx.m.settings.autoReviewTarget()
+      !!record.delegationParentId &&
+      record.permissionMode === 'auto' &&
+      stored?.permissionMode === 'auto' &&
+      stored.delegationParentId === record.delegationParentId &&
+      stored.engine === record.engine &&
+      stored.model === record.model &&
+      sourceKey(stored) === sourceKey(record) &&
+      stored.platform?.groupId === record.platform?.groupId &&
+      stored.provider?.id === record.provider?.id &&
+      this.childGrant(stored) === 'auto'
     )
   }
 
@@ -381,6 +563,7 @@ export class HostSessions {
       if (
         execution?.delegationParentId &&
         (parentId === undefined || execution.delegationParentId === parentId) &&
+        (parentId === undefined || this.ctx.records.get(id)?.delegationPermission !== 'custom') &&
         execution.permissionMode === 'auto' &&
         turn &&
         this.ctx.m.turn.nativeReviewTurns.has(turn) &&
@@ -391,8 +574,7 @@ export class HostSessions {
     }
   }
 
-  checkDelegationSettings(record: SessionRecord, patch: Partial<SessionSettings> & { engine?: EngineId }): void {
-    if (!record.delegationParentId) return
+  private checkDelegationTarget(record: SessionRecord, patch: Partial<SessionSettings> & { engine?: EngineId }): void {
     const platform = patch.platform === undefined ? record.platform : patch.platform
     const provider = patch.provider === undefined ? record.provider : patch.provider
     if (
@@ -404,29 +586,88 @@ export class HostSessions {
       provider?.id !== record.provider?.id
     )
       throw new Error('子会话不能更换引擎、模型或额度来源')
-    const mode = patch.permissionMode ?? record.permissionMode
-    const back = mode === 'plan' ? nextPlanReturn(record, mode, patch.planReturn) : patch.planReturn
-    const auto = record.permissionMode === 'auto' || (record.permissionMode === 'plan' && record.planReturn === 'auto')
+  }
+
+  /** 队列和消息参数不能改变授权来源，也不能借计划模式的返回权限提升授权 */
+  checkDelegationSettings(record: SessionRecord, patch: Partial<SessionSettings> & { engine?: EngineId }): void {
+    if ('delegationPermission' in patch || 'delegationParentId' in patch)
+      throw new Error('消息不能修改委派关系或权限来源')
+    const stored = this.ctx.records.get(record.id)
+    if (!record.delegationParentId && !stored?.delegationParentId) return
     if (
-      (mode !== 'ask' && mode !== 'plan' && mode !== 'auto') ||
-      (back != null && back !== 'ask' && back !== 'auto') ||
-      ((mode === 'auto' || back === 'auto') &&
-        (!auto || !this.canDelegateAuto(record.delegationParentId, record.engine, record.model)))
+      !stored?.delegationParentId ||
+      stored.delegationParentId !== record.delegationParentId ||
+      'cwd' in patch ||
+      'extraDirs' in patch ||
+      'projectId' in patch
+    )
+      throw new Error('子会话不能修改委派关系或工作目录')
+    this.checkDelegationTarget(stored, record)
+    this.checkDelegationTarget(stored, patch)
+    const grant = this.childGrant(stored)
+    if (grant === null) throw new Error('父会话不存在或不可用')
+    const mode = patch.permissionMode === undefined ? record.permissionMode : patch.permissionMode
+    const selected = record.permissionMode === 'plan' ? record.planReturn : record.permissionMode
+    const allowed = (value: unknown) => value === 'ask' || (value === grant && value === selected)
+    if (
+      ((stored.permissionMode === 'plan' || record.permissionMode === 'plan') && mode !== 'plan') ||
+      (mode !== 'plan' && !allowed(mode)) ||
+      (patch.planReturn != null && !allowed(patch.planReturn))
     )
       throw new Error('子会话不能提升权限')
+    if (mode === 'plan') {
+      const back = nextPlanReturn(record, mode, patch.planReturn)
+      if (back != null && !allowed(back)) throw new Error('子会话不能提升权限')
+    }
   }
 
   async update(
     id: string,
-    patch: Partial<SessionSettings> & { title?: string; engine?: EngineId },
+    input: Partial<SessionSettings> &
+      Pick<SessionRecord, 'delegationPermission'> & { title?: string; engine?: EngineId },
   ): Promise<SessionRecord> {
     const { ctx } = this
     const m = ctx.m
     const rt = this.runtime(id)
     if (rt.inspectingContext) throw new Error('上下文诊断正在刷新，完成后再修改会话设置')
     let current = rt.snapshot.record
-    this.checkDelegationSettings(current, patch)
+    let patch = input
     const next: Partial<SessionRecord> = {}
+    if ('delegationParentId' in input) throw new Error('不能修改委派关系')
+    if (!current.delegationParentId) {
+      if (input.delegationPermission !== undefined) throw new Error('普通会话不能设置委派权限来源')
+    } else {
+      if ('cwd' in input || 'extraDirs' in input || 'projectId' in input)
+        throw new Error('子会话不能修改工作目录或项目')
+      this.checkDelegationTarget(current, input)
+      const manual = input.permissionMode !== undefined || input.planReturn !== undefined
+      if (input.delegationPermission === 'inherit') {
+        if (Object.keys(input).length !== 1 || manual) throw new Error('恢复跟随时不能指定其他设置')
+        const mode = this.inheritedMode(current.delegationParentId, current.engine, current.model)
+        patch = current.permissionMode === 'plan' ? { planReturn: mode } : { permissionMode: mode }
+        next.delegationPermission = 'inherit'
+      } else {
+        if (input.delegationPermission !== undefined && (input.delegationPermission !== 'custom' || !manual))
+          throw new Error('无效的子会话权限来源')
+        if (manual) {
+          if (
+            (input.permissionMode !== undefined &&
+              input.permissionMode !== 'plan' &&
+              !isChildMode(input.permissionMode)) ||
+            (input.planReturn != null && !isChildMode(input.planReturn))
+          )
+            throw new Error('无效的子会话权限')
+          const mode = input.permissionMode ?? current.permissionMode
+          const back = nextPlanReturn(current, mode, input.planReturn)
+          if (
+            (mode === 'auto' || back === 'auto' || input.planReturn === 'auto') &&
+            resolveModelCapabilities(current).review === 'none'
+          )
+            throw new Error('子会话引擎不支持自动审核')
+          next.delegationPermission = 'custom'
+        }
+      }
+    }
     let restart = false
     const running = rt.snapshot.state !== 'idle' || rt.pumping
     // 换引擎（跨引擎接力）：没开始过的会话直接改；开始过且空闲的现在就换；忙的记下来，从下一条派发的消息起生效
@@ -523,7 +764,15 @@ export class HostSessions {
     // 运行中换到这个进程换不过去的模型（像素星空经网关时只注册了启动时的模型）：当前这一轮照旧用原模型，
     // 执行设置不改、也不发给进程；下一条消息派发时换进程（turn.ts pump）
     const modelLater = running && patch.model !== undefined && rt.session?.restartsForModel?.(patch.model) === true
+    const previousExecution = rt.execution
     const record = m.events.patchRecord(id, next)
+    const permissionDowngrade =
+      !!current.delegationParentId &&
+      previousExecution != null &&
+      permissionRank(previousExecution.permissionMode) > permissionRank(record.permissionMode)
+    const childLivePermissionSwitch =
+      !!current.delegationParentId && ENGINES[previousExecution?.engine ?? current.engine].caps.livePermissionSwitch
+    const deferChildPermission = !!current.delegationParentId && (running || rt.pumping) && !childLivePermissionSwitch
     if (current.permissionMode === 'auto' && record.permissionMode !== 'auto' && !current.delegationParentId)
       this.stopNativeChildren(id)
     // 手动换来源 / 模型留痕；自动改用平台、换回订阅、换账号各有自己的日志（docs/ui/logging.md §4.5）
@@ -544,11 +793,25 @@ export class HostSessions {
         delete applied.model
         delete applied.effort
       }
-      if (!ENGINES[current.engine].caps.livePermissionSwitch && rt.snapshot.state !== 'idle')
+      if (
+        current.delegationParentId
+          ? deferChildPermission && !permissionDowngrade
+          : !ENGINES[current.engine].caps.livePermissionSwitch && rt.snapshot.state !== 'idle'
+      )
         delete applied.permissionMode
       rt.execution = { ...rt.execution, ...applied }
     }
     if (rt.execution) m.events.apply(id, { type: 'execution', settings: queueSettings(rt.execution) })
+    if (permissionDowngrade && deferChildPermission && rt.snapshot.turnId && !rt.stopping)
+      void m.turn.interruptTurn(id, rt.snapshot.turnId).catch(() => log.warn('中断权限已变化的委派子会话失败'))
+    if (
+      !current.delegationParentId &&
+      (current.permissionMode !== record.permissionMode ||
+        current.engine !== record.engine ||
+        current.model !== record.model ||
+        current.nextEngine !== record.nextEngine)
+    )
+      this.syncDelegatedPermissions(id)
     const settings: Partial<SessionSettings> = {}
     if (patch.model !== undefined) settings.model = patch.model
     if (next.effort !== undefined) settings.effort = next.effort
@@ -594,7 +857,23 @@ export class HostSessions {
         delete live.fast
         delete live.ultrafast
       }
-      if (Object.keys(live).length > 0) await rt.session?.update(live)
+      if (Object.keys(live).length > 0 && rt.session) {
+        const session = rt.session
+        const childPermissionChanged =
+          !!current.delegationParentId && (patch.permissionMode !== undefined || patch.planReturn !== undefined)
+        if (childPermissionChanged) {
+          delete live.permissionMode
+          delete live.planReturn
+          if (
+            !deferChildPermission &&
+            (permissionDowngrade ||
+              current.permissionMode !== record.permissionMode ||
+              current.planReturn !== record.planReturn)
+          )
+            await this.updateChildPermissionSession(id, session, permissionDowngrade && childLivePermissionSwitch)
+        }
+        if (Object.keys(live).length > 0 && this.ctx.runtimes.get(id)?.session === session) await session.update(live)
+      }
     }
     if (record.ultrafast && (patch.model !== undefined || changed)) return this.dropUltrafast(id)
     return record

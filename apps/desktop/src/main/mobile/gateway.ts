@@ -761,6 +761,8 @@ export interface PhoneSettings {
   /** 换额度来源；网关核对后换成记录里的 platform / provider（resolvePhoneSource），不原样传给电脑 */
   source?: PhoneSource
   permissionMode?: PhoneMode
+  /** 仅更新子会话时可单独发送，由电脑根据主会话计算权限 */
+  delegationPermission?: 'inherit'
   /**
    * 计划批准后回到哪一档（「先出计划」开关，docs/mobile-app.md §15.2）：只能是手机能开的档；
    * 规划中只换这一项 = 换「批准后用哪档」。旧电脑不认，丢掉后照旧（批准后回每步问我）
@@ -959,11 +961,22 @@ export function sanitize(method: string, args: unknown[], desktopPermissions = f
   switch (method) {
     case 'engine:createSession': {
       const o = (args[0] ?? {}) as Record<string, unknown>
+      if (Object.hasOwn(o, 'delegationPermission')) throw new Error('MOBILE_BAD_ARGUMENT')
       const engine = o.engine === undefined ? {} : { engine: asAnyEngine(o.engine) }
       return [{ projectId: asString(o.projectId), ...engine, ...phoneSettings(o, desktopPermissions) }]
     }
     case 'engine:updateSession': {
       const raw = (args[1] ?? {}) as Record<string, unknown>
+      if (Object.hasOwn(raw, 'delegationPermission')) {
+        if (
+          desktopPermissions !== true ||
+          args.length !== 2 ||
+          raw.delegationPermission !== 'inherit' ||
+          Reflect.ownKeys(raw).length !== 1
+        )
+          throw new Error('MOBILE_BAD_ARGUMENT')
+        return [asString(args[0]), { delegationPermission: 'inherit' }, 'mobile']
+      }
       const patch = phoneSettings(raw, desktopPermissions)
       if (args[2] === 'modelChoice' && raw.engine !== undefined) {
         if (!patch.source || !patch.model) throw new Error('MOBILE_BAD_ARGUMENT')
@@ -1395,6 +1408,7 @@ export class MobileGateway {
           ...(Object.keys(efforts).length ? { modelEfforts: efforts } : {}),
           canPickSource: true,
           composer: true,
+          supportsDelegationFollow: true,
           desktopPermissions: device.access === 'act' && device.desktopPermissions === true,
         }
       }
@@ -1539,8 +1553,9 @@ export class MobileGateway {
       const current = this.d.store.device(peer.phone)
       if (current?.access !== 'act') throw new Error('MOBILE_FORBIDDEN')
       if (
-        !current.desktopPermissions &&
-        [patch.permissionMode, patch.planReturn].some(m => m === 'full' || m === 'auto')
+        current.desktopPermissions !== true &&
+        (patch.delegationPermission === 'inherit' ||
+          [patch.permissionMode, patch.planReturn].some(m => m === 'full' || m === 'auto'))
       )
         throw new Error('MOBILE_FORBIDDEN')
     }
@@ -1575,6 +1590,8 @@ export class MobileGateway {
       previous = record
       engine = (clean[1] as { engine?: EngineId }).engine ?? record.nextEngine ?? record.engine
       settings = clean[1] as PhoneSettings
+      if (settings.delegationPermission === 'inherit' && !record.delegationParentId)
+        throw new Error('MOBILE_BAD_ARGUMENT')
       // 换来源，或在平台 / 自定义接口的会话里换模型：模型要对着那个来源核（不在引擎目录里，docs/mobile-app.md §14.4）
       const viaSource = !!record.platform || !!record.provider
       if (settings.source !== undefined || (settings.model !== undefined && viaSource)) {

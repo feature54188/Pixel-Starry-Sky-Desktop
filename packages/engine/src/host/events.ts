@@ -422,7 +422,7 @@ export class HostEvents {
         rt.turn = undefined
         const turnEngine = (rt.execution ?? rt.snapshot.record).engine
         const awaitingGuidance = rt.snapshot.queue.some(q => q.status === 'delivering')
-        if (!awaitingGuidance) rt.execution = null
+        if (!awaitingGuidance) m.turn.clearExecution(rt)
         // 这一轮跑着时换了 Codex 的模型（跑着改不了，D343）：进程是按旧模型起的，现在关掉。不然目标模式用旧进程、旧模型
         // 接着开轮：网关按新模型拒绝，旧资料还会把历史截图发给不能看图的模型。下一条消息起新进程，恢复线程时 active 的目标接着做
         const live = rt.snapshot.record
@@ -532,7 +532,7 @@ export class HostEvents {
             rt.snapshot.state === 'starting' &&
             !rt.snapshot.queue.some(q => q.status === 'delivering')
           ) {
-            rt.execution = null
+            m.turn.clearExecution(rt)
             this.apply(id, { type: 'status', state: 'idle' })
             queueMicrotask(() => {
               void m.turn.pump(id)

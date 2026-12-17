@@ -321,7 +321,7 @@ export async function delegationFixture({ extraFolder = false } = {}) {
     const calls = lines(codexLog) as { method: string; params: { input: Input[] } }[]
     return calls.filter(call => call.method === 'turn/start').map(call => call.params.input)
   }
-  function checkCodexDispatch(mode: DispatchMode) {
+  function checkCodexDispatch(mode: DispatchMode, permissionMode: 'ask' | 'full' = 'ask') {
     checkDispatchArgs(lines(codexArgs).at(-1) as string[], mode)
     // 只检查当前轮次的同名上下文，旧线程的历史中可以保留先前的说明。
     type Params = {
@@ -334,7 +334,9 @@ export async function delegationFixture({ extraFolder = false } = {}) {
     const calls = lines(codexLog) as { method: string; params: Params }[]
     const thread = calls.findLast(call => ['thread/start', 'thread/resume', 'thread/fork'].includes(call.method))!
     const turn = calls.findLast(call => call.method === 'turn/start')!.params
-    expect(turn).toMatchObject({ approvalPolicy: 'untrusted', sandboxPolicy: { type: 'workspaceWrite' } })
+    if (permissionMode === 'full')
+      expect(turn).toMatchObject({ approvalPolicy: 'never', sandboxPolicy: { type: 'dangerFullAccess' } })
+    else expect(turn).toMatchObject({ approvalPolicy: 'untrusted', sandboxPolicy: { type: 'workspaceWrite' } })
     if (folder) {
       expect(thread.params.developerInstructions).toContain(projectInstructions)
       expect(thread.params.developerInstructions).toContain(folder)

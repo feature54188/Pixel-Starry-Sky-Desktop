@@ -754,7 +754,8 @@ export class EngineHost {
    */
   async update(
     id: string,
-    patch: Partial<SessionSettings> & { title?: string; engine?: EngineId },
+    patch: Partial<SessionSettings> &
+      Pick<SessionRecord, 'delegationPermission'> & { title?: string; engine?: EngineId },
   ): Promise<SessionRecord> {
     return this.m.sessions.update(id, patch)
   }

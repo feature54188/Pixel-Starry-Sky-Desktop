@@ -3,10 +3,21 @@ import '../i18n/i18n.dart';
 import '../protocol/constants.dart';
 import '../protocol/json.dart';
 
+// 只给列表中实际缩进的副本关联原摘要，重新分组时可恢复，序列化时不带标记。
+final _nestedSource = Expando<Json>();
+
 /// 会话列表里的一条（packages/protocol 的 SessionSummary）
 extension type SessionSummary(Json json) implements Json {
   Json get record => obj(json['record']);
   String get id => record['id'] as String? ?? '';
+
+  String? get delegationParentId {
+    final parent = str(record['delegationParentId']);
+    if (parent == null || parent.trim().isEmpty || parent == id) return null;
+    return parent;
+  }
+
+  bool get nestedSubtask => _nestedSource[json] != null;
   String get state => str(json['state']) ?? 'idle';
   String get title => str(record['title']) ?? '';
   String get projectId => str(record['projectId']) ?? '';
@@ -42,6 +53,38 @@ List<Project> projectsOf(Object? raw) => [
 int _byTime(SessionSummary a, SessionSummary b) =>
     b.updatedAt.compareTo(a.updatedAt);
 
+/// 在已排序、已截断的可见列表内挂接一层子会话，保留同级顺序。
+List<SessionSummary> _nestSubtasks(List<SessionSummary> visible) {
+  if (!visible.any((s) => s.delegationParentId != null)) return visible;
+
+  (String, String, bool, bool) key(SessionSummary s, String id) =>
+      (s.projectId, id, s.state == 'waiting', s.pinned);
+
+  // 自指等异常记录也不能充当父会话。
+  final parents = {
+    for (final (i, s) in visible.indexed)
+      if (s.record['delegationParentId'] == null && s.id.isNotEmpty)
+        key(s, s.id): i,
+  };
+  final roots = <(int, SessionSummary)>[];
+  final children = <int, List<SessionSummary>>{};
+  for (final (i, s) in visible.indexed) {
+    final parentId = s.delegationParentId;
+    final parent = parentId == null ? null : parents[key(s, parentId)];
+    final source = _nestedSource[s.json] ?? s.json;
+    if (parent == null) {
+      roots.add((i, SessionSummary(source)));
+      continue;
+    }
+    final copy = {...source};
+    _nestedSource[copy] = source;
+    (children[parent] ??= []).add(SessionSummary(copy));
+  }
+  return [
+    for (final (i, s) in roots) ...[s, ...?children[i]],
+  ];
+}
+
 /// 「最近」一次显示几条，点「显示更多」再加这么多
 const recentStep = 50;
 
@@ -55,8 +98,10 @@ sessionList(List<SessionSummary> sessions, [int limit = recentStep]) {
       return p != 0 ? p : _byTime(a, b);
     });
   return (
-    waiting: live.where((s) => s.state == 'waiting').toList()..sort(_byTime),
-    rest: rest.take(limit).toList(),
+    waiting: _nestSubtasks(
+      live.where((s) => s.state == 'waiting').toList()..sort(_byTime),
+    ),
+    rest: _nestSubtasks(rest.take(limit).toList()),
     more: rest.length > limit ? rest.length - limit : 0,
   );
 }
@@ -193,7 +238,7 @@ List<ProjectGroup> projectGroups(
         project,
         [...list.waiting, ...list.rest],
         list.more,
-        archived,
+        _nestSubtasks(archived),
       ),
       latest: latest,
     );

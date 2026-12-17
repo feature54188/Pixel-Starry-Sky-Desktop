@@ -53,6 +53,7 @@ type Patch = Partial<
     'permissionMode' | 'model' | 'effort' | 'thinkingSummaries' | 'fast' | 'ultrafast' | 'planReturn' | 'engine'
   >
 > & {
+  delegationPermission?: 'inherit'
   source?: PhoneSource
 }
 
@@ -107,6 +108,15 @@ export function ModeChip({
   const parity = sources.data?.composer === true
   const planning = record.permissionMode === 'plan'
   const level = parity && planning ? (record.planReturn ?? 'ask') : record.permissionMode
+  const followingParent = !!record.delegationParentId && record.delegationPermission === 'inherit'
+  const followDelegationOption = '__follow_delegation__'
+  const canRestoreDelegation =
+    !!record.delegationParentId &&
+    !followingParent &&
+    canAct &&
+    !busy &&
+    sources.data?.desktopPermissions === true &&
+    sources.data.supportsDelegationFollow === true
   const [pickModel, setPickModel] = useState(false)
   const speed = usePhoneOption<{ allowed: boolean; multiplier: number | null }>(
     deviceId,
@@ -274,10 +284,43 @@ export function ModeChip({
               : []),
             {
               key: 'permission',
-              title: L('权限', 'Permissions'),
-              options: permissionOptions(engine, level, sources.data?.desktopPermissions, parity),
+              title: record.delegationParentId
+                ? followingParent
+                  ? L('权限 · 跟随主会话', 'Permissions · Following parent')
+                  : L('权限 · 独立设置', 'Permissions · Independent')
+                : L('权限', 'Permissions'),
+              options: [
+                ...permissionOptions(engine, level, sources.data?.desktopPermissions, parity),
+                ...(canRestoreDelegation
+                  ? [
+                      {
+                        value: followDelegationOption,
+                        label: L('恢复跟随主会话', 'Follow parent permissions'),
+                        hint: L(
+                          '跟随主会话当前和以后的权限',
+                          'Follow the parent session’s current and future permissions',
+                        ),
+                      },
+                    ]
+                  : []),
+              ],
               value: level,
               onPick: v => {
+                if (v === followDelegationOption) {
+                  if (
+                    !canRestoreDelegation ||
+                    !window.confirm(
+                      L(
+                        '子会话将跟随主会话当前和以后的权限，可能完全放行。确认恢复跟随？',
+                        'This sub-session will follow the parent session’s current and future permissions and may allow full access. Restore following?',
+                      ),
+                    )
+                  ) {
+                    return
+                  }
+                  void apply({ delegationPermission: 'inherit' })
+                  return
+                }
                 const to = v as PermissionMode
                 if (!confirmPermission(level, to)) return
                 void apply(

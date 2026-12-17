@@ -1821,15 +1821,25 @@ describe('MobileGateway session settings', () => {
   function settingsSetup(
     sources: DesktopSources | null = desktopSources(),
     sessionChoice?: import('../../shared/types/mobile').MobileSessionChoice,
+    onSessions?: () => void,
   ) {
     const calls: [string, unknown[]][] = []
     const t = setup({
       call: async (channel, args) => {
         calls.push([channel, args])
-        if (channel === 'engine:sessions')
+        if (channel === 'engine:sessions') {
+          onSessions?.()
           return [
             record('cc', 'claude'),
             record('cx', 'codex'),
+            {
+              record: {
+                ...record('child', 'claude').record,
+                delegationParentId: 'cx',
+                delegationPermission: 'custom',
+              },
+              state: 'idle',
+            },
             { record: { ...record('astra', 'codex').record, model: 'gpt-6.3-astra' }, state: 'idle' },
             { record: { ...record('away', 'codex', 'ask', 'pixel').record, model: 'gpt-6.3-astra' }, state: 'running' },
             record('open', 'claude', 'full'),
@@ -1856,6 +1866,7 @@ describe('MobileGateway session settings', () => {
               },
             },
           ]
+        }
         if (channel === 'engine:catalog')
           return { models: [{ id: 'opus' }, { id: 'sonnet' }], outputStyles: [], currentOutputStyle: null }
         return { ok: channel }
@@ -2241,6 +2252,97 @@ describe('MobileGateway session settings', () => {
     // 只改模型不动权限：照常
     await p.call('engine:updateSession', 'open', { model: 'sonnet' })
     expect(mutations().map(c => (c[1][1] as { permissionMode?: string }).permissionMode)).toEqual(['edits', undefined])
+  })
+
+  it('advertises delegation follow separately from the device permission grant', async () => {
+    const { t } = settingsSetup()
+    const phone = await paired(t)
+    const device = t.devices.find(d => d.id === 'p1')!
+    expect(await phone.call('sources', 'codex', 'composer')).toMatchObject({
+      supportsDelegationFollow: true,
+      desktopPermissions: false,
+    })
+    device.desktopPermissions = true
+    expect(await phone.call('sources', 'codex', 'composer')).toMatchObject({
+      supportsDelegationFollow: true,
+      desktopPermissions: true,
+    })
+    device.access = 'view'
+    expect(await phone.call('sources', 'codex', 'composer')).toMatchObject({
+      supportsDelegationFollow: true,
+      desktopPermissions: false,
+    })
+  })
+
+  it('restores delegation follow only for an authorized acting device and forwards a single setting', async () => {
+    const { t, mutations } = settingsSetup()
+    const phone = await paired(t)
+    const device = t.devices.find(d => d.id === 'p1')!
+    const follow = { delegationPermission: 'inherit' }
+    await expect(phone.call('engine:updateSession', 'child', follow)).rejects.toThrow('MOBILE_BAD_ARGUMENT')
+    expect(mutations()).toEqual([])
+
+    device.desktopPermissions = true
+    await phone.call('engine:updateSession', 'child', follow)
+    expect(mutations()).toEqual([['engine:updateSession', ['child', { delegationPermission: 'inherit' }, 'mobile']]])
+
+    device.desktopPermissions = false
+    await expect(phone.call('engine:updateSession', 'child', follow)).rejects.toThrow('MOBILE_BAD_ARGUMENT')
+    device.desktopPermissions = true
+    device.access = 'view'
+    await expect(phone.call('engine:updateSession', 'child', follow)).rejects.toThrow('MOBILE_FORBIDDEN')
+    expect(mutations()).toHaveLength(1)
+  })
+
+  it('rejects delegation follow on creation, ordinary sessions and mixed or forged updates', async () => {
+    const { t, mutations } = settingsSetup()
+    const phone = await paired(t)
+    const device = t.devices.find(d => d.id === 'p1')!
+    device.desktopPermissions = true
+    const follow = { delegationPermission: 'inherit' }
+    await expect(phone.call('engine:createSession', { projectId: 'proj', ...follow })).rejects.toThrow(
+      'MOBILE_BAD_ARGUMENT',
+    )
+    await expect(phone.call('engine:updateSession', 'cx', follow)).rejects.toThrow('MOBILE_BAD_ARGUMENT')
+    await expect(phone.call('engine:updateSession', 'child', follow, 'modelChoice')).rejects.toThrow(
+      'MOBILE_BAD_ARGUMENT',
+    )
+    for (const patch of [
+      { delegationPermission: 'custom' },
+      { delegationPermission: null },
+      { ...follow, permissionMode: 'ask' },
+      { ...follow, permissionMode: 'full' },
+      { ...follow, planReturn: 'edits' },
+      { ...follow, model: 'opus' },
+      { ...follow, source: { kind: 'self' } },
+      { ...follow, delegationParentId: 'cc' },
+      { ...follow, unknownSetting: true },
+    ])
+      await expect(phone.call('engine:updateSession', 'child', patch)).rejects.toThrow('MOBILE_BAD_ARGUMENT')
+    expect(mutations()).toEqual([])
+  })
+
+  it('rechecks the desktop grant and act access after looking up the child session', async () => {
+    let revoke: (() => void) | undefined
+    const { t, mutations } = settingsSetup(undefined, undefined, () => revoke?.())
+    const phone = await paired(t)
+    const device = t.devices.find(d => d.id === 'p1')!
+    const follow = { delegationPermission: 'inherit' }
+    device.desktopPermissions = true
+    revoke = () => {
+      device.desktopPermissions = false
+    }
+    await expect(phone.call('engine:updateSession', 'child', follow)).rejects.toThrow('MOBILE_FORBIDDEN')
+    expect(device.desktopPermissions).toBe(false)
+    expect(mutations()).toEqual([])
+
+    device.desktopPermissions = true
+    revoke = () => {
+      device.access = 'view'
+    }
+    await expect(phone.call('engine:updateSession', 'child', follow)).rejects.toThrow('MOBILE_FORBIDDEN')
+    expect(device.access).toBe('view')
+    expect(mutations()).toEqual([])
   })
 
   it('only accepts desktop-granted permissions for the paired device and honors revocation', async () => {

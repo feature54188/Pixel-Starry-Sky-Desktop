@@ -11,6 +11,48 @@ const record = {
 } as unknown as SessionRecord
 
 describe('mobileChangeNotice', () => {
+  it('reports restoring delegation follow for custom and legacy children only when it changes', () => {
+    const legacy: SessionRecord = { ...record, delegationParentId: 'parent' }
+    const custom: SessionRecord = { ...legacy, delegationPermission: 'custom' }
+    const inherited: SessionRecord = { ...legacy, delegationPermission: 'inherit' }
+    const follow = { delegationPermission: 'inherit' } as const
+    expect(mobileChangeNotice(custom, follow)).toBe('手机把子会话权限改成了「跟随主会话」')
+    expect(mobileChangeNotice(legacy, follow)).toBe('手机把子会话权限改成了「跟随主会话」')
+    expect(mobileChangeNotice(inherited, follow)).toBeNull()
+    expect(mobileChangeNotice(record, follow)).toBeNull()
+    expect(mobileChangeNotice(null, follow)).toBeNull()
+  })
+
+  it('reports leaving follow even when the selected permission mode stays the same', () => {
+    const child: SessionRecord = { ...record, delegationParentId: 'parent', delegationPermission: 'inherit' }
+    const independent = '手机把子会话权限改成了「独立设置」，不再跟随主会话'
+    expect(mobileChangeNotice(child, { permissionMode: 'ask' })).toBe(independent)
+    expect(mobileChangeNotice({ ...child, permissionMode: 'plan' }, { planReturn: 'ask' })).toBe(independent)
+    expect(mobileChangeNotice(child, { permissionMode: 'edits' })).toBe(
+      '手机把模式改成了「自动改文件」，把子会话权限改成了「独立设置」，不再跟随主会话',
+    )
+    expect(mobileChangeNotice(child, { model: 'opus' })).toBe('手机把模型改成了「opus」')
+    expect(mobileChangeNotice({ ...child, delegationPermission: 'custom' }, { permissionMode: 'ask' })).toBeNull()
+    expect(mobileChangeNotice(record, { planReturn: 'ask' })).toBeNull()
+  })
+
+  it('uses the previous follow state when the host updates the record in place', async () => {
+    const child: SessionRecord = { ...record, delegationParentId: 'parent', delegationPermission: 'custom' }
+    const notices: unknown[][] = []
+    const context = {
+      host: {
+        record: () => child,
+        update: async () => {
+          child.delegationPermission = 'inherit'
+          return child
+        },
+        addNotice: (...args: unknown[]) => notices.push(args),
+      },
+    } as unknown as EngineOpContext
+    await ENGINE_OPS['engine:updateSession'](context, child.id, { delegationPermission: 'inherit' }, 'mobile')
+    expect(notices).toEqual([[child.id, 'warn', '手机把子会话权限改成了「跟随主会话」']])
+  })
+
   it('names only what really changed', () => {
     expect(mobileChangeNotice(record, { permissionMode: 'edits' })).toBe('手机把模式改成了「自动改文件」')
     expect(mobileChangeNotice(record, { permissionMode: 'plan', model: 'opus', effort: 'low' })).toBe(

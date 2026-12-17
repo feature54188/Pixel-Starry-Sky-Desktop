@@ -149,7 +149,7 @@ describe('独立子会话与任务归属', () => {
         projectId: parent.projectId,
         delegationParentId: parent.id,
         rememberChoices: false,
-        permissionMode: 'ask',
+        permissionMode: 'full',
         provider: { id: 'reviewer' },
         platform: null,
         model: 'exact',
@@ -157,6 +157,7 @@ describe('独立子会话与任务归属', () => {
       }),
       parent.cwd,
     )
+    expect(create.mock.calls[0][0]).not.toHaveProperty('delegationPermission')
     settings.templates[0].source = { kind: 'platform', account: 'test@example.invalid', groupId: '42' }
     const second = await service.spawn(parent.id, '并行')
     const left = await started(first)
@@ -164,10 +165,15 @@ describe('独立子会话与任务归属', () => {
     expect(new Set([parent.id, first.sessionId, second.sessionId]).size).toBe(3)
     expect(left.context.record()).toMatchObject({
       cwd: parent.cwd,
-      permissionMode: 'ask',
+      permissionMode: 'full',
+      delegationPermission: 'inherit',
       provider: { id: 'reviewer' },
     })
-    expect(right.context.record()).toMatchObject({ platform: { account: 'test@example.invalid', groupId: '42' } })
+    expect(right.context.record()).toMatchObject({
+      permissionMode: 'full',
+      delegationPermission: 'inherit',
+      platform: { account: 'test@example.invalid', groupId: '42' },
+    })
     const waiting = service.wait(parent.id, first.id, 1000)
     reply(left, '左')
     reply(right, '右')
@@ -200,6 +206,101 @@ describe('独立子会话与任务归属', () => {
     expect(() => service.read(chat.id, first.id)).toThrow()
     record.cwd = join(directory, 'outside', child.id)
     await expect(service.send(chat.id, first.id, '拒绝')).rejects.toThrow()
+  })
+
+  it('跨引擎继承父权限，手动调整后独立跟进，恢复跟随时使用父会话当前权限', async () => {
+    const claudeDefault = () =>
+      host.createSession({ projectId: parent.projectId, engine: 'claude', rememberChoices: false }).permissionMode
+    const originalDefault = claudeDefault()
+    const task = await service.spawn(parent.id, '独立调整', 'review')
+    const sibling = await service.spawn(parent.id, '保持跟随', 'review')
+    const { id, sessionId } = task
+    const first = await started(task)
+    const other = await started(sibling)
+    expect(parent.engine).toBe('codex')
+    expect(first.context.record()).toMatchObject({
+      engine: 'claude',
+      delegationParentId: parent.id,
+      delegationPermission: 'inherit',
+      permissionMode: 'full',
+    })
+    expect(other.context.record()).toMatchObject({
+      delegationParentId: parent.id,
+      delegationPermission: 'inherit',
+      permissionMode: 'full',
+    })
+    finish(first)
+    reply(other, '兄弟任务结果')
+    finish(other)
+    const siblingResult = structuredClone(service.read(parent.id, sibling.id))
+    expect(claudeDefault()).toBe(originalDefault)
+
+    await host.update(sessionId, { permissionMode: 'ask' })
+    expect(host.record(sessionId)).toMatchObject({ delegationPermission: 'custom', permissionMode: 'ask' })
+    expect(host.record(parent.id)?.permissionMode).toBe('full')
+    expect(host.record(sibling.sessionId)).toMatchObject({ delegationPermission: 'inherit', permissionMode: 'full' })
+    expect(claudeDefault()).toBe(originalDefault)
+
+    await host.update(parent.id, { permissionMode: 'edits' })
+    expect(host.record(sessionId)).toMatchObject({ delegationPermission: 'custom', permissionMode: 'ask' })
+    expect(host.record(sibling.sessionId)).toMatchObject({ delegationPermission: 'inherit', permissionMode: 'edits' })
+    const independent = await service.send(parent.id, id, '按独立权限跟进')
+    expect(independent).toMatchObject({ id, sessionId })
+    const second = await started(independent, 1)
+    expect(second.context.record()).toMatchObject({
+      id: sessionId,
+      delegationPermission: 'custom',
+      permissionMode: 'ask',
+    })
+    finish(second)
+
+    await host.update(sessionId, { delegationPermission: 'inherit' })
+    expect(host.record(sessionId)).toMatchObject({ delegationPermission: 'inherit', permissionMode: 'edits' })
+    const inherited = await service.send(parent.id, id, '按当前父权限跟进')
+    expect(inherited).toMatchObject({ id, sessionId })
+    const third = await started(inherited, 2)
+    expect(third.context.record()).toMatchObject({
+      id: sessionId,
+      delegationPermission: 'inherit',
+      permissionMode: 'edits',
+    })
+    finish(third)
+    expect(host.record(parent.id)?.permissionMode).toBe('edits')
+    expect(host.record(sibling.sessionId)).toMatchObject({ delegationPermission: 'inherit', permissionMode: 'edits' })
+    expect(service.read(parent.id, sibling.id)).toEqual(siblingResult)
+    expect(claudeDefault()).toBe(originalDefault)
+  })
+
+  it('跟进选模期间父权限从询问提升至完全访问，拒绝旧请求并保留此前结果', async () => {
+    await host.update(parent.id, { permissionMode: 'ask' })
+    const task = await service.spawn(parent.id, '第一轮', 'review')
+    const first = await started(task)
+    expect(first.context.record()).toMatchObject({ delegationPermission: 'inherit', permissionMode: 'ask' })
+    reply(first, '此前的结果')
+    finish(first)
+    const previous = structuredClone(service.read(parent.id, task.id))
+    expect(previous).toMatchObject({ status: 'completed', result: '此前的结果' })
+    const file = join(directory, 'delegation-tasks.json')
+    const saved = readFileSync(file, 'utf8')
+    const send = vi.spyOn(host, 'send')
+    const gate = deferred<DelegationTemplate>()
+    choose.mockClear().mockReturnValueOnce(gate.promise)
+    const follow = service.send(parent.id, task.id, '按询问权限发起的跟进')
+    await vi.waitFor(() => expect(choose).toHaveBeenCalledTimes(1))
+    await host.update(parent.id, { permissionMode: 'full' })
+    gate.resolve(review)
+    await expect(follow).rejects.toThrow()
+    expect(send).not.toHaveBeenCalled()
+    expect(turns).toHaveLength(1)
+    expect(service.read(parent.id, task.id)).toEqual(previous)
+    expect(readFileSync(file, 'utf8')).toBe(saved)
+    expect(host.record(task.sessionId)).toMatchObject({ delegationPermission: 'inherit', permissionMode: 'full' })
+
+    const next = await service.send(parent.id, task.id, '按新权限重新跟进')
+    expect(next).toMatchObject({ id: task.id, sessionId: task.sessionId })
+    const second = await started(next, 1)
+    expect(second.context.record()).toMatchObject({ delegationPermission: 'inherit', permissionMode: 'full' })
+    finish(second)
   })
 
   it('拒绝子会话递归、跨父会话读写、计划模式、Dot、远端和已归档会话', async () => {
@@ -247,8 +348,10 @@ describe('独立子会话与任务归属', () => {
     child.provider = null
     await expect(service.send(parent.id, task.id, '换源')).rejects.toThrow()
     child.provider = { id: 'reviewer' }
-    child.permissionMode = 'full'
+    expect(child.delegationPermission).toBe('inherit')
+    child.permissionMode = 'edits'
     await expect(service.send(parent.id, task.id, '权限')).rejects.toThrow()
+    child.permissionMode = 'full'
     child.delegationParentId = 'different'
     expect(() => service.read(parent.id, task.id)).toThrow()
     expect(turns).toHaveLength(2)
@@ -271,8 +374,9 @@ describe('自动审核跟进', () => {
     const saved = readFileSync(file, 'utf8')
     const send = vi.spyOn(host, 'send')
     const gate = deferred<DelegationTemplate>()
-    choose.mockReturnValueOnce(gate.promise)
+    choose.mockClear().mockReturnValueOnce(gate.promise)
     const follow = service.send(parent.id, task.id, '不要覆盖')
+    await vi.waitFor(() => expect(choose).toHaveBeenCalledTimes(1))
     if (change === '父会话降权') await host.update(parent.id, { permissionMode: 'ask' })
     else await host.setEngineConfig('codex', { autoReviewTarget: null })
     gate.resolve(review)
@@ -280,11 +384,17 @@ describe('自动审核跟进', () => {
     expect(send).not.toHaveBeenCalled()
     expect(service.read(parent.id, task.id)).toEqual(previous)
     expect(readFileSync(file, 'utf8')).toBe(saved)
-    expect(host.record(task.sessionId)?.permissionMode).toBe('auto')
+    expect(host.record(task.sessionId)).toMatchObject({
+      delegationPermission: 'inherit',
+      permissionMode: change === '父会话降权' ? 'ask' : 'auto',
+    })
     await host.update(task.sessionId, { permissionMode: 'ask' })
+    expect(host.record(task.sessionId)).toMatchObject({ delegationPermission: 'custom', permissionMode: 'ask' })
     const next = await service.send(parent.id, task.id, '人工确认')
     expect(next.sessionId).toBe(task.sessionId)
-    finish(await started(next, 1))
+    const confirmed = await started(next, 1)
+    expect(confirmed.context.record()).toMatchObject({ delegationPermission: 'custom', permissionMode: 'ask' })
+    finish(confirmed)
   })
 })
 

@@ -31,6 +31,7 @@ import {
   ago,
   filterTasks,
   groupTasks,
+  isNestedSubtask,
   projectGroups,
   projectNameOf,
   sessionList,
@@ -215,6 +216,8 @@ export function Drawer(props: DrawerProps) {
         preview={s.record.lastReply}
         status={sessionStatus(s)}
         pinned={!!s.record.pinnedAt && s.state !== 'waiting'}
+        subtask={!!s.record.delegationParentId}
+        nestedSubtask={isNestedSubtask(s)}
         active={s.record.id === openSession}
         onClick={() => onSession(s.record.id)}
       />

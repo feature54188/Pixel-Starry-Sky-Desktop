@@ -32,6 +32,7 @@ class PhoneSources {
     : canPickSource = j['canPickSource'] == true,
       composer = j['composer'] == true,
       desktopPermissions = j['desktopPermissions'] == true,
+      supportsDelegationFollow = j['supportsDelegationFollow'] == true,
       _modelEfforts = obj(j['modelEfforts']),
       platform = j['platform'] is List
           ? [for (final g in objList(j['platform'])) SourceLine(g)]
@@ -44,6 +45,7 @@ class PhoneSources {
   final bool canPickSource;
   final bool composer;
   final bool desktopPermissions;
+  final bool supportsDelegationFollow;
   final String? platformError;
   final List<SourceProvider> providers;
   final Json _modelEfforts;

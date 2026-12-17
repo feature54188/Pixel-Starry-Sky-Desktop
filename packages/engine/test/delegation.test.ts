@@ -75,66 +75,88 @@ afterEach(async () => {
 })
 
 describe('独立委派会话', () => {
-  it('只有 auto 父会话、显式共用目标和支持审核的引擎才能创建 auto 子会话，省略权限仍然询问', async () => {
+  it('新建委派子会话默认继承权限，auto 无显式目标可用且 OMP 降为 ask', async () => {
     const projectId = host.addProject(root).id
     const parent = host.createSession({ projectId, engine: 'codex', permissionMode: 'auto' })
-    const options = { ...target(parent), permissionMode: 'auto' as const }
-    await host.setEngineConfig('codex', { autoReviewModel: 'legacy' })
-    expect(() => host.createSession(options)).toThrow('询问模式')
+    const child = host.createSession({ ...target(parent), engine: 'codex' })
+    expect(child).toMatchObject({ permissionMode: 'auto', delegationPermission: 'inherit' })
+    await host.send(child.id, '使用默认审核')
+    await vi.waitFor(() => expect(runtime.sessions).toHaveLength(1))
+    expect(runtime.sessions[0].record().permissionMode).toBe('auto')
+
     await host.setEngineConfig('codex', { autoReviewTarget })
+    const options = { ...target(parent), permissionMode: 'auto' as const }
     for (const engine of ['codex', 'claude', 'pixel', 'antigravity'] as const)
-      expect(host.createSession({ ...options, engine }).permissionMode).toBe('auto')
-    expect(() => host.createSession({ ...options, engine: 'omp' })).toThrow('询问模式')
-    const omp = host.createSession({ projectId, engine: 'omp' })
-    expect(() => host.createSession(target(omp))).toThrow('父会话')
-    const child = host.createSession(target(parent))
-    expect(child.permissionMode).toBe('ask')
-    await expect(host.update(child.id, { permissionMode: 'auto' })).rejects.toThrow('提升权限')
-    await expect(host.update(child.id, { permissionMode: 'plan', planReturn: 'auto' })).rejects.toThrow('提升权限')
+      expect(host.createSession({ ...options, engine })).toMatchObject({
+        permissionMode: 'auto',
+        delegationPermission: 'inherit',
+      })
+    const omp = host.createSession({ ...target(parent), engine: 'omp' })
+    expect(omp).toMatchObject({ permissionMode: 'ask', delegationPermission: 'inherit' })
+    await expect(host.update(omp.id, { permissionMode: 'auto' })).rejects.toThrow('子会话引擎不支持自动审核')
+    await expect(host.update(omp.id, { permissionMode: 'plan', planReturn: 'auto' })).rejects.toThrow(
+      '子会话引擎不支持自动审核',
+    )
+    expect(() => host.createSession({ ...target(parent), permissionMode: 'full' })).toThrow(
+      '子会话不能自行指定高于或不同于父会话的权限',
+    )
+    const nonDelegatingParent = host.createSession({ projectId, engine: 'omp' })
+    expect(() => host.createSession(target(nonDelegatingParent))).toThrow('父会话')
     for (const permissionMode of ['full', 'ask', 'edits'] as const) {
       await host.update(parent.id, { permissionMode })
-      expect(() => host.createSession(options)).toThrow('询问模式')
+      expect(() => host.createSession(options)).toThrow('子会话不能自行指定高于或不同于父会话的权限')
     }
   })
 
-  it('校验入队及跟进，即使父会话仍按旧权限运行，也按已经降权的设置拦住子会话', async () => {
+  it('校验入队及跟进，父执行与保存权限冲突时子会话降为 ask，plan 仍禁止派发', async () => {
     const projectId = host.addProject(root).id
     const parent = host.createSession({ projectId, engine: 'codex', permissionMode: 'auto' })
     await host.setEngineConfig('codex', { autoReviewTarget })
-    const child = host.createSession({ ...target(parent), permissionMode: 'auto' })
+    const child = host.createSession(target(parent))
+    expect(child).toMatchObject({ permissionMode: 'auto', delegationPermission: 'inherit' })
     await host.send(parent.id, '派发')
     await vi.waitFor(() => expect(runtime.sessions).toHaveLength(1))
     await host.update(parent.id, { permissionMode: 'plan' })
     expect(host.loaded(parent.id)?.record.permissionMode).toBe('plan')
     expect(host.record(parent.id)?.permissionMode).toBe('auto')
+    expect(host.record(child.id)).toMatchObject({ permissionMode: 'ask', delegationPermission: 'inherit' })
     expect(() => host.createSession(target(parent))).toThrow('父会话')
+    await expect(host.send(child.id, '父会话处于 plan')).rejects.toThrow('父会话')
+
     await host.update(parent.id, { permissionMode: 'ask' })
     expect(host.loaded(parent.id)?.record.permissionMode).toBe('ask')
     expect(host.record(parent.id)?.permissionMode).toBe('auto')
-    expect(host.createSession({ ...target(parent), permissionMode: 'ask' }).permissionMode).toBe('ask')
-    await expect(host.send(child.id, '跟进')).rejects.toThrow('提升权限')
-    expect(() => host.createSession({ ...target(parent), permissionMode: 'auto' })).toThrow('询问模式')
-    await host.update(parent.id, { permissionMode: 'auto' })
-    await host.setEngineConfig('codex', { autoReviewTarget: null })
-    await expect(host.send(child.id, '目标已清除')).rejects.toThrow('提升权限')
-    expect(host.open(child.id).queue).toHaveLength(0)
-    await host.update(child.id, { permissionMode: 'ask' })
-    await host.setEngineConfig('codex', { autoReviewTarget })
-    await expect(host.update(child.id, { permissionMode: 'auto' })).rejects.toThrow('提升权限')
-    await host.send(child.id, '人工确认')
+    expect(host.record(child.id)).toMatchObject({ permissionMode: 'ask', delegationPermission: 'inherit' })
+    const askChild = host.createSession(target(parent))
+    expect(askChild).toMatchObject({
+      permissionMode: 'ask',
+      delegationPermission: 'inherit',
+    })
+    await host.send(askChild.id, '以 ask 跟进')
     await vi.waitFor(() => expect(runtime.sessions).toHaveLength(2))
     expect(runtime.sessions[1].record().permissionMode).toBe('ask')
+
+    await host.update(parent.id, { permissionMode: 'auto' })
+    expect(host.record(child.id)).toMatchObject({ permissionMode: 'auto', delegationPermission: 'inherit' })
+    expect(host.record(askChild.id)).toMatchObject({ permissionMode: 'auto', delegationPermission: 'inherit' })
+    await host.setEngineConfig('codex', { autoReviewTarget: null })
+    const defaultAutoChild = host.createSession(target(parent))
+    await host.send(defaultAutoChild.id, '使用默认审核')
+    await vi.waitFor(() => expect(runtime.sessions).toHaveLength(3))
+    expect(runtime.sessions[2].record().permissionMode).toBe('auto')
+    expect(host.open(defaultAutoChild.id).queue).toMatchObject([{ status: 'running' }])
   })
 
-  it('入队后异步准备期间父会话降权，不向引擎发送', async () => {
+  it('入队后异步准备期间父会话权限变化，不向引擎发送旧请求', async () => {
     const parent = host.createSession({ projectId: host.addProject(root).id, permissionMode: 'auto' })
     await host.setEngineConfig('codex', { autoReviewTarget })
-    const child = host.createSession({ ...target(parent), permissionMode: 'auto' })
+    const child = host.createSession({ ...target(parent), engine: 'codex' })
     runtime.validateInput.mockImplementationOnce(async () => {
       await host.update(parent.id, { permissionMode: 'full' })
     })
     await host.send(child.id, '执行')
     await vi.waitFor(() => expect(host.open(child.id).queue[0]?.status).toBe('failed'))
+    expect(host.record(child.id)).toMatchObject({ permissionMode: 'full', delegationPermission: 'inherit' })
     expect(runtime.sessions).toHaveLength(0)
   })
 
@@ -143,7 +165,7 @@ describe('独立委派会话', () => {
     await host.setEngineConfig('codex', { autoReviewTarget })
     const options = { ...target(parent), engine: 'codex' as const }
     const child = host.createSession({ ...options, permissionMode: 'auto' })
-    const manual = host.createSession(options)
+    const manual = host.createSession({ ...options, permissionMode: 'ask' })
     await host.send(child.id, '自动审核')
     await host.send(manual.id, '人工确认')
     await vi.waitFor(() => expect(runtime.sessions).toHaveLength(2))
@@ -151,6 +173,115 @@ describe('独立委派会话', () => {
     expect(runtime.interrupt).toHaveBeenCalledTimes(1)
     expect(host.open(child.id).queuePaused).toBe(true)
     expect(host.open(manual.id).queuePaused).not.toBe(true)
+  })
+
+  it('Claude 实时降权失败时只中断跟随子会话，保留同父自选 full 子会话', async () => {
+    const projectId = host.addProject(root).id
+    const parent = host.createSession({ projectId, engine: 'codex', permissionMode: 'full' })
+    const child = host.createSession({ ...target(parent), engine: 'claude' })
+    const custom = host.createSession({ ...target(parent), engine: 'claude' })
+    await host.update(custom.id, { permissionMode: 'full' })
+    expect(host.record(custom.id)).toMatchObject({ permissionMode: 'full', delegationPermission: 'custom' })
+
+    await host.send(child.id, '跟随运行')
+    await vi.waitFor(() => expect(runtime.sessions).toHaveLength(1))
+    await host.send(custom.id, '独立运行')
+    await vi.waitFor(() => expect(runtime.sessions).toHaveLength(2))
+    expect(runtime.sessions[0].record().permissionMode).toBe('full')
+    expect(runtime.sessions[1].record().permissionMode).toBe('full')
+
+    runtime.update.mockClear()
+    runtime.update.mockRejectedValueOnce(new Error('实时降权失败'))
+    await host.update(parent.id, { permissionMode: 'ask' })
+
+    await vi.waitFor(() => expect(runtime.interrupt).toHaveBeenCalledTimes(1))
+    expect(runtime.update.mock.calls).toEqual([[{ permissionMode: 'ask' }, true]])
+    expect(host.record(child.id)).toMatchObject({ permissionMode: 'ask', delegationPermission: 'inherit' })
+    expect(runtime.sessions[0].record().permissionMode).toBe('ask')
+    expect(host.open(child.id).queuePaused).toBe(true)
+    expect(host.record(custom.id)).toMatchObject({ permissionMode: 'full', delegationPermission: 'custom' })
+    expect(runtime.sessions[1].record().permissionMode).toBe('full')
+    expect(host.open(custom.id).queuePaused).not.toBe(true)
+  })
+
+  it('运行中的 Codex 子会话跟随和手动提权都只保存到下一轮', async () => {
+    const projectId = host.addProject(root).id
+    const parent = host.createSession({ projectId, engine: 'codex', permissionMode: 'ask' })
+    const child = host.createSession({ ...target(parent), engine: 'codex' })
+
+    await host.send(child.id, '正在运行')
+    await vi.waitFor(() => expect(runtime.sessions).toHaveLength(1))
+    runtime.update.mockClear()
+
+    await host.update(parent.id, { permissionMode: 'edits' })
+    expect(host.loaded(child.id)?.record).toMatchObject({
+      permissionMode: 'edits',
+      delegationPermission: 'inherit',
+    })
+    expect(host.record(child.id)?.permissionMode).toBe('ask')
+    expect(runtime.sessions[0].record().permissionMode).toBe('ask')
+
+    runtime.sessions[0].setPermissionMode('ask')
+    expect(host.loaded(child.id)?.record.permissionMode).toBe('edits')
+    expect(runtime.sessions[0].record().permissionMode).toBe('ask')
+    runtime.sessions[0].setPermissionMode('edits')
+    expect(host.loaded(child.id)?.record.permissionMode).toBe('edits')
+    expect(runtime.sessions[0].record().permissionMode).toBe('ask')
+    await vi.waitFor(() => expect(runtime.update).toHaveBeenCalledTimes(1))
+    runtime.update.mockClear()
+
+    await host.update(child.id, { permissionMode: 'full' })
+    expect(host.loaded(child.id)?.record).toMatchObject({
+      permissionMode: 'full',
+      delegationPermission: 'custom',
+    })
+    expect(host.record(child.id)?.permissionMode).toBe('ask')
+    expect(runtime.sessions[0].record().permissionMode).toBe('ask')
+    expect(runtime.update).not.toHaveBeenCalled()
+    expect(runtime.interrupt).not.toHaveBeenCalled()
+    expect(host.open(child.id).queuePaused).not.toBe(true)
+
+    runtime.sessions[0].setPermissionMode('ask')
+    expect(host.loaded(child.id)?.record.permissionMode).toBe('full')
+    expect(runtime.sessions[0].record().permissionMode).toBe('ask')
+    runtime.sessions[0].setPermissionMode('full')
+    expect(host.loaded(child.id)?.record.permissionMode).toBe('full')
+    expect(runtime.sessions[0].record().permissionMode).toBe('ask')
+    await vi.waitFor(() => expect(runtime.update).toHaveBeenCalledTimes(1))
+    runtime.update.mockClear()
+
+    const turnId = host.open(child.id).turnId!
+    runtime.sessions[0].emit({
+      type: 'turn_completed',
+      turnId,
+      outcome: 'completed',
+      error: null,
+    })
+    await host.send(child.id, '下一轮运行')
+    await vi.waitFor(() => expect(runtime.sessions).toHaveLength(2))
+    expect(host.open(child.id).turnId).not.toBe(turnId)
+    expect(host.record(child.id)?.permissionMode).toBe('full')
+    expect(runtime.sessions[1].record().permissionMode).toBe('full')
+    expect(host.loaded(child.id)?.record.delegationPermission).toBe('custom')
+  })
+
+  it('父会话降权时中断活动的 full Codex 子会话，但不影响独立会话', async () => {
+    const projectId = host.addProject(root).id
+    const parent = host.createSession({ projectId, engine: 'codex', permissionMode: 'full' })
+    const child = host.createSession({ ...target(parent), engine: 'codex' })
+    const independent = host.createSession({ projectId, engine: 'codex', permissionMode: 'full' })
+
+    await host.send(child.id, '正在运行')
+    await host.send(independent.id, '独立运行')
+    await vi.waitFor(() => expect(runtime.sessions).toHaveLength(2))
+
+    await host.update(parent.id, { permissionMode: 'ask' })
+    expect(runtime.interrupt).toHaveBeenCalledTimes(1)
+    expect(host.record(child.id)).toMatchObject({ permissionMode: 'ask', delegationPermission: 'inherit' })
+    expect(runtime.sessions[0].record().permissionMode).toBe('ask')
+    expect(host.open(child.id).queuePaused).toBe(true)
+    expect(host.record(independent.id)?.permissionMode).toBe('full')
+    expect(host.open(independent.id).queuePaused).not.toBe(true)
   })
 
   it.each([
@@ -163,7 +294,7 @@ describe('独立委派会话', () => {
     await host.setEngineConfig('codex', { autoReviewTarget })
     const options = { ...target(parent), engine: 'codex' as const }
     const native = host.createSession({ ...options, permissionMode: 'auto' })
-    const manual = host.createSession(options)
+    const manual = host.createSession({ ...options, permissionMode: 'ask' })
     const external = host.createSession({ ...options, provider, permissionMode: 'auto' })
     const idle = host.createSession({ ...options, permissionMode: 'auto' })
     for (const record of [parent, native, manual, external]) await host.send(record.id, '执行')
@@ -188,7 +319,7 @@ describe('独立委派会话', () => {
     }
   })
 
-  it.each(['parent', 'target', 'changed'])('审核中撤销或变更授权 %s，迟到的允许交回人工', async change => {
+  it.each(['parent', 'target', 'changed'])('审核中撤销或变更授权 %s，丢弃迟到的允许', async change => {
     const parent = host.createSession({ projectId: host.addProject(root).id, permissionMode: 'auto' })
     await host.setEngineConfig('codex', { autoReviewTarget })
     const child = host.createSession({ ...target(parent), permissionMode: 'auto' })
@@ -214,9 +345,12 @@ describe('独立委派会话', () => {
     finish('allow')
     await vi.waitFor(() => expect(host.open(child.id).pending).toContainEqual(request))
     expect(answer).not.toHaveBeenCalled()
-    if (change !== 'changed') {
+    if (change === 'parent') {
+      expect(host.record(child.id)).toMatchObject({ permissionMode: 'ask', delegationPermission: 'inherit' })
       await expect(context.reviewApproval!(request)).resolves.toBeNull()
       expect(runtime.reviewApproval).toHaveBeenCalledTimes(2)
+    } else {
+      expect(host.record(child.id)).toMatchObject({ permissionMode: 'auto', delegationPermission: 'inherit' })
     }
   })
 
@@ -239,7 +373,33 @@ describe('独立委派会话', () => {
     expect(context.record().permissionMode).toBe('ask')
   })
 
-  it('重载后仍是独立子会话，不能再委派，不继承完全放行或改写默认值', async () => {
+  it('主会话权限变化只同步跟随子项，自选可恢复跟随且不会载入历史', async () => {
+    const projectId = host.addProject(root).id
+    const parent = host.createSession({ projectId, permissionMode: 'ask' })
+    const custom = host.createSession(target(parent))
+    const sibling = host.createSession({ ...target(parent), engine: 'codex' })
+    expect(custom).toMatchObject({ permissionMode: 'ask', delegationPermission: 'inherit' })
+    expect(sibling).toMatchObject({ permissionMode: 'ask', delegationPermission: 'inherit' })
+    expect(host.loaded(sibling.id) ?? null).toBeNull()
+
+    await host.update(custom.id, { permissionMode: 'ask' })
+    expect(host.record(custom.id)).toMatchObject({ permissionMode: 'ask', delegationPermission: 'custom' })
+    await host.update(parent.id, { permissionMode: 'full' })
+    expect(host.record(custom.id)).toMatchObject({ permissionMode: 'ask', delegationPermission: 'custom' })
+    expect(host.record(sibling.id)).toMatchObject({ permissionMode: 'full', delegationPermission: 'inherit' })
+    expect(host.loaded(sibling.id) ?? null).toBeNull()
+
+    await host.update(parent.id, { permissionMode: 'edits' })
+    expect(host.record(custom.id)).toMatchObject({ permissionMode: 'ask', delegationPermission: 'custom' })
+    expect(host.record(sibling.id)).toMatchObject({ permissionMode: 'edits', delegationPermission: 'inherit' })
+    await host.update(custom.id, { delegationPermission: 'inherit' })
+    expect(host.record(custom.id)).toMatchObject({ permissionMode: 'edits', delegationPermission: 'inherit' })
+    await expect(host.update(custom.id, { permissionMode: 'full', delegationPermission: 'inherit' })).rejects.toThrow()
+    expect(host.record(custom.id)).toMatchObject({ permissionMode: 'edits', delegationPermission: 'inherit' })
+    expect(host.loaded(sibling.id) ?? null).toBeNull()
+  })
+
+  it('重载后仍是独立子会话，可继承 full 或单独保存 ask，不能再委派或被引擎提权', async () => {
     const projectId = host.addProject(root).id
     const parent = host.createSession({ projectId, engine: 'codex', permissionMode: 'full' })
     await host.setEngineConfig('claude', {
@@ -248,25 +408,50 @@ describe('独立委派会话', () => {
     })
     const defaults = host.defaults()
     const original = host.engineDefaults('claude')
+    const sameEngineChild = host.createSession({ ...target(parent), engine: 'codex' })
+    expect(sameEngineChild).toMatchObject({ permissionMode: 'full', delegationPermission: 'inherit' })
     const child = host.createSession({ ...target(parent), effort: 'high', provider }, parent.cwd)
     expect(child.id).not.toBe(parent.id)
-    expect(child).toMatchObject({ ...target(parent), permissionMode: 'ask', provider, engineSessionId: null })
+    expect(child).toMatchObject({
+      ...target(parent),
+      permissionMode: 'full',
+      delegationPermission: 'inherit',
+      provider,
+      engineSessionId: null,
+    })
     expect(host.open(child.id).items).toEqual([])
+    await host.update(child.id, { permissionMode: 'ask' })
+    expect(host.record(child.id)).toMatchObject({ permissionMode: 'ask', delegationPermission: 'custom' })
+    expect(host.record(sameEngineChild.id)).toMatchObject({
+      permissionMode: 'full',
+      delegationPermission: 'inherit',
+    })
     await host.update(child.id, { title: '子任务', effort: 'max', model: 'chosen' })
     expect(host.defaults()).toEqual(defaults)
     expect(host.engineDefaults('claude')).toEqual(original)
     await host.shutdown()
     const { sessions, update } = openHost()
-    expect(host.record(child.id)).toMatchObject({ ...target(parent), provider, title: '子任务' })
+    expect(host.record(child.id)).toMatchObject({
+      ...target(parent),
+      provider,
+      title: '子任务',
+      permissionMode: 'ask',
+      delegationPermission: 'custom',
+    })
     expect(host.record(parent.id)).not.toHaveProperty('delegationParentId')
     expect(() => host.createSession(target(child))).toThrow('不能再创建')
     await host.send(child.id, '执行')
     await vi.waitFor(() => expect(sessions).toHaveLength(1))
-    expect(sessions[0].record()).toMatchObject({ ...target(parent), provider, permissionMode: 'ask' })
+    expect(sessions[0].record()).toMatchObject({
+      ...target(parent),
+      provider,
+      permissionMode: 'ask',
+      delegationPermission: 'custom',
+    })
     expect(() => host.answer(child.id, 'request', { type: 'allow_all' })).toThrow('不能提升权限')
     sessions[0].setPermissionMode('full')
     await vi.waitFor(() => expect(update).toHaveBeenCalledWith({ permissionMode: 'ask' }))
-    expect(host.record(child.id)?.permissionMode).toBe('ask')
+    expect(host.record(child.id)).toMatchObject({ permissionMode: 'ask', delegationPermission: 'custom' })
     expect(host.engineDefaults('claude')).toEqual(original)
     const normal = host.createSession({ projectId, engine: 'claude', effort: 'high' })
     expect(normal).toMatchObject({ model: 'original', permissionMode: 'full' })
@@ -286,7 +471,9 @@ describe('独立委派会话', () => {
       expect(() => host.createSession({ ...options, model })).toThrow('模型')
     expect(() => host.createSession({ ...options, engine: undefined })).toThrow('引擎')
     expect(() => host.createSession({ ...options, engine: 'dot' })).toThrow('引擎')
-    expect(() => host.createSession({ ...options, permissionMode: 'full' })).toThrow('询问模式')
+    expect(() => host.createSession({ ...options, permissionMode: 'full' })).toThrow(
+      '子会话不能自行指定高于或不同于父会话的权限',
+    )
     expect(() => host.createSession({ ...options, provider, platform })).toThrow('额度来源')
     expect(() => host.createSession({ ...options, provider: { id: '' } })).toThrow('接口')
     expect(() => host.createSession({ ...options, platform: { ...platform, account: '' } })).toThrow('平台线路')
@@ -366,8 +553,25 @@ describe('独立委派会话', () => {
         }),
       ).rejects.toThrow('不能更换')
     }
-    await expect(host.update(child.id, { permissionMode: 'auto' })).rejects.toThrow('提升权限')
-    await expect(host.update(child.id, { permissionMode: 'plan', planReturn: 'full' })).rejects.toThrow('提升权限')
+    const userManaged = host.createSession(target(parent))
+    await host.update(userManaged.id, { permissionMode: 'auto' })
+    expect(host.record(userManaged.id)).toMatchObject({ permissionMode: 'auto', delegationPermission: 'custom' })
+    await host.update(userManaged.id, { permissionMode: 'plan', planReturn: 'full' })
+    expect(host.record(userManaged.id)).toMatchObject({
+      permissionMode: 'plan',
+      planReturn: 'full',
+      delegationPermission: 'custom',
+    })
+    await expect(
+      host.update(userManaged.id, { delegationPermission: 'inherit', permissionMode: 'ask' }),
+    ).rejects.toThrow()
+    await expect(host.update(userManaged.id, { delegationPermission: 'inherit', planReturn: 'ask' })).rejects.toThrow()
+    await host.update(userManaged.id, { delegationPermission: 'inherit' })
+    expect(host.record(userManaged.id)).toMatchObject({
+      permissionMode: 'plan',
+      planReturn: host.record(parent.id)?.permissionMode,
+      delegationPermission: 'inherit',
+    })
     const custom = host.createSession({ ...target(parent), provider })
     await expect(host.update(custom.id, { provider: { id: 'other' } })).rejects.toThrow('不能更换')
     expect(host.open(child.id).queue).toHaveLength(0)

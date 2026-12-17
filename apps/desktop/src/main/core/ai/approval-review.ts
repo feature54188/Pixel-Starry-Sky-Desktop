@@ -59,7 +59,7 @@ export async function reviewToolApproval(
   } catch {
     return { manualReason: '无法读取自动审核目标，请手动确认。' }
   }
-  if ((!target && session.delegationParentId) || (target && !review))
+  if ((!target && session.delegationParentId && session.delegationPermission == null) || (target && !review))
     return { manualReason: '自动审核目标不可用，请手动确认。' }
   if (!target && (strategy === 'native' || (!configured && session.engine !== 'claude'))) return null
   // Claude 的展示卡片会重复正文（newText 和 diff），也会省略部分参数。审核传回 CLI 的完整工具输入。

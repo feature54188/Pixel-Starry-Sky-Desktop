@@ -146,6 +146,15 @@ export function mobileChangeNotice(
     patch[key] !== undefined && (!before || patch[key] !== before[key])
   if (changed('permissionMode'))
     parts.push(`模式改成了「${MODE_LABEL[patch.permissionMode!] ?? patch.permissionMode}」`)
+  if (before?.delegationParentId) {
+    if (patch.delegationPermission === 'inherit' && before.delegationPermission !== 'inherit')
+      parts.push('子会话权限改成了「跟随主会话」')
+    if (
+      before.delegationPermission === 'inherit' &&
+      (patch.permissionMode !== undefined || patch.planReturn !== undefined)
+    )
+      parts.push('子会话权限改成了「独立设置」，不再跟随主会话')
+  }
   if (changed('model')) parts.push(`模型改成了「${patch.model ?? '引擎默认'}」`)
   if (changed('effort')) parts.push(`强度改成了「${patch.effort ?? '引擎默认'}」`)
   if (changed('thinkingSummaries')) parts.push(`思考摘要改成了「${patch.thinkingSummaries ? '开' : '关'}」`)
@@ -343,8 +352,8 @@ export const ENGINE_OPS = {
       patch = (raw ?? {}) as SessionPatch,
       before = c.host.record(sessionId)
     if (c.beforeUpdate && before) await c.beforeUpdate({ ...before, ...patch })
-    const record = await c.host.update(sessionId, patch)
     const text = via === 'mobile' ? mobileChangeNotice(before, patch, typeof source === 'string' ? source : null) : null
+    const record = await c.host.update(sessionId, patch)
     if (text) c.host.addNotice(sessionId, 'warn', text)
     return record
   },

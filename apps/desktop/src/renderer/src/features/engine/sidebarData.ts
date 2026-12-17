@@ -64,24 +64,33 @@ export function sidebarData(
     archivedAt: s.record.archivedAt ?? null,
     bottomedAt: s.record.bottomedAt ?? null,
     pinnedAt: s.record.pinnedAt ?? null,
-    ...(s.record.branch ? { branch: { depth: 0, tag: branchTag(s.record.branch) } } : {}),
+    ...(s.record.delegationParentId
+      ? { branch: { depth: 0, tag: 'delegation' as const } }
+      : s.record.branch
+        ? { branch: { depth: 0, tag: branchTag(s.record.branch) } }
+        : {}),
   })
-  const parents = new Map(
-    sessions.flatMap(s =>
-      s.record.branch && s.record.forkedFrom ? [[s.record.id, s.record.forkedFrom.sessionId]] : [],
-    ),
-  )
   const active = sessions.filter(s => !s.record.archivedAt),
     names: Record<string, string> = Object.fromEntries(projects.map(p => [p.id, p.name]))
   const nameOf = (projectId: string): string | undefined => orChat(names[projectId], projectId)
-  const chats = active
-    .filter(s => isChatProject(s.record.projectId) && !s.record.pinnedAt)
-    .map(row)
-    .sort(bottomOrder)
-  const chatsArchived = sessions
-    .filter(s => isChatProject(s.record.projectId) && s.record.archivedAt)
-    .map(row)
-    .sort(bottomOrder)
+  // 先按原有规则分组和排序，再在各自的可见列表里挂到上级下面
+  const grouped = (list: SessionSummary[], order: 'regular' | 'pinned' = 'regular'): PinnedSession[] => {
+    const records = new Map(list.map(({ record }) => [record.id, record]))
+    const rows = list.map(s => {
+      const item = row(s)
+      const { projectId } = s.record
+      return order === 'pinned' ? { ...item, project: nameOf(projectId), projectId } : item
+    })
+    return nestBranches(rows.sort(order === 'pinned' ? pinnedOrder : bottomOrder), id => {
+      const record = records.get(id)
+      if (!record) return null
+      const parent = record.delegationParentId || (record.branch && record.forkedFrom?.sessionId)
+      // 置顶分组可能同时包含多个项目
+      return parent && records.get(parent)?.projectId === record.projectId ? parent : null
+    })
+  }
+  const chats = grouped(active.filter(s => isChatProject(s.record.projectId) && !s.record.pinnedAt))
+  const chatsArchived = grouped(sessions.filter(s => isChatProject(s.record.projectId) && s.record.archivedAt))
   const result = projects.map(p => {
     const list = sessions.filter(s => s.record.projectId === p.id)
     return {
@@ -92,17 +101,8 @@ export function sidebarData(
       expanded: true,
       running: list.some(s => !s.record.archivedAt && busy(s)),
       // 置顶的会话只显示在「置顶」分组
-      sessions: nestBranches(
-        list
-          .filter(s => !s.record.archivedAt && !s.record.pinnedAt)
-          .map(row)
-          .sort(bottomOrder),
-        id => parents.get(id) ?? null,
-      ),
-      archived: list
-        .filter(s => s.record.archivedAt)
-        .map(row)
-        .sort(bottomOrder),
+      sessions: grouped(list.filter(s => !s.record.archivedAt && !s.record.pinnedAt)),
+      archived: grouped(list.filter(s => s.record.archivedAt)),
     }
   })
   const recent = active
@@ -114,10 +114,10 @@ export function sidebarData(
       time: time(s.record.updatedAt),
     }))
     .sort(bottomOrder)
-  const pinned = active
-    .filter(s => s.record.pinnedAt)
-    .map(s => ({ ...row(s), project: nameOf(s.record.projectId), projectId: s.record.projectId }))
-    .sort(pinnedOrder)
+  const pinned = grouped(
+    active.filter(s => s.record.pinnedAt),
+    'pinned',
+  )
   return {
     projects: result,
     chats,
@@ -132,10 +132,10 @@ function branchTag(b: NonNullable<SessionSummary['record']['branch']>): 'copy' |
 }
 
 /**
- * 开分支开出的会话挂在上级下面（docs/ui/branch-merge.md §4）：上级在同一个列表里时紧跟在它后面、按层缩进，
- * 子会话之间保持原来的先后；上级不在列表里（归档、置顶）的照常单独显示
+ * 分支（docs/ui/branch-merge.md §4）和调度子会话挂在上级下面：上级在同一个列表里时紧跟在它后面、按层缩进，
+ * 子会话之间保持原来的先后；上级不在列表里的照常单独显示
  */
-export function nestBranches<T extends { id: string; branch?: { depth: number; tag: 'copy' | 'shared' | 'merged' } }>(
+export function nestBranches<T extends Pick<Session, 'id' | 'branch'>>(
   rows: T[],
   parentOf: (id: string) => string | null,
 ): T[] {

@@ -591,6 +591,17 @@ class _SessionModeSheetState extends State<SessionModeSheet> {
         final model = str(record['model']);
         final effort = str(record['effort']);
         final permission = str(record['permissionMode']);
+        final delegationParentId = str(record['delegationParentId']);
+        final followingParent =
+            delegationParentId != null &&
+            record['delegationPermission'] == 'inherit';
+        final canRestoreDelegation =
+            delegationParentId != null &&
+            !followingParent &&
+            widget.actions.canAct &&
+            !_busy &&
+            sources?.desktopPermissions == true &&
+            sources?.supportsDelegationFollow == true;
         // 计划中：档位那组显示、改的是批准后回到哪一档
         final planning = inPlan(record);
         final level = planning ? planReturnOf(record) : permission;
@@ -730,14 +741,42 @@ class _SessionModeSheetState extends State<SessionModeSheet> {
                 },
               ),
             ModeGroup(
-              title: L('权限', 'Permissions'),
-              options: permissionOptions(
-                engine,
-                level,
-                desktopPermissions: sources?.desktopPermissions == true,
-              ),
+              title: delegationParentId == null
+                  ? L('权限', 'Permissions')
+                  : followingParent
+                  ? L('权限 · 跟随主会话', 'Permissions · Following parent')
+                  : L('权限 · 独立设置', 'Permissions · Independent'),
+              options: [
+                ...permissionOptions(
+                  engine,
+                  level,
+                  desktopPermissions: sources?.desktopPermissions == true,
+                ),
+                if (canRestoreDelegation)
+                  ModeOption(
+                    '__follow_delegation__',
+                    L('恢复跟随主会话', 'Follow parent permissions'),
+                    hint: L(
+                      '跟随主会话当前和以后的权限',
+                      'Follow the parent session’s current and future permissions',
+                    ),
+                  ),
+              ],
               value: level ?? '',
               onPick: (v) async {
+                if (v == '__follow_delegation__') {
+                  if (!canRestoreDelegation) return;
+                  final confirmed = await confirm(
+                    context,
+                    L(
+                      '子会话将跟随主会话当前和以后的权限，可能完全放行。确认恢复跟随？',
+                      'This sub-session will follow the parent session’s current and future permissions and may allow full access. Restore following?',
+                    ),
+                  );
+                  if (!mounted || !confirmed) return;
+                  await _apply({'delegationPermission': 'inherit'});
+                  return;
+                }
                 if (widens(level, v) &&
                     !await confirm(context, permissionConfirm(v))) {
                   return;

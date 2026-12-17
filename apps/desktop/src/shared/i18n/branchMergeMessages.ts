@@ -271,4 +271,5 @@ export const branchMergeMessages = {
   'branch.tag.copy': { zh: '分支', en: 'Branch' },
   'branch.tag.shared': { zh: '同目录', en: 'Shared' },
   'branch.tag.merged': { zh: '已合并', en: 'Merged' },
+  'branch.tag.delegation': { zh: '子任务', en: 'Subtask' },
 } as const

@@ -44,6 +44,8 @@ const RECORD_KEYS = [
   'model',
   'effort',
   'permissionMode',
+  'delegationParentId',
+  'delegationPermission',
   'ultracode',
   'fast',
   'thinkingSummaries',

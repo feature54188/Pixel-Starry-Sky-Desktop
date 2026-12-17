@@ -7,6 +7,7 @@ import {
   Brain,
   Check,
   ChevronDown,
+  Link2,
   ListChecks,
   Rocket,
   RotateCcw,
@@ -262,13 +263,14 @@ export function EffortMenu({
 }
 
 /**
- * 权限按钮和菜单：菜单只列权限档位，下面另起一个「先出计划」开关（docs/ui/plan-mode-split.md）。
+ * 权限按钮和菜单：委派子会话可在档位上方恢复跟随，下面另起一个「先出计划」开关（docs/ui/plan-mode-split.md）。
  * mode 是权限档位（计划中是批准后回到的那档），planning 是开关
  */
 export function PermissionMenu({
   mode,
   modes,
   onSelect,
+  delegation,
   planning = false,
   onPlanning,
   engine,
@@ -278,6 +280,7 @@ export function PermissionMenu({
   mode: Exclude<PermissionMode, 'plan'>
   modes: PermissionMode[]
   onSelect: (m: Exclude<PermissionMode, 'plan'>) => void
+  delegation?: ComposerController['delegation']
   planning?: boolean
   /** 没有时不显示开关（引擎没有计划模式） */
   onPlanning?: (on: boolean) => unknown
@@ -289,12 +292,18 @@ export function PermissionMenu({
 }) {
   useI18n()
   const [open, setOpen] = useState(false)
-  // 从别的模式切进完全放行：每次都先在菜单里就地确认
-  const [confirming, setConfirming] = useState(false)
+  // 手动切进完全放行与恢复跟随共用就地确认的位置状态，同一时间只展开一个确认
+  const [confirming, setConfirming] = useState<'full' | 'inherit' | null>(null)
   const Icon = PERMISSION_ICON[mode]
+  const FollowIcon = delegation?.following ? Link2 : RotateCcw
+  const permissionTitle = tr('session.ComposerMenus.permissions', { p0: PERMISSION_INFO[mode].label })
+  const delegationStatus = delegation
+    ? tr(delegation.following ? 'session.ComposerMenus.followingParent' : 'session.ComposerMenus.independent')
+    : undefined
+  const buttonTitle = delegationStatus ? `${permissionTitle} · ${delegationStatus}` : permissionTitle
   const close = (): void => {
     setOpen(false)
-    setConfirming(false)
+    setConfirming(null)
   }
   const later = saferMode(defaultMode, modes)
   const PlanIcon = PERMISSION_ICON.plan
@@ -303,8 +312,8 @@ export function PermissionMenu({
     <div className="relative flex items-center">
       <button
         type="button"
-        title={tr('session.ComposerMenus.permissions', { p0: PERMISSION_INFO[mode].label })}
-        aria-label={tr('session.ComposerMenus.permissions', { p0: PERMISSION_INFO[mode].label })}
+        title={buttonTitle}
+        aria-label={buttonTitle}
         aria-haspopup="menu"
         aria-expanded={open}
         onClick={() => (open ? close() : setOpen(true))}
@@ -332,12 +341,60 @@ export function PermissionMenu({
         </button>
       )}
       <Popover open={open} onClose={close} side="top" offset={8} className="w-80">
+        {delegation && (
+          <div className="mb-1 border-b border-line-subtle pb-1">
+            {confirming === 'inherit' && !delegation.following ? (
+              <FullAccessConfirm
+                title={tr('session.ComposerMenus.confirmFollow')}
+                items={[
+                  tr('session.ComposerMenus.followWarning'),
+                  tr('session.ComposerMenus.followFullRisk'),
+                  tr('session.ComposerMenus.manualLevelHint'),
+                ]}
+                cancelLabel={tr('fullAccess.confirm.cancel')}
+                confirmLabel={tr('session.ComposerMenus.followParent')}
+                onCancel={() => setConfirming(null)}
+                onConfirm={() => {
+                  delegation.follow()
+                  close()
+                }}
+                className="mx-0.5 mt-1 mb-0.5 rounded-lg border border-line bg-hover px-3 pt-2.5 pb-2"
+              />
+            ) : (
+              <MenuRow
+                disabled={delegation.following}
+                icon={<FollowIcon size={16} strokeWidth={1.5} className="text-fg-muted" />}
+                title={tr(
+                  delegation.following ? 'session.ComposerMenus.followingParent' : 'session.ComposerMenus.followParent',
+                )}
+                hint={
+                  <span className="block whitespace-normal">
+                    {delegation.following
+                      ? tr('session.ComposerMenus.manualLevelHint')
+                      : tr('session.ComposerMenus.independentHint')}
+                  </span>
+                }
+                onClick={() => {
+                  if (delegation.following) return
+                  const { parentMode } = delegation
+                  // 主会话不在当前列表或正在计划中时，不能据此排除完全放行
+                  if (parentMode === undefined || parentMode === 'plan' || parentMode === 'full') {
+                    setConfirming('inherit')
+                    return
+                  }
+                  delegation.follow()
+                  close()
+                }}
+              />
+            )}
+          </div>
+        )}
         <MenuTitle>{tr(planning && canPlan ? 'planMode.menuTitle' : 'session.Composer.permissionMode')}</MenuTitle>
         {/* 自动审核只有部分引擎有：没有时不占一行，其它不支持的才灰着 */}
         {(['ask', 'edits', ...(modes.includes('auto') ? (['auto'] as const) : []), 'full'] as const).map(m => {
           const MIcon = PERMISSION_ICON[m]
           const supported = modes.includes(m)
-          if (m === 'full' && confirming)
+          if (m === 'full' && confirming === 'full')
             return (
               <FullAccessConfirm
                 key={m}
@@ -354,7 +411,7 @@ export function PermissionMenu({
                 ]}
                 cancelLabel={tr('fullAccess.confirm.cancel')}
                 confirmLabel={tr('fullAccess.confirm.ok')}
-                onCancel={() => setConfirming(false)}
+                onCancel={() => setConfirming(null)}
                 onConfirm={() => {
                   onSelect('full')
                   close()
@@ -378,7 +435,7 @@ export function PermissionMenu({
               }
               onClick={() => {
                 if (needsFullConfirm(mode, m)) {
-                  setConfirming(true)
+                  setConfirming('full')
                   return
                 }
                 onSelect(m)

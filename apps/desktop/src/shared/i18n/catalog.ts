@@ -573,6 +573,38 @@ export const catalog = {
     zh: '权限模式',
     en: 'Permission mode',
   },
+  'session.ComposerMenus.followParent': {
+    zh: '跟随主会话',
+    en: 'Follow parent session',
+  },
+  'session.ComposerMenus.followingParent': {
+    zh: '正在跟随主会话',
+    en: 'Following parent session',
+  },
+  'session.ComposerMenus.independent': {
+    zh: '独立设置',
+    en: 'Independent permissions',
+  },
+  'session.ComposerMenus.manualLevelHint': {
+    zh: '手动选择下方档位后，子会话将独立保留该权限。',
+    en: 'Choose a level below to keep that permission independently.',
+  },
+  'session.ComposerMenus.independentHint': {
+    zh: '当前独立设置。恢复跟随后，权限可能随主会话变为完全放行。',
+    en: 'Currently independent. Following the parent may grant full access.',
+  },
+  'session.ComposerMenus.confirmFollow': {
+    zh: '恢复跟随主会话？',
+    en: 'Resume following the parent session?',
+  },
+  'session.ComposerMenus.followWarning': {
+    zh: '子会话将跟随主会话当前及以后的权限设置，包括完全放行。',
+    en: 'This session will follow the parent’s current and future permissions, including full access.',
+  },
+  'session.ComposerMenus.followFullRisk': {
+    zh: '完全放行时，子会话可以直接执行命令和修改文件，无需逐次确认。',
+    en: 'With full access, this session can run commands and edit files without asking each time.',
+  },
   'session.Composer.reasoningEffort': {
     zh: '推理强度',
     en: 'Reasoning effort',

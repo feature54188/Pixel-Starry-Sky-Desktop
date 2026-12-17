@@ -2,6 +2,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../data/tasks.dart';
+import '../i18n/i18n.dart';
 import '../protocol/codex_directives.dart';
 import '../protocol/constants.dart';
 import 'theme/tokens.dart';
@@ -85,7 +86,12 @@ class SessionRow extends StatelessWidget {
         onTap: onTap,
         onLongPress: onLongPress,
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+          padding: EdgeInsets.only(
+            left: session.nestedSubtask ? 24 : 10,
+            right: 10,
+            top: 8,
+            bottom: 8,
+          ),
           child: Row(
             children: [
               EngineAvatar(session.engine),
@@ -112,6 +118,29 @@ class SessionRow extends StatelessWidget {
                             ),
                           ),
                         ),
+                        if (session.delegationParentId != null) ...[
+                          Container(
+                            constraints: const BoxConstraints(maxWidth: 56),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 4,
+                              vertical: 2,
+                            ),
+                            decoration: BoxDecoration(
+                              color: c.bgSelected,
+                              borderRadius: BorderRadius.circular(5),
+                            ),
+                            child: Text(
+                              L('子任务', 'Subtask'),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 10,
+                                color: c.statusOnline,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                        ],
                         const SizedBox(width: 8),
                         Text(
                           ago(session.updatedAt),

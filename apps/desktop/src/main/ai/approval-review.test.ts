@@ -407,6 +407,41 @@ it('Codex 原生可审时不再外审，不兼容的授权交给指定引擎而�
   expect(platformFetch).not.toHaveBeenCalled()
 })
 
+it.each(['inherit', 'custom'] as const)('标记为 %s 的子会话使用常规审核目标', async delegationPermission => {
+  const target = { source: 'claude', model: 'gpt-5', groupId: null, providerId: null } as const
+  const { ctx, session, oneShot } = setup('claude', 'gpt-5', target)
+  session.delegationParentId = 'parent'
+  session.delegationPermission = delegationPermission
+  session.permissionMode = 'auto'
+  expect(await reviewEngineApproval(ctx, session, request, '执行')).toBe('allow')
+  expect(oneShot).toHaveBeenCalledExactlyOnceWith(
+    'claude',
+    expect.objectContaining({ model: 'gpt-5' }),
+    expect.any(AbortSignal),
+  )
+})
+
+it('继承权限的 Codex 子会话使用原生审核时不重复外审', async () => {
+  const own = { source: 'codex', model: 'gpt-5', groupId: null, providerId: null } as const
+  const { ctx, session, oneShot } = setup('codex', 'gpt-5', own)
+  session.delegationParentId = 'parent'
+  session.delegationPermission = 'inherit'
+  session.permissionMode = 'auto'
+  expect(await reviewEngineApproval(ctx, session, request, '执行')).toBeNull()
+  expect(oneShot).not.toHaveBeenCalled()
+})
+
+it('旧子会话没有权限标记和审核目标时不能自动审核', async () => {
+  const { ctx, session, oneShot } = setup('claude', 'gpt-5')
+  session.delegationParentId = 'parent'
+  session.permissionMode = 'auto'
+  delete session.delegationPermission
+  expect(await reviewEngineApproval(ctx, session, request, '执行')).toMatchObject({
+    manualReason: expect.any(String),
+  })
+  expect(oneShot).not.toHaveBeenCalled()
+})
+
 it('子会话没有共用目标、远程读取目标失败或接口失效时不改用原有线路', async () => {
   const { ctx, session, oneShot } = setup('claude', 'gpt-5')
   session.delegationParentId = 'parent'
