@@ -87,6 +87,7 @@ import { HostProjects } from './projects'
 import { HostQuery } from './query'
 import { HostQueue } from './queue'
 import { HostQuota } from './quota'
+import { activeQuotaTurn } from './session-quota'
 import { HostSessions } from './sessions'
 import { HostSettings, type SyncableEngineSettings } from './settings'
 import { HostTurn } from './turn'
@@ -1163,6 +1164,21 @@ export class EngineHost {
       if (rt.snapshot.state !== 'idle') running++
     }
     return { runtimes: this.runtimes.size, processes, running }
+  }
+
+  /** 只供本机额度工具在调用前后核对轮次，不回落到持久化记录。 */
+  quotaTurnId(id: string): string | null {
+    return activeQuotaTurn(this.ctx, id)?.turn.turnId ?? null
+  }
+
+  /** 内置额度工具授权用的本机账号代次，不暴露账号标识。 */
+  quotaAccountRevision(engine: EngineId): number {
+    return this.m.quota.accountRevision(engine)
+  }
+
+  /** 仅供正在执行的自有会话只读查询，不订阅额度变化或触发自动用卡。 */
+  readSessionQuota(id: string, refresh = false): Promise<AccountQuota | null> {
+    return this.m.quota.readSession(id, refresh)
   }
 
   /** 当前账号的额度快照（docs/ui/account-quota.md）；不发请求，还没读过为 null */

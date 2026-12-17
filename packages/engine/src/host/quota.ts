@@ -12,7 +12,9 @@ import type {
 } from '@pixelsky/protocol'
 import { describeError, logger } from '../log'
 import { classifyQuotaError, mergeQuota, type AccountQuotaPatch, type QuotaHost, type QuotaReading } from '../quota'
-import type { HostContext } from './context'
+import type { EngineSession } from '../adapter'
+import type { HostContext, TurnTrack } from './context'
+import { sessionQuotaBinding } from './session-quota'
 
 const log = logger('engine.quota')
 
@@ -70,6 +72,7 @@ interface Identity {
   key: string
   email: string | null
   ready: boolean
+  login: boolean
   infoKey: string
   version: string | null
 }
@@ -112,7 +115,55 @@ function emptyQuota(provider: EngineQuotaProvider, account: string | null): Acco
   }
 }
 
+function usageQuota(
+  previous: AccountQuota,
+  reading: Extract<QuotaReading, { kind: 'ok' }>,
+  account: string | null,
+  now: number,
+): AccountQuota {
+  return {
+    ...previous,
+    status: hasData(reading) ? 'ok' : 'empty',
+    plan: reading.plan,
+    account,
+    windows: reading.windows,
+    extras: reading.extras,
+    blocked: reading.blocked,
+    observedAt: now,
+    windowObservedAt: Object.fromEntries(reading.windows.map(window => [window.id, now])),
+    fetchedAt: now,
+    source: 'usage',
+    refreshable: true,
+    error: null,
+  }
+}
+
+interface AccountRevision {
+  slot: string
+  detection: Promise<unknown> | undefined
+  value: number
+  /** 上一次 reset 时的槽位和代次；一次切换的检测和随后的 reset 共用同一个代次。 */
+  resetSlot: string
+  resetValue: number
+}
+
+interface SessionRead {
+  quota: AccountQuota
+  lastAttempt: number
+  inflight: {
+    turn: TurnTrack
+    /** 只在读取期间暂存，用于把晚于完整快照的事件重新合并到返回值。 */
+    patches: AccountQuotaPatch[]
+    result: Promise<AccountQuota | null>
+  } | null
+}
+
 export class HostQuota {
+  // 工具的读取不能改变界面的单飞、节流或自动用卡。没有邮箱的登录也只能复用本进程的结果。
+  private readonly revisions = new Map<EngineId, AccountRevision>()
+  private readonly reads = new WeakMap<EngineSession, SessionRead>()
+  private readonly beforeRead = new WeakMap<EngineSession, AccountQuota>()
+  private readonly revoked = new WeakSet<TurnTrack>()
   private readonly entries = new Map<string, Entry>()
   /** 有人看过的 provider（refresh 调过）：本次运行内一直有效，每轮结束的补取只对它们做 */
   private readonly watched = new Set<EngineQuotaProvider>()
@@ -199,6 +250,125 @@ export class HostQuota {
     }
   }
 
+  /** 只查看宿主已知的槽位和检测任务。切回原账号也不能复用旧授权。 */
+  accountRevision(engine: EngineId): number {
+    if (!providerOfEngine(engine)) return 0
+    const slot = this.ctx.m.accounts.currentId(engine)
+    const detection = this.ctx.m.accounts.detected(engine)
+    const state = this.revisions.get(engine)
+    if (!state) {
+      this.revisions.set(engine, { slot, detection, value: 1, resetSlot: slot, resetValue: 1 })
+      return 1
+    }
+    if (state.slot !== slot || state.detection !== detection) {
+      state.slot = slot
+      state.detection = detection
+      state.value++
+    }
+    return state.value
+  }
+
+  /** 只读：不调用 refresh/load/settle，不写界面快照，也不走 publish。 */
+  async readSession(sessionId: string, refresh = false): Promise<AccountQuota | null> {
+    const binding = sessionQuotaBinding(this.ctx, sessionId)
+    if (!binding) return null
+    const { engine, session, turn } = binding
+    const provider = providerOfEngine(engine)
+    const current = () => binding.current() && !this.revoked.has(turn)
+    if (!provider || !current()) return null
+    const id = await this.identity(provider, current).catch(() => null)
+    if (!id || !current() || id.key !== id.infoKey) return null
+    if (!id.ready || !id.login) return { ...emptyQuota(provider, null), status: 'unsupported' }
+
+    let entry = this.reads.get(session)
+    if (!entry) {
+      const prior = this.beforeRead.get(session)
+      this.beforeRead.delete(session)
+      const quota = prior?.provider === provider ? { ...prior, account: id.email } : emptyQuota(provider, id.email)
+      entry = { quota, lastAttempt: -Infinity, inflight: null }
+      this.reads.set(session, entry)
+    }
+    if (entry.quota.account !== id.email || entry.quota.provider !== provider) return null
+    // 同一进程可供下一轮继续使用，但前一轮的异步查询会被拒，不能让新轮次也等到 null。
+    if (entry.inflight?.turn === turn) {
+      const result = await entry.inflight.result
+      return current() ? result : null
+    }
+
+    // 只接受直接命中的同名账号，不跟随 UI 重新检测期间的别名，也不借用公共的 '?'。
+    const shared = id.email ? this.entries.get(id.infoKey)?.quota : null
+    if (
+      shared &&
+      shared.account?.toLowerCase() === id.email?.toLowerCase() &&
+      shared.status !== 'error' &&
+      (shared.fetchedAt ?? -Infinity) >= (entry.quota.fetchedAt ?? -Infinity) &&
+      (shared.observedAt ?? -Infinity) >= (entry.quota.observedAt ?? -Infinity) &&
+      (shared.fetchedAt !== entry.quota.fetchedAt || shared.observedAt !== entry.quota.observedAt)
+    ) {
+      entry.quota = { ...shared, account: id.email }
+    }
+    const previous = entry.quota
+    const now = Date.now()
+    const gap = refresh ? FORCE_MIN_GAP_MS : DEFAULT_MAX_AGE_MS
+    if (
+      now - entry.lastAttempt < gap ||
+      (previous.fetchedAt !== null && previous.status !== 'error' && now - previous.fetchedAt < gap)
+    )
+      return previous
+
+    const sameLogin = async () => {
+      if (!current()) return false
+      const after = await this.identity(provider, current).catch(() => null)
+      return after?.ready && after.login && after.infoKey === id.infoKey && after.key === id.key && current()
+    }
+    const duringRead: AccountQuotaPatch[] = []
+    const load = async (): Promise<AccountQuota | null> => {
+      if (!current()) return null
+      let reading: QuotaReading | null | undefined
+      let failed = false
+      try {
+        try {
+          reading = await session.accountQuota?.()
+        } catch (error) {
+          if (engine !== 'codex' || !interrupted(error)) throw error
+        }
+        // Claude 的临时探测会预热登录、写回凭据；只用活进程的 get_usage。
+        if ((!reading || reading.kind === 'no-request') && engine !== 'claude') {
+          if (!(await sameLogin()) || !current()) return null
+          reading = await this.ctx.adapters[engine]?.accountQuota?.()
+        }
+      } catch {
+        failed = true
+      }
+      if (!(await sameLogin()) || !current()) return null
+      let result: AccountQuota
+      if (failed) {
+        result = { ...entry.quota, status: 'error', error: { code: 'failed', message: '读取额度失败' } }
+      } else if (reading?.kind === 'ok') {
+        if (reading.account && reading.account.toLowerCase() !== id.email?.toLowerCase()) return null
+        result = usageQuota(previous, reading, id.email, reading.observedAt)
+        for (const patch of duringRead) {
+          if (patch.observedAt >= reading.observedAt) result = mergeQuota(result, patch)
+        }
+      } else if (reading?.kind === 'unsupported') {
+        result = { ...emptyQuota(provider, id.email), status: 'unsupported', fetchedAt: Date.now() }
+      } else {
+        result = { ...entry.quota, refreshable: false }
+      }
+      entry.quota = result
+      entry.lastAttempt = now
+      return result
+    }
+    const pending = Promise.resolve()
+      .then(load)
+      .finally(() => {
+        if (entry.inflight?.result === pending) entry.inflight = null
+      })
+    entry.inflight = { turn, patches: duringRead, result: pending }
+    const result = await pending
+    return current() ? result : null
+  }
+
   /** 这个会话最近一次额度事件；没有为 null */
   lastEvent(sessionId: string): AccountQuotaPatch | null {
     return this.lastEvents.get(sessionId) ?? null
@@ -228,6 +398,23 @@ export class HostQuota {
    */
   async reset(provider: EngineQuotaProvider): Promise<void> {
     if (this.ctx.closing) return
+    const engine = QUOTA_ENGINE[provider]
+    this.accountRevision(engine)
+    const revision = this.revisions.get(engine)!
+    // 直接登录 / 登出没有 accounts.detected 变化，也要使旧授权过期。
+    if (revision.value === revision.resetValue) revision.value++
+    const switched = revision.resetSlot !== revision.slot
+    revision.resetValue = revision.value
+    revision.resetSlot = revision.slot
+    // 同一目录重新登录时 currentId 可能不变；旧轮次也不能读新登录。
+    // 换槽位后，新账号的进程可能已在检测完成前启动，不撤销它。
+    for (const [sessionId, rt] of this.ctx.runtimes) {
+      if (!rt.session || this.processProvider(sessionId) !== provider) continue
+      if (switched && rt.sessionAccount === revision.slot) continue
+      this.reads.delete(rt.session)
+      this.beforeRead.delete(rt.session)
+      if (rt.turn) this.revoked.add(rt.turn)
+    }
     let id: Identity
     try {
       id = await this.identity(provider)
@@ -255,6 +442,18 @@ export class HostQuota {
     if (this.lastEvents.size > 200) this.lastEvents.delete(this.lastEvents.keys().next().value!)
     // 换账号之前开的进程（这一轮还在跑、或空闲着没关）：它的额度是原账号的，不能并进当前账号的快照
     if (!this.onCurrentAccount(sessionId)) return
+    const session = this.ctx.runtimes.get(sessionId)?.session
+    // 逐条合并到本进程的只读快照，未查询过的进程也只留聚合结果，不累积事件列表。
+    if (session) {
+      const read = this.reads.get(session)
+      if (read) {
+        read.quota = mergeQuota(read.quota, patch)
+        read.inflight?.patches.push(patch)
+      } else {
+        const prior = this.beforeRead.get(session) ?? emptyQuota(provider, null)
+        this.beforeRead.set(session, mergeQuota(prior, patch))
+      }
+    }
     void this.merge(provider, patch).catch(error =>
       log.warn('合并额度事件失败', { provider, error: describeError(error) }),
     )
@@ -291,10 +490,11 @@ export class HostQuota {
   }
 
   /** 当前账号的键：adapter.info() 有缓存，基本不花时间 */
-  private async identity(provider: EngineQuotaProvider): Promise<Identity> {
+  private async identity(provider: EngineQuotaProvider, current?: () => boolean): Promise<Identity> {
     const adapter = this.ctx.adapters[QUOTA_ENGINE[provider]]
     if (!adapter) throw new Error('引擎不可用')
     await this.ctx.m.accounts.detected(QUOTA_ENGINE[provider])
+    if (current && !current()) throw new Error('会话已变更')
     const info = await adapter.info()
     const email = info.account?.email?.trim() || null
     const infoKey = `${provider}:${email ?? '?'}`
@@ -302,6 +502,7 @@ export class HostQuota {
       key: this.alias.get(infoKey) ?? infoKey,
       email,
       ready: info.status === 'ready',
+      login: info.auth?.kind === 'login',
       infoKey,
       version: info.version ?? null,
     }
@@ -473,20 +674,7 @@ export class HostQuota {
           }
         }
       }
-      const data = { windows: reading.windows, extras: reading.extras, blocked: reading.blocked }
-      target.quota = {
-        ...target.quota,
-        status: hasData(data) ? 'ok' : 'empty',
-        plan: reading.plan,
-        account: account ?? id.email,
-        ...data,
-        observedAt: now,
-        windowObservedAt: Object.fromEntries(reading.windows.map(window => [window.id, now])),
-        fetchedAt: now,
-        source: 'usage',
-        refreshable: true,
-        error: null,
-      }
+      target.quota = usageQuota(target.quota, reading, account ?? id.email, now)
       target.unrefreshableVersion = null
       if (current && (this.alias.get(current.infoKey) ?? current.infoKey) === targetKey)
         this.publish(provider, target.quota)

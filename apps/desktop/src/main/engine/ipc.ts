@@ -15,7 +15,13 @@ import { EngineHost } from '@pixelsky/engine'
 import { ENGINES, isChatProject, type HostEvent, type SessionRecord } from '@pixelsky/protocol'
 import type { AppContext } from '../app/context'
 import { platformCalls, platformCharges, accountCalls, accountSummary } from '../platform/billing'
-import { onAccountChange, signedInEmail } from '../account/account'
+import {
+  accountEpoch,
+  accountSnapshot,
+  onAccountChange,
+  refreshAccountIfStale,
+  signedInEmail,
+} from '../account/account'
 import { fetchStore, openStore } from '../account/store'
 import {
   checkoutCancel,
@@ -39,6 +45,7 @@ import { Extensions } from '../extensions/ipc'
 import { historyEnabled, historyServer } from './history-mcp'
 import { threadsServer } from './threads-mcp'
 import { audioServer } from './audio-mcp'
+import { quotaServer, type QuotaServer } from './quota-mcp'
 import { bundledPixelCli } from './pixel-cli'
 import { bundledAgnesDispatch } from './agnes-bundle'
 import { registerQuotaIpc } from './quota-ipc'
@@ -166,7 +173,13 @@ export async function initEngine(ctx: AppContext): Promise<void> {
   const delegation = initDelegation(ctx, h, app.getPath('userData'), join(dataRoot(), 'engine'))
   const audio = audioServer(ctx)
   app.on('will-quit', audio.close)
-  const extensions = new Extensions(ctx, history, threads, delegation, audio)
+  let quota: QuotaServer | null = null
+  try {
+    quota = quotaServer(ctx, { accountEpoch, accountSnapshot, refreshAccountIfStale })
+  } catch {
+    logger('engine').warn('本机额度工具初始化失败，继续启动会话')
+  }
+  const extensions = new Extensions(ctx, history, threads, delegation, audio, quota)
   if (delegation) {
     app.on('will-quit', delegation.close)
     await delegation.recover()

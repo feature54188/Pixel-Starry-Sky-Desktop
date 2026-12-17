@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { join } from 'node:path'
 import { realpathSync } from 'node:fs'
 import { app, dialog, shell } from 'electron'
@@ -15,6 +16,7 @@ import { HISTORY_SERVER_NAME, type HistoryServer } from '../engine/history-mcp'
 import { THREADS_SERVER_NAME, type ThreadsServer } from '../engine/threads-mcp'
 import { DELEGATION_SERVER_NAME, delegationParent, type DelegationServer } from '../engine/delegation-mcp'
 import { AUDIO_SERVER_NAME, audioCandidate, type AudioServer } from '../engine/audio-mcp'
+import { QUOTA_SERVER_NAME, type QuotaServer } from '../engine/quota-mcp'
 import type { LocalMcpEntry } from '../engine/local-mcp'
 import { CHANNEL_SERVER_NAME } from '../channels/channel-mcp'
 
@@ -45,6 +47,7 @@ export class Extensions {
     private readonly threads: ThreadsServer | null = null,
     private readonly delegation: DelegationServer | null = null,
     private readonly audio: AudioServer | null = null,
+    private readonly quota: QuotaServer | null = null,
   ) {}
 
   private env(engine: EngineId = 'claude'): Record<string, string> | undefined {
@@ -115,6 +118,31 @@ export class Extensions {
         }
       }
     }
+    // 频道服务还没就绪或查不到权限时不申请入口。额度本身等工具调用时才读。
+    let quota: LocalMcpEntry | null = null
+    if (
+      this.quota &&
+      channel !== undefined &&
+      !isolated &&
+      !only &&
+      !record.dot &&
+      record.id &&
+      record.projectId &&
+      !record.id.includes('~') &&
+      !record.projectId.includes('~') &&
+      !record.delegationParentId?.includes('~') &&
+      record.archivedAt == null &&
+      !record.branch?.copyRemoved
+    ) {
+      quota = await managedEntry(this.quota, record)
+      if (quota) {
+        servers[QUOTA_SERVER_NAME] = {
+          type: 'http',
+          url: quota.url,
+          headers: { Authorization: `Bearer ${quota.token}` },
+        }
+      }
+    }
     // 应用刚启动、扩展还在加载：最多等 5 秒，超时照旧启动（下一条消息会换进程带上）
     await this.ctx.extPacks?.readyWithin(5000)
     const packMcp = isolated ? { key: '', servers: {} } : (this.ctx.extPacks?.mcpLaunch() ?? { key: '', servers: {} })
@@ -126,6 +154,28 @@ export class Extensions {
       only,
       packMcp.servers,
     )
+    // 只给本次注入的入口免审。Pixel 原生 mcp.json 能覆盖注册的同名服务，不能按名字放行。
+    const acpQuota = this.quota && launched.acpMcp?.find(server => server.name === QUOTA_SERVER_NAME)
+    if (
+      acpQuota &&
+      (!quota ||
+        acpQuota.type !== 'http' ||
+        acpQuota.url !== quota.url ||
+        acpQuota.headers?.Authorization !== `Bearer ${quota.token}`)
+    )
+      delete acpQuota.own
+    if (quota) {
+      // 同一地址换账号或授权时也要换进程，key 里只放令牌摘要。
+      launched.key += '|quota:' + createHash('sha256').update(quota.token).digest('hex')
+      if (record.engine === 'codex') {
+        const config = object(launched.codexConfig?.[`mcp_servers.${QUOTA_SERVER_NAME}`])
+        const auth = object(config.env_http_headers).Authorization
+        if (config.url === quota.url && typeof auth === 'string' && launched.env?.[auth] === `Bearer ${quota.token}`)
+          own.push([QUOTA_SERVER_NAME, quota])
+      } else if (record.engine === 'claude' || record.engine === 'omp' || acpQuota?.own) {
+        own.push([QUOTA_SERVER_NAME, quota])
+      }
+    }
     // 只认本次自家入口，核对最终传给 Codex 的地址和授权引用；同名扩展不能开启接管。
     if (codexDelegation === 'unavailable' && servers[DELEGATION_SERVER_NAME]) {
       const ownServer = servers[DELEGATION_SERVER_NAME]
@@ -296,5 +346,6 @@ export class Extensions {
     // 用户常在终端里装了 skill 再切回来：窗口重新获得焦点时丢掉缓存，下一次请求重新扫描
     app.on('browser-window-focus', () => this.service?.invalidateNative())
     app.on('will-quit', () => this.service?.close())
+    if (this.quota) app.on('will-quit', () => this.quota?.close())
   }
 }

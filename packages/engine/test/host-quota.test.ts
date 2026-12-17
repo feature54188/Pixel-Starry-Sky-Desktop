@@ -89,7 +89,7 @@ function rig(): Rig {
     opts: { onQuota: (q: AccountQuota) => sent.push(q) },
     m: {
       settings: { engines, resetCreditAuto: () => null, resetCreditUsed: () => 0 },
-      accounts: { detected: (e: EngineId) => detecting.get(e) },
+      accounts: { currentId: () => 'default', detected: (e: EngineId) => detecting.get(e) },
     },
   } as unknown as HostContext
   return {
@@ -877,5 +877,435 @@ describe('Antigravity / google 额度接入（方案 A）', () => {
     await quota.refresh('google')
     expect(accountQuota).toHaveBeenCalledTimes(2)
     expect(sent.at(-1)?.provider).toBe('google')
+  })
+})
+
+describe('HostQuota.readSession（内置工具）', () => {
+  function active(engine: EngineId = 'codex') {
+    const r = rig()
+    const identity = {
+      email: engine === 'antigravity' ? null : 'owner@example.com',
+      slot: 'default',
+      auth: 'login' as string | null,
+    }
+    const info = vi.fn(async () => ({
+      id: engine,
+      status: r.account.status,
+      account: { email: identity.email },
+      auth: identity.auth ? { kind: identity.auth } : undefined,
+    }))
+    const ask = vi.fn<() => Promise<QuotaReading> | null>(async () => okReading(0))
+    const fallback = vi.fn(async () => okReading(33))
+    const consume = vi.fn(async () => {
+      throw new Error('模拟失败')
+    })
+    const note = vi.fn()
+    Object.assign(r.ctx.adapters, { [engine]: { info, accountQuota: fallback, consumeResetCredit: consume } })
+    Object.assign(r.ctx, { changingSessions: new Set() })
+    Object.assign(r.ctx.m.accounts, { currentId: (id: EngineId) => (id === engine ? identity.slot : 'default') })
+    Object.assign(r.ctx.m.settings, { noteResetCreditUsed: note })
+    r.addSession('s', engine, ask)
+    const rt = r.ctx.runtimes.get('s')!
+    rt.execution = { ...rt.snapshot.record }
+    rt.snapshot.state = 'running'
+    rt.snapshot.turnId = 'turn'
+    rt.sessionAccount = identity.slot
+    rt.activeId = 'queue'
+    rt.turn = {
+      queueId: 'queue',
+      turnId: 'turn',
+      userItemId: 'item',
+      resume: false,
+      delivered: true,
+      progressed: true,
+      engineRetried: false,
+    }
+    const read = (refresh = false) => r.quota.readSession('s', refresh)
+    return { ...r, identity, info, ask, fallback, consume, note, rt, read }
+  }
+
+  it('未读过额度也按引擎区分 A → B → A，代次同步稳定且不探测账号', () => {
+    const r = active()
+    const revision = () => r.quota.accountRevision('codex')
+    const other = r.quota.accountRevision('claude')
+    const a = revision()
+    expect(Number.isSafeInteger(a)).toBe(true)
+    expect(revision()).toBe(a)
+    r.identity.slot = 'b'
+    const b = revision()
+    expect(b).toBeGreaterThan(a)
+    expect(revision()).toBe(b)
+    r.identity.slot = 'default'
+    expect(revision()).toBeGreaterThan(b)
+    expect(r.quota.accountRevision('claude')).toBe(other)
+    expect(r.quota.accountRevision('dot')).toBe(0)
+    expect(r.info).not.toHaveBeenCalled()
+    expect(r.ask).not.toHaveBeenCalled()
+    expect(r.fallback).not.toHaveBeenCalled()
+  })
+
+  it('切换后的检测和 reset 共用代次，新账号首轮不被撤销，旧账号代次不再复用', async () => {
+    const r = active()
+    const revision = () => r.quota.accountRevision('codex')
+    const a = revision()
+    r.identity.slot = 'b'
+    r.identity.email = 'b@example.com'
+    r.detecting.set('codex', Promise.resolve())
+    const b = revision()
+    expect(b).toBeGreaterThan(a)
+    expect(await r.read()).toBeNull()
+    r.rt.sessionAccount = 'b'
+    r.rt.session = { ...r.rt.session! }
+    r.rt.turn = { ...r.rt.turn!, turnId: 'b' }
+    r.rt.snapshot.turnId = 'b'
+    await r.quota.reset('chatgpt')
+    expect(revision()).toBe(b)
+    expect(await r.read()).toMatchObject({ account: 'b@example.com', status: 'ok' })
+    r.identity.slot = 'default'
+    r.detecting.set('codex', Promise.resolve())
+    await r.quota.reset('chatgpt')
+    expect(revision()).toBeGreaterThan(b)
+    expect(await r.read()).toBeNull()
+  })
+
+  it('同槽位重新登录和直接 reset 均失效，普通读及刷新不改代次', async () => {
+    const r = active('claude')
+    const revision = () => r.quota.accountRevision('claude')
+    const first = revision()
+    await r.read()
+    await r.quota.refresh('claude', { force: true })
+    expect(revision()).toBe(first)
+    r.detecting.set('claude', Promise.resolve())
+    const second = revision()
+    expect(second).toBeGreaterThan(first)
+    await r.quota.reset('claude')
+    expect(revision()).toBe(second)
+    expect(await r.read()).toBeNull()
+    await r.quota.reset('claude')
+    expect(revision()).toBeGreaterThan(second)
+  })
+
+  it('只看正在执行的线路，优先当前会话，单飞及 60 秒 / 5 秒边界，0 正常保留', async () => {
+    const r = active()
+    Object.assign(r.rt.snapshot.record, { platform: { account: 'next' }, engine: 'claude' })
+    const [a, b] = await Promise.all([r.read(), r.read(true)])
+    expect(a).toBe(b)
+    expect(a).toMatchObject({ provider: 'chatgpt', status: 'ok', windows: [{ usedPercent: 0 }, {}] })
+    advance(4999)
+    await r.read(true)
+    expect(r.ask).toHaveBeenCalledTimes(1)
+    advance(1)
+    await r.read(true)
+    advance(59999)
+    await r.read()
+    expect(r.ask).toHaveBeenCalledTimes(2)
+    advance(1)
+    await r.read()
+    expect(r.ask).toHaveBeenCalledTimes(3)
+    expect(r.fallback).not.toHaveBeenCalled()
+  })
+
+  it('越过自动用卡阈值也不广播、不用卡、不订阅，UI 同时主动刷新仍能用卡', async () => {
+    const r = active()
+    r.ctx.m.settings.resetCreditAuto = () => ({ threshold: 95, minLeftHours: 0, perWeek: 1 })
+    r.ask.mockImplementation(async () =>
+      okReading(100, {
+        windows: [window('seven_day', 100)],
+        extras: { resetCredits: { available: 1, credits: null } },
+      }),
+    )
+    expect(await r.read()).toMatchObject({ extras: { resetCredits: { available: 1 } } })
+    expect(await r.quota.get('chatgpt')).toBeNull()
+    advance(310_000)
+    r.quota.afterTurn('s')
+    await flush()
+    expect(r.ask).toHaveBeenCalledTimes(1)
+    expect(r.sent).toHaveLength(0)
+    expect(r.consume).not.toHaveBeenCalled()
+    expect(r.note).not.toHaveBeenCalled()
+    await Promise.all([r.read(), r.quota.refresh('chatgpt')])
+    await flush()
+    expect(r.consume).toHaveBeenCalledTimes(1)
+    expect(r.note).toHaveBeenCalledTimes(1)
+    expect(r.sent).toHaveLength(1)
+  })
+
+  it('复用同账号的 UI 快照和额度事件，Claude 旧版本不启临时登录进程', async () => {
+    const r = active('claude')
+    await r.quota.refresh('claude')
+    advance(1000)
+    r.quota.observe('s', patch(82))
+    await flush()
+    expect(await r.read()).toMatchObject({ provider: 'claude', windows: [{ usedPercent: 82 }, {}] })
+    expect(r.ask).toHaveBeenCalledTimes(1)
+    advance(60_000)
+    r.ask.mockResolvedValue({ kind: 'no-request' })
+    expect(await r.read()).toMatchObject({ refreshable: false, observedAt: T0 + 1000 })
+    expect(r.fallback).not.toHaveBeenCalled()
+  })
+
+  it('Claude 登录未提供邮箱时，活会话的事件仅更新该窗口，不丢失周限', async () => {
+    const r = active('claude')
+    r.identity.email = null
+    expect(await r.read()).toMatchObject({ provider: 'claude', status: 'ok' })
+    advance(1000)
+    r.quota.observe('s', patch(47))
+    expect(await r.read()).toMatchObject({
+      windows: [{ usedPercent: 47 }, { usedPercent: 68 }],
+      windowObservedAt: { five_hour: T0 + 1000, seven_day: T0 },
+    })
+    expect(r.ask).toHaveBeenCalledTimes(1)
+    expect(r.fallback).not.toHaveBeenCalled()
+  })
+
+  it.each([null, 'owner@example.com'])('连续稀疏事件分别保留窗口值和时间，登录邮箱 %s', async email => {
+    const r = active('claude')
+    r.identity.email = email
+    await r.read()
+    advance(1000)
+    r.quota.observe('s', patch(100))
+    advance(2000)
+    r.quota.observe('s', { windows: [window('seven_day', 80)], observedAt: Date.now() })
+    await flush()
+    expect(await r.read()).toMatchObject({
+      windows: [{ usedPercent: 100 }, { usedPercent: 80 }],
+      windowObservedAt: { five_hour: T0 + 1000, seven_day: T0 + 3000 },
+      fetchedAt: T0,
+    })
+    expect(r.ask).toHaveBeenCalledTimes(1)
+    advance(60_000)
+    r.quota.observe('s', { windows: [window('seven_day', 92)], observedAt: Date.now() })
+    r.ask.mockResolvedValueOnce({ kind: 'no-request' })
+    expect(await r.read()).toMatchObject({
+      windows: [{ usedPercent: 100 }, { usedPercent: 92 }],
+      windowObservedAt: { five_hour: T0 + 1000, seven_day: T0 + 63_000 },
+      fetchedAt: T0,
+    })
+    expect(r.ask).toHaveBeenCalledTimes(2)
+  })
+
+  it('无邮箱会话首次查询前同一毫秒到达的两个事件也保留', async () => {
+    const r = active('claude')
+    r.identity.email = null
+    r.quota.observe('s', patch(100))
+    r.quota.observe('s', { windows: [window('seven_day', 80)], observedAt: T0 })
+    r.ask.mockResolvedValueOnce({ kind: 'no-request' })
+    expect(await r.read()).toMatchObject({
+      windows: [{ usedPercent: 100 }, { usedPercent: 80 }],
+      windowObservedAt: { five_hour: T0, seven_day: T0 },
+      fetchedAt: null,
+    })
+  })
+
+  it('完整读取仍在等待时，迟到的旧快照不覆盖更新的两个事件', async () => {
+    const r = active('claude')
+    r.identity.email = null
+    let release!: (reading: QuotaReading) => void
+    r.ask.mockReturnValueOnce(new Promise(resolve => (release = resolve)))
+    const pending = r.read()
+    await flush()
+    const data = okReading()
+    advance(1000)
+    r.quota.observe('s', patch(100))
+    advance(1000)
+    r.quota.observe('s', { windows: [window('seven_day', 80)], observedAt: Date.now() })
+    release(data)
+    expect(await pending).toMatchObject({
+      windows: [{ usedPercent: 100 }, { usedPercent: 80 }],
+      windowObservedAt: { five_hour: T0 + 1000, seven_day: T0 + 2000 },
+      fetchedAt: T0,
+    })
+  })
+
+  it('同一进程进入下一轮时，不复用上一轮尚未结束的额度查询', async () => {
+    const r = active()
+    let release!: (reading: QuotaReading) => void
+    r.ask.mockReturnValueOnce(new Promise(resolve => (release = resolve)))
+    const first = r.read()
+    await flush()
+    r.rt.turn = { ...r.rt.turn!, turnId: 'next' }
+    r.rt.snapshot.turnId = 'next'
+    const next = r.read()
+    await flush()
+    release(okReading(99))
+    expect(await first).toBeNull()
+    expect(await next).toMatchObject({ windows: [{ usedPercent: 0 }, {}] })
+    expect(r.ask).toHaveBeenCalledTimes(2)
+  })
+
+  it('活进程失效后先复核登录，账号变化不走适配器', async () => {
+    const r = active()
+    r.ask.mockImplementationOnce(async () => {
+      r.identity.email = 'next@example.com'
+      throw new Error('process exited')
+    })
+    expect(await r.read()).toBeNull()
+    expect(r.fallback).not.toHaveBeenCalled()
+  })
+
+  it('没有邮箱的 Google 登录用适配器，但不借用匿名 UI 结果', async () => {
+    const r = active('antigravity')
+    await r.quota.refresh('google')
+    delete r.rt.session!.accountQuota
+    expect(await r.read()).toMatchObject({ provider: 'google', status: 'ok', windows: [{ usedPercent: 33 }, {}] })
+    expect(r.fallback).toHaveBeenCalledTimes(1)
+  })
+
+  it('Codex 活进程不能读取时借只读适配器，回包账号不符拒绝，不能重检测', async () => {
+    const r = active()
+    r.ask.mockReturnValue(null)
+    r.fallback.mockResolvedValueOnce(okReading(4, { account: 'other@example.com' }))
+    expect(await r.read()).toBeNull()
+    expect(r.engines).not.toHaveBeenCalled()
+    expect(await r.read()).toMatchObject({ windows: [{ usedPercent: 33 }, {}] })
+  })
+
+  it.each(['apiKey', 'provider', null])('非订阅授权 %s 不读额度或返回缓存', async auth => {
+    const r = active()
+    await r.read()
+    r.identity.auth = auth
+    expect(await r.read()).toMatchObject({ status: 'unsupported', windows: [] })
+    expect(r.ask).toHaveBeenCalledTimes(1)
+    expect(r.fallback).not.toHaveBeenCalled()
+  })
+
+  it('没有进程能力 / 无数据 / 登录不支持分别返回空或不支持', async () => {
+    const r = active('claude')
+    r.ask.mockReturnValueOnce(null)
+    expect(await r.read()).toMatchObject({ status: 'empty', observedAt: null })
+    advance(60_000)
+    r.ask.mockResolvedValueOnce(okReading(0, { windows: [] }))
+    expect(await r.read()).toMatchObject({ status: 'empty', windows: [] })
+    advance(60_000)
+    r.ask.mockResolvedValueOnce({ kind: 'unsupported' })
+    expect(await r.read()).toMatchObject({ status: 'unsupported', windows: [] })
+    expect(r.fallback).not.toHaveBeenCalled()
+    expect(await active('pixel').read()).toBeNull()
+  })
+
+  it('过期查询失败保留原时间和窗口，错误不回显，间隔后可以恢复', async () => {
+    const r = active()
+    await r.read()
+    advance(60_000)
+    r.ask.mockRejectedValueOnce(new Error('private@example.com'))
+    const failed = await r.read()
+    expect(failed).toMatchObject({ status: 'error', observedAt: T0, windows: [{ usedPercent: 0 }, {}] })
+    expect(JSON.stringify(failed)).not.toContain('private@example.com')
+    expect(await r.read(true)).toBe(failed)
+    advance(5000)
+    expect(await r.read(true)).toMatchObject({ status: 'ok', observedAt: T0 + 65_000 })
+  })
+
+  it.each([
+    'idle',
+    'ended',
+    'stopped',
+    'no process',
+    'switching',
+    'archived',
+    'platform',
+    'custom',
+    'gateway process',
+    'unknown slot',
+    'old account',
+    'unknown source',
+  ])('拒绝 %s，连账号检测也不调用', async reason => {
+    const r = active()
+    const { rt } = r
+    switch (reason) {
+      case 'idle':
+        rt.snapshot.state = 'idle'
+        break
+      case 'ended':
+        rt.execution = null
+        break
+      case 'stopped':
+        rt.stopping = true
+        break
+      case 'no process':
+        rt.session = null
+        break
+      case 'switching':
+        rt.sourceSwitching = true
+        break
+      case 'archived':
+        rt.snapshot.record.archivedAt = T0
+        break
+      case 'platform':
+        Object.assign(rt.execution!, { platform: {} })
+        break
+      case 'custom':
+        Object.assign(rt.execution!, { provider: {} })
+        break
+      case 'gateway process':
+        rt.sessionSource = 'custom:old'
+        break
+      case 'unknown slot':
+        rt.sessionAccount = null
+        break
+      case 'old account':
+        r.identity.slot = 'new'
+        break
+      case 'unknown source':
+        rt.sessionSource = undefined
+        break
+    }
+    expect(await r.read()).toBeNull()
+    expect(r.info).not.toHaveBeenCalled()
+    expect(r.ask).not.toHaveBeenCalled()
+    expect(r.fallback).not.toHaveBeenCalled()
+  })
+
+  it.each(['slot', 'email', 'route', 'turn', 'process', 'closed', 'auth'])(
+    '异步等待时 %s 改变，丢弃结果',
+    async reason => {
+      const r = active()
+      let release!: (reading: QuotaReading) => void
+      r.ask.mockReturnValueOnce(new Promise(resolve => (release = resolve)))
+      const pending = r.read()
+      await flush()
+      expect(r.ask).toHaveBeenCalledTimes(1)
+      switch (reason) {
+        case 'slot':
+          r.identity.slot = 'new'
+          break
+        case 'email':
+          r.identity.email = 'new@example.com'
+          break
+        case 'route':
+          Object.assign(r.rt.execution!, { provider: {} })
+          break
+        case 'turn':
+          r.rt.turn = { ...r.rt.turn!, turnId: 'new' }
+          break
+        case 'process':
+          r.rt.session = { ...r.rt.session! }
+          break
+        case 'closed':
+          r.ctx.closing = true
+          break
+        case 'auth':
+          r.identity.auth = 'apiKey'
+          break
+      }
+      release(okReading())
+      expect(await pending).toBeNull()
+      expect(r.fallback).not.toHaveBeenCalled()
+    },
+  )
+
+  it('等账号检测期间切号，不借旧进程，也不能跨重新登录读取相同槽位', async () => {
+    const r = active()
+    let resolve!: () => void
+    r.detecting.set('codex', new Promise<void>(done => (resolve = done)))
+    const pending = r.read()
+    r.identity.slot = 'other'
+    resolve()
+    expect(await pending).toBeNull()
+    expect(r.ask).not.toHaveBeenCalled()
+    expect(r.info).not.toHaveBeenCalled()
+    r.identity.slot = 'default'
+    await r.quota.reset('chatgpt')
+    expect(await r.read()).toBeNull()
   })
 })

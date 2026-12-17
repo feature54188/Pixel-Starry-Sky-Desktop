@@ -4,6 +4,16 @@
 
 使用平台或自定义接口的 Codex 默认通过本机派发子任务，转交附件、改用其他引擎或切回原生调度的方法见[本机跨引擎调度与审批](DELEGATION.md)。
 
+## 在对话里查额度
+
+直接问“我还剩多少额度？什么时候恢复？”支持并允许使用内置工具的本机对话会在引擎启动时自动加载 `pixelsky_quota`，模型按需调用 `get_current_quota`。Dot 和云端会话不加载此工具。
+
+- 只查当前会话实际使用的像素星空平台账号或自有账号（Codex、Claude Code、Antigravity）。自定义接口或不支持查询的登录方式会返回 `unsupported`。
+- 通常会复用 60 秒内的快照。想查最新数据，可说“请刷新后再查额度”，工具参数为 `{"refresh":true}`，最短刷新间隔为 5 秒。
+- `stale: true` 表示部分或全部读数可能已过期，可结合采集时间 `observedAt` 判断。查询超时或读数未知时，不能据此认定额度已用尽。
+- 当前会话的模型会收到线路来源和可用的额度摘要，如剩余比例、恢复时间、余额、点数和重置卡张数，不含邮箱、凭据或卡号。查询只读，不消耗重置卡，也不改变自动用卡设置。
+- 在同一对话里切换线路后，新查询只读当前线路的额度，之前的查询结果和模型回答可能随对话上下文传给新线路。若在意额度隐私，建议每条线路使用独立会话。
+
 ## 下载
 
 到 [Releases](https://github.com/feature54188/Pixel-Starry-Sky-Desktop/releases) 下载。正式版和带 `-beta` 的测试版均由 GitHub Actions 打包 Windows（安装版 exe）、macOS（dmg，Intel 和 Apple 芯片）和 Linux（AppImage 和 deb）。
