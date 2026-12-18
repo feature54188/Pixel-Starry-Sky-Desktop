@@ -38,6 +38,7 @@ import {
   refreshPlatform,
   usePlatform,
   usePlatformCatalog,
+  type PlatformState,
 } from '@/features/account/platform'
 import { bridge, selfModelLabel, selfModelOptions, useEngineState, type SourceMenuController } from '@/features/engine'
 import { useSettings } from '@/features/settings/SettingsProvider'
@@ -511,10 +512,6 @@ export function ModelSourceMenu({
             )
           }
         />
-        {/* 选中的平台模型：下面一行是线路（点开子页） */}
-        {c === 'platform' && row.selected && live.channel === 'platform' && !inSearch && (
-          <PlatformRoute live={live} onOpenRoutes={() => setPage({ kind: 'routes' })} />
-        )}
         {expand &&
           provider!.models.map(m => {
             const pickModel = (): void => choose({ ...row.target, model: m.id }, row.pick.engine)
@@ -829,7 +826,8 @@ export function ModelSourceMenu({
 
   // 列表区高度按最长的通道定（切通道不跳），再被 fit.height 压：容器有 max-height，列表可以缩
   const extraRows = (g: ChannelGroupView): number => {
-    if (g.channel === 'platform') return live.channel === 'platform' && g.rows.some(r => r.selected) ? 1 : 0
+    // listRows 已计入平台的“管理模型”行，底栏线路不再增加或抵消列表行数。
+    if (g.channel === 'platform') return 0
     if (g.channel === 'custom')
       return live.channel === 'custom' && endpoint && endpoint.models.length > 1 ? endpoint.models.length : 0
     return live.channel === g.channel && live.model && !g.rows.some(r => r.target.model === live.model) ? 1 : 0
@@ -1084,7 +1082,13 @@ export function ModelSourceMenu({
   const steps = channels.shown.length + (channels.unset.length ? 1 : 0)
 
   const footer = (
-    <div className="-mx-1.5 mt-1.5 flex shrink-0 items-center gap-0.5 border-t border-line-subtle px-1.5 pt-1.5">
+    <div
+      data-model-menu-footer
+      className="@container/model-footer -mx-1.5 mt-1.5 flex shrink-0 items-center gap-0.5 border-t border-line-subtle px-1.5 pt-1.5"
+    >
+      {live.channel === 'platform' && (
+        <PlatformRoute live={live} platform={platform} onOpenRoutes={() => setPage({ kind: 'routes' })} />
+      )}
       {canPin && (
         <button
           type="button"
@@ -1093,7 +1097,7 @@ export function ModelSourceMenu({
             live.saveAsDefault()
           }}
           title={tr('session.ModelSourceMenu.useThisConversationsCredit')}
-          className="flex h-[26px] shrink-0 items-center rounded-md px-2 text-meta text-fg-secondary hover:bg-hover hover:text-fg"
+          className="flex h-[26px] min-w-0 shrink items-center truncate rounded-md px-2 text-meta text-fg-secondary hover:bg-hover hover:text-fg"
         >
           {tr('session.ModelSourceMenu.setAsDefault')}
         </button>
@@ -1103,29 +1107,33 @@ export function ModelSourceMenu({
           type="button"
           onClick={() => go('add')}
           title={addTitle}
-          className="flex h-[26px] shrink-0 items-center gap-1 rounded-md px-2 text-meta text-fg-muted hover:bg-hover hover:text-fg"
+          className="flex h-[26px] min-w-0 shrink items-center gap-1 rounded-md px-2 text-meta text-fg-muted hover:bg-hover hover:text-fg"
         >
           <Plus size={13} />
-          {tr('modelChannels.menu.add')}
+          <span className="truncate">{tr('modelChannels.menu.add')}</span>
         </button>
       )}
-      <div className="flex-1" />
       {narrow ? (
         <span
           title={tr('modelChannels.menu.narrowTitle', { p0: COLS_MENU_WIDTH })}
-          className="min-w-0 truncate px-1.5 text-label text-fg-faint"
+          className="ml-auto min-w-0 truncate px-1.5 text-label text-fg-faint"
         >
           {tr('modelChannels.menu.narrow')}
         </span>
       ) : (
         channels.shown.length > 0 && (
-          <span className="flex min-w-0 items-center gap-1 overflow-hidden px-1.5 text-label whitespace-nowrap text-fg-faint">
+          <span
+            data-keyboard-hint
+            title={`${tr('modelChannels.menu.keyPick')}${steps > 1 ? ` ${tr('modelChannels.menu.keyChannel')}` : ''}`}
+            aria-label={`${tr('modelChannels.menu.keyPick')}${steps > 1 ? ` ${tr('modelChannels.menu.keyChannel')}` : ''}`}
+            className="ml-auto flex min-w-0 shrink items-center gap-1 overflow-hidden px-1.5 text-label whitespace-nowrap text-fg-faint"
+          >
             <Kbd>↑↓</Kbd>
-            {tr('modelChannels.menu.keyPick')}
+            <span className="@max-[400px]/model-footer:hidden">{tr('modelChannels.menu.keyPick')}</span>
             {steps > 1 && (
               <>
                 <Kbd className="ml-1">←→</Kbd>
-                {tr('modelChannels.menu.keyChannel')}
+                <span className="@max-[400px]/model-footer:hidden">{tr('modelChannels.menu.keyChannel')}</span>
               </>
             )}
           </span>
@@ -1409,14 +1417,20 @@ function ExecutorChip({
   )
 }
 
-/** 选中的平台模型下面一行：线路（点开子页）；读取中、出错时显示对应提示 */
-function PlatformRoute({ live, onOpenRoutes }: { live: SourceMenuController; onOpenRoutes: () => void }) {
-  useI18n()
-  const platform = usePlatform(live.engine?.id ?? 'claude')
+/** 模型弹窗底栏左侧：当前线路摘要（点开原线路子页） */
+function PlatformRoute({
+  live,
+  platform,
+  onOpenRoutes,
+}: {
+  live: SourceMenuController
+  platform: PlatformState
+  onOpenRoutes: () => void
+}) {
   if (!platform.email) return null
   if (!platform.loaded && platform.loading) {
     return (
-      <div className="flex h-[30px] items-center gap-2 pr-2 pl-7 text-meta text-fg-muted">
+      <div className="flex h-[26px] min-w-0 flex-1 items-center gap-1.5 overflow-hidden px-1.5 text-meta text-fg-muted">
         <Spinner />
         {tr('session.ModelSourceMenu.loadingRoutes')}
       </div>
@@ -1428,15 +1442,26 @@ function PlatformRoute({ live, onOpenRoutes }: { live: SourceMenuController; onO
     <button
       type="button"
       onClick={onOpenRoutes}
-      className="flex h-[30px] w-full items-center gap-2 rounded-md pr-1.5 pl-7 text-left hover:bg-hover"
+      data-route-selector
+      title={`${group.name} · ${billingLabel(group)} · ${formatMultiplier(group.rate_multiplier)}`}
+      className="flex h-[26px] min-w-28 flex-1 items-center gap-1 overflow-hidden rounded-md px-1.5 text-left hover:bg-hover @max-[400px]/model-footer:px-1"
       aria-label={tr('session.ModelSourceMenu.chooseRoute')}
     >
       <span className="shrink-0 text-meta text-fg-muted">{tr('session.ModelSourceMenu.route')}</span>
-      <span className="min-w-0 flex-1 truncate text-meta text-fg">
-        {group.name}
-        <span className="text-fg-muted"> · {billingLabel(group)}</span>
+      <span className="flex min-w-0 flex-1 items-center gap-1 text-meta">
+        <span data-route-name className="min-w-0 flex-1 truncate text-fg">
+          {group.name}
+        </span>
+        <span
+          data-route-billing
+          title={billingLabel(group)}
+          className="shrink-0 text-fg-muted @max-[400px]/model-footer:hidden"
+        >
+          · {billingLabel(group)}
+        </span>
       </span>
       <span
+        data-route-multiplier
         className="shrink-0 text-label text-fg-secondary tabular-nums"
         title={tr('session.ModelSourceMenu.thisAccountsBillingMultiplier')}
       >
