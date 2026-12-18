@@ -9,6 +9,7 @@ import type { PinnedSession } from '@/features/engine/sidebarData'
 import { SessionRow } from './SessionRow'
 import type { SessionCard, SessionLane } from '@/features/board/sessionLanes'
 import { LANE_LABEL, LANE_TONE } from './RunStatusPill'
+import { SubsessionGroup } from './SubsessionGroup'
 
 /** 侧栏「置顶」分组：置顶的会话（会话菜单里「置顶」，取消也在同一个菜单里；任务看板入口在 SidebarNav） */
 export function PinnedList({
@@ -33,10 +34,13 @@ export function PinnedList({
         <PinnedRow
           key={session.id}
           session={session}
+          selectedSessionId={selectedSessionId}
           selected={session.id === selectedSessionId}
           onSelect={onSelectSession}
           lane={lanes?.get(session.id)}
           card={cards?.get(session.id)}
+          lanes={lanes}
+          cards={cards}
         />
       ))}
     </>
@@ -49,16 +53,22 @@ export function PinnedList({
  */
 function PinnedRow({
   session,
+  selectedSessionId,
   selected,
   onSelect,
   lane,
   card,
+  lanes,
+  cards,
 }: {
   session: PinnedSession
+  selectedSessionId: string | null
   selected: boolean
   onSelect: (id: string) => void
   lane: SessionLane | undefined
   card: SessionCard | undefined
+  lanes?: ReadonlyMap<string, SessionLane>
+  cards?: ReadonlyMap<string, SessionCard>
 }) {
   const running = session.status === 'running'
   const unread = session.status === 'unread'
@@ -76,36 +86,56 @@ function PinnedRow({
     </>
   )
   return (
-    <SessionRow
-      target={{ id: session.id, title: session.title, pinned: true, archived: false, running }}
-      selected={selected}
-      onSelect={onSelect}
-      trailing={
-        lane ? (
-          <span className={cn('shrink-0 text-meta', LANE_TONE[lane])}>{tr(LANE_LABEL[lane])}</span>
-        ) : status.label ? (
-          <StatusLabel status={status} ring={ring} icon />
-        ) : (
-          <SessionMarks
-            running={running}
-            unread={unread}
-            time={session.time}
-            lead={false}
-            status={status}
-            ring={ring}
-          />
-        )
-      }
-    >
-      <StatusHover
-        sessionId={session.id}
-        title={session.title}
-        status={status}
-        card={card}
-        className="flex min-w-0 flex-1 items-center gap-2.5"
+    <div data-session-item={session.id} className="flex min-w-0 flex-col gap-px">
+      <SessionRow
+        target={{ id: session.id, title: session.title, pinned: true, archived: false, running }}
+        selected={selected}
+        onSelect={onSelect}
+        trailing={
+          lane ? (
+            <span className={cn('shrink-0 text-meta', LANE_TONE[lane])}>{tr(LANE_LABEL[lane])}</span>
+          ) : status.label ? (
+            <StatusLabel status={status} ring={ring} icon />
+          ) : (
+            <SessionMarks
+              running={running}
+              unread={unread}
+              time={session.time}
+              lead={false}
+              status={status}
+              ring={ring}
+            />
+          )
+        }
       >
-        {content}
-      </StatusHover>
-    </SessionRow>
+        <StatusHover
+          sessionId={session.id}
+          title={session.title}
+          status={status}
+          card={card}
+          className="flex min-w-0 flex-1 items-center gap-2.5"
+        >
+          {content}
+        </StatusHover>
+      </SessionRow>
+      {!!session.childSessions?.length && (
+        <SubsessionGroup
+          parentId={session.id}
+          sessions={session.childSessions}
+          renderSession={child => (
+            <PinnedRow
+              session={child}
+              selectedSessionId={selectedSessionId}
+              selected={child.id === selectedSessionId}
+              onSelect={onSelect}
+              lane={lanes?.get(child.id)}
+              card={cards?.get(child.id)}
+              lanes={lanes}
+              cards={cards}
+            />
+          )}
+        />
+      )}
+    </div>
   )
 }

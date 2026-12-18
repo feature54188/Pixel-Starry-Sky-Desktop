@@ -26,19 +26,27 @@ export function filterProjects(
   return projects
     .map(p => ({
       ...p,
-      sessions: p.sessions.filter(s => laneMatches(lanes.get(s.id), filter)),
+      sessions: filterSessions(p.sessions, lanes, filter),
       archived: [],
       expanded: true,
     }))
     .filter(p => p.sessions.length > 0)
 }
 
-export function filterSessions<T extends { id: string }>(
+export function filterSessions<T extends { id: string; childSessions?: { id: string }[] }>(
   sessions: readonly T[],
   lanes: ReadonlyMap<string, SessionLane>,
   filter: RunFilter,
 ): T[] {
-  return sessions.filter(s => laneMatches(lanes.get(s.id), filter))
+  const result: T[] = []
+  for (const session of sessions) {
+    const childSessions = session.childSessions?.filter(child => laneMatches(lanes.get(child.id), filter)) ?? []
+    const matches = laneMatches(lanes.get(session.id), filter)
+    if (matches || childSessions.length) {
+      result.push({ ...session, childSessions: childSessions.length ? childSessions : undefined } as T)
+    }
+  }
+  return result
 }
 
 /**

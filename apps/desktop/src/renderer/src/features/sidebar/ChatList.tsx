@@ -62,10 +62,13 @@ export function ChatList({
         <SessionItem
           key={s.id}
           session={s}
+          selectedSessionId={selectedSessionId}
           selected={s.id === selectedSessionId}
           onSelect={onSelectSession}
           lane={lanes.get(s.id)}
           card={cardById.get(s.id)}
+          lanes={lanes}
+          cards={cardById}
           reason={filtering}
           flipKey={`chat/${s.id}`}
         />

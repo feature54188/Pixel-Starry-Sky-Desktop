@@ -37,7 +37,12 @@ import { ProjectTree } from './ProjectTree'
 import { ChatList } from './ChatList'
 import { openArchiveOld } from './archiveOldData'
 import { arrangeProjects, groupKey } from './projectGroups'
-import { reconcileExpandedScope, sessionOwnerScope, type ExpandedScopeState } from './projectTreeModel'
+import {
+  reconcileExpandedScope,
+  sessionOwnerScope,
+  sessionTreeCount,
+  type ExpandedScopeState,
+} from './projectTreeModel'
 import { RecentItem } from './RecentItem'
 import { RunStatusPill } from './RunStatusPill'
 import { cardsOf, filterProjects, filterSessions, lanesOf, useScrollFade, type RunFilter } from './runFilter'
@@ -223,7 +228,7 @@ export function Sidebar({ selectedSessionId, onSelectSession }: SidebarProps) {
         {isLive && (shownChats.length > 0 || (!runFilter && chatsArchived.length > 0)) && (
           <SidebarSection
             title={tr('sidebar.Sidebar.chats')}
-            count={chats.length || undefined}
+            count={sessionTreeCount(chats) || undefined}
             action={
               <IconButton
                 icon={MessageSquarePlus}

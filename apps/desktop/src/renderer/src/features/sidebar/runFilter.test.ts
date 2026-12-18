@@ -42,4 +42,22 @@ describe('侧栏按状态筛选', () => {
   it('置顶的会话同样筛', () => {
     expect(filterSessions([{ id: 'run' }, { id: 'ask' }, { id: 'idle' }], lanes, 'running')).toEqual([{ id: 'run' }])
   })
+
+  it('活动子会话筛选时保留父行，只带出命中的子项', () => {
+    const parent = {
+      id: 'parent',
+      title: 'parent',
+      status: 'idle' as const,
+      childSessions: [
+        { id: 'run', title: 'run', status: 'running' as const, taskState: 'running' as const },
+        { id: 'ask', title: 'ask', status: 'running' as const, taskState: 'waiting' as const },
+      ],
+    }
+    expect(filterSessions([parent], lanes, 'running')).toEqual([
+      { ...parent, childSessions: [parent.childSessions[0]] },
+    ])
+    expect(filterSessions([parent], lanes, 'waiting')).toEqual([
+      { ...parent, childSessions: [parent.childSessions[1]] },
+    ])
+  })
 })

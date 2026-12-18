@@ -60,6 +60,8 @@ export function sidebarData(
     id: s.record.id,
     title: s.record.title,
     status: status(s),
+    taskState: s.state,
+    ...(s.record.delegationParentId ? { delegationParentId: s.record.delegationParentId } : {}),
     time: time(s.record.updatedAt),
     archivedAt: s.record.archivedAt ?? null,
     bottomedAt: s.record.bottomedAt ?? null,
@@ -81,13 +83,17 @@ export function sidebarData(
       const { projectId } = s.record
       return order === 'pinned' ? { ...item, project: nameOf(projectId), projectId } : item
     })
-    return nestBranches(rows.sort(order === 'pinned' ? pinnedOrder : bottomOrder), id => {
+    const nested = nestBranches(rows.sort(order === 'pinned' ? pinnedOrder : bottomOrder), id => {
       const record = records.get(id)
       if (!record) return null
       const parent = record.delegationParentId || (record.branch && record.forkedFrom?.sessionId)
       // 置顶分组可能同时包含多个项目
       return parent && records.get(parent)?.projectId === record.projectId ? parent : null
     })
+    return groupDelegatedSessions(
+      nested,
+      (child, parent) => records.get(child)?.projectId === records.get(parent)?.projectId,
+    )
   }
   const chats = grouped(active.filter(s => isChatProject(s.record.projectId) && !s.record.pinnedAt))
   const chatsArchived = grouped(sessions.filter(s => isChatProject(s.record.projectId) && s.record.archivedAt))
@@ -105,7 +111,18 @@ export function sidebarData(
       archived: grouped(list.filter(s => s.record.archivedAt)),
     }
   })
+  // 最近任务不重复展示已由可见主会话承接的调度子会话。先筛掉这些子项，再沿用原有的前 8 条和置底排序规则。
+  const projectIds = new Set(projects.map(project => project.id))
+  const visibleParentProjects = new Map(
+    active
+      .filter(s => !!s.record.pinnedAt || isChatProject(s.record.projectId) || projectIds.has(s.record.projectId))
+      .map(s => [s.record.id, s.record.projectId]),
+  )
   const recent = active
+    .filter(s => {
+      const parentId = s.record.delegationParentId
+      return !parentId || visibleParentProjects.get(parentId) !== s.record.projectId
+    })
     .slice(0, 8)
     .map(s => ({
       ...row(s),
@@ -125,6 +142,42 @@ export function sidebarData(
     pinned,
     recent,
   }
+}
+
+/**
+ * 同一可见列表内的调度子会话折入父会话。父会话缺席（归档、置顶、筛选或不同列表）时，
+ * 子会话仍作为普通行保留。分支树的缩进已由 nestBranches 处理，折入后重置子行相对深度。
+ */
+function groupDelegatedSessions(
+  rows: PinnedSession[],
+  sameProject: (childId: string, parentId: string) => boolean,
+): PinnedSession[] {
+  const byId = new Map(rows.map(row => [row.id, row]))
+  const children = new Map<string, PinnedSession[]>()
+  const roots: PinnedSession[] = []
+  for (const row of rows) {
+    const candidate = row.delegationParentId ? byId.get(row.delegationParentId) : undefined
+    const parent = candidate && sameProject(row.id, candidate.id) ? candidate : undefined
+    if (parent && parent.id !== row.id) {
+      const siblings = children.get(parent.id)
+      if (siblings) siblings.push(row)
+      else children.set(parent.id, [row])
+    } else roots.push(row)
+  }
+  const attach = (row: PinnedSession): PinnedSession => {
+    const childSessions = children.get(row.id)
+    if (!childSessions?.length) return row
+    return {
+      ...row,
+      childSessions: childSessions.map(child =>
+        attach({
+          ...child,
+          ...(child.branch ? { branch: { ...child.branch, depth: 0 } } : {}),
+        }),
+      ),
+    }
+  }
+  return roots.map(attach)
 }
 /** 侧栏标签：分支（副本里）/ 同目录 / 已合并 */
 function branchTag(b: NonNullable<SessionSummary['record']['branch']>): 'copy' | 'shared' | 'merged' {

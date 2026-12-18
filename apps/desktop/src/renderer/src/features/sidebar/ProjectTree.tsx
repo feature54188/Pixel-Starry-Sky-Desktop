@@ -40,11 +40,13 @@ import { openArchivedDelete } from './archivedDeleteData'
 import {
   ARCHIVED_PAGE,
   extraConversations,
+  flattenSessions,
   foldChannels,
   needsYou,
   nextBatchCount,
   projectCounts,
   projectFolders,
+  sessionTreeCount,
   visibleArchived,
   type ExpandedScopeState,
 } from './projectTreeModel'
@@ -328,10 +330,13 @@ export function ProjectTree({
       <SessionItem
         key={s.id}
         session={s}
+        selectedSessionId={selectedSessionId}
         selected={s.id === selectedSessionId}
         onSelect={onSelectSession}
         lane={lanes.get(s.id)}
         card={cardById.get(s.id)}
+        lanes={lanes}
+        cards={cardById}
         reason={filtering}
         flipKey={`${p.id}/${s.id}`}
         inChannel={inChannel}
@@ -379,16 +384,28 @@ export function ProjectTree({
               // 收起时也露出来：等你处理的、当前打开的
               const members = opened
                 ? row.sessions
-                : row.sessions.filter(s => s.id === selectedSessionId || needsYou(lanes.get(s.id)))
+                : row.sessions.filter(
+                    s =>
+                      s.id === selectedSessionId ||
+                      needsYou(lanes.get(s.id)) ||
+                      s.childSessions?.some(
+                        child =>
+                          child.id === selectedSessionId ||
+                          (child.taskState !== undefined && child.taskState !== 'idle') ||
+                          needsYou(lanes.get(child.id)),
+                      ),
+                  )
               return (
                 <div key={key} data-channel-fold-group={row.name} className="flex flex-col gap-px">
                   <ChannelFoldRow
                     name={row.name}
-                    count={row.sessions.length}
+                    count={sessionTreeCount(row.sessions)}
                     running={row.running}
                     waiting={row.waiting}
                     time={row.sessions.find(s => s.time)?.time}
-                    unread={row.sessions.some(s => s.status === 'unread' || lanes.get(s.id) === 'unread')}
+                    unread={flattenSessions(row.sessions).some(
+                      s => s.status === 'unread' || lanes.get(s.id) === 'unread',
+                    )}
                     open={opened}
                     onClick={() => setChannelOpen(state => ({ ...state, [key]: !opened }))}
                   />
@@ -730,14 +747,14 @@ function ProjectStatus({
   running: number
   waiting: number
 }) {
+  const count = sessionTreeCount(project.sessions)
   if (running || waiting) return <StatusPills running={running} waiting={waiting} />
-  if (!project.sessions.length)
-    return <span className="shrink-0 pr-1 text-meta text-fg-faint">{tr('sidebar.tree.empty')}</span>
+  if (!count) return <span className="shrink-0 pr-1 text-meta text-fg-faint">{tr('sidebar.tree.empty')}</span>
   if (open) return null
   const time = project.sessions[0]?.time
   return (
     <span className="shrink-0 pr-1 text-meta text-fg-faint">
-      {time ? tr('sidebar.tree.summary', { count: project.sessions.length, time }) : project.sessions.length}
+      {time ? tr('sidebar.tree.summary', { count, time }) : count}
     </span>
   )
 }
@@ -771,9 +788,10 @@ export function ArchivedRows({
   const settings = useSettings()
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null)
   if (!archived.length) return null
+  const allArchived = flattenSessions(archived)
   const { shown, hidden: more } = open ? visibleArchived(archived, limit, selectedSessionId) : { shown: [], hidden: 0 }
   // 设置 › 存储 只管本机的会话：远端机器上的不给「在设置里挑着删」
-  const local = machineOf(archived[0].id) === 'local'
+  const local = machineOf(allArchived[0].id) === 'local'
   return (
     <>
       <div
@@ -790,7 +808,12 @@ export function ArchivedRows({
           setMenu({ x: rect.left + 28, y: rect.bottom + 2 })
         }}
       >
-        <MoreRow icon label={tr('session.archivedCount', { count: archived.length })} open={open} onClick={onToggle} />
+        <MoreRow
+          icon
+          label={tr('session.archivedCount', { count: allArchived.length })}
+          open={open}
+          onClick={onToggle}
+        />
         <button
           type="button"
           aria-haspopup="menu"
@@ -820,7 +843,7 @@ export function ArchivedRows({
               run: () =>
                 openArchivedDelete({
                   scope,
-                  sessions: archived.map(s => ({ id: s.id, title: s.title, time: s.time })),
+                  sessions: allArchived.map(s => ({ id: s.id, title: s.title, time: s.time })),
                 }),
             },
             ...(local
@@ -840,6 +863,7 @@ export function ArchivedRows({
         <SessionItem
           key={session.id}
           session={session}
+          selectedSessionId={selectedSessionId}
           selected={session.id === selectedSessionId}
           onSelect={onSelectSession}
         />

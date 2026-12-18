@@ -10,21 +10,41 @@ export const needsYou = (lane: SessionLane | undefined): lane is NeedsYouLane =>
 
 /** 项目标题上的汇总：在跑几个、等你几个 */
 export function projectCounts(
-  sessions: readonly Pick<Session, 'id' | 'status'>[],
+  sessions: readonly (Pick<Session, 'id' | 'status'> & Partial<Pick<Session, 'childSessions'>>)[],
   lanes: ReadonlyMap<string, SessionLane>,
 ): { running: number; waiting: number } {
   let running = 0,
     waiting = 0
-  for (const s of sessions) {
+  const count = (s: Pick<Session, 'id' | 'status'> & Partial<Pick<Session, 'childSessions'>>): void => {
     const lane = lanes.get(s.id)
     if (needsYou(lane)) waiting++
     else if (lane === 'running' || s.status === 'running') running++
+    for (const child of s.childSessions ?? []) count(child)
   }
+  for (const s of sessions) count(s)
   return { running, waiting }
 }
 
 /** 每个项目先列这么多个对话 */
 export const SHOWN_SESSIONS = 5
+
+/** 扁平计数或批量操作需要把折入父行的子会话还原为同一层。 */
+export function flattenSessions(sessions: readonly Session[]): Session[] {
+  return sessions.flatMap(session => [session, ...flattenSessions(session.childSessions ?? [])])
+}
+
+export const sessionTreeCount = (sessions: readonly Session[]): number => flattenSessions(sessions).length
+
+/** 活动子会话变化时只响应新增活动项或活动项清零，保留用户对当前展开状态的手动选择。 */
+export function reconcileSubsessionOpen(
+  open: boolean,
+  previousActive: readonly string[],
+  nextActive: readonly string[],
+): boolean {
+  if (nextActive.some(id => !previousActive.includes(id))) return true
+  if (previousActive.length > 0 && nextActive.length === 0) return false
+  return open
+}
 
 /** 分批展开的步进基数：第 1 次 +10、第 2 次 +20、第 3 次 +30…（总额外数 10、30、60、100、150、210…） */
 export const PAGE_STEP = 10
@@ -48,7 +68,7 @@ export function nextBatchCount(pages: number, hidden: number): number {
  * all 为 true（Shift+点击全部展开或按状态筛选时）全部列出；
  * additional > 0 时，从原本藏起来的对话里按时间顺序额外多露 additional 个（不会被原本就露出来的运行中会话吃掉名额）。
  */
-export function visibleSessions<T extends Pick<Session, 'id' | 'status'>>(
+export function visibleSessions<T extends Pick<Session, 'id' | 'status'> & Partial<Pick<Session, 'childSessions'>>>(
   sessions: readonly T[],
   options: { all: boolean; additional?: number; selected: string | null; lanes: ReadonlyMap<string, SessionLane> },
 ): { shown: T[]; hidden: number } {
@@ -60,8 +80,15 @@ export function visibleSessions<T extends Pick<Session, 'id' | 'status'>>(
   const shown: T[] = []
   for (let i = 0; i < sessions.length; i++) {
     const s = sessions[i]
+    const childVisible = (s.childSessions ?? []).some(
+      child =>
+        child.id === options.selected ||
+        child.status !== 'idle' ||
+        (child.taskState !== undefined && child.taskState !== 'idle') ||
+        options.lanes.has(child.id),
+    )
     const pinnedVisible =
-      i < SHOWN_SESSIONS || s.id === options.selected || s.status !== 'idle' || options.lanes.has(s.id)
+      i < SHOWN_SESSIONS || s.id === options.selected || childVisible || s.status !== 'idle' || options.lanes.has(s.id)
     if (pinnedVisible) {
       shown.push(s)
     } else if (budget > 0) {
@@ -86,11 +113,21 @@ export function sessionOwnerScope(
   if (!selectedSessionId) return null
   if (chats.some(s => s.id === selectedSessionId) || chatsArchived.some(s => s.id === selectedSessionId)) return 'chat'
   for (const p of projects) {
-    if (p.sessions.some(s => s.id === selectedSessionId) || p.archived?.some(s => s.id === selectedSessionId)) {
+    if (
+      includesSession(p.sessions, selectedSessionId) ||
+      (p.archived && includesSession(p.archived, selectedSessionId))
+    ) {
       return p.id
     }
   }
   return null
+}
+
+function includesSession(
+  sessions: readonly (Pick<Session, 'id'> & Partial<Pick<Session, 'childSessions'>>)[],
+  id: string,
+): boolean {
+  return sessions.some(s => s.id === id || (s.childSessions && includesSession(s.childSessions, id)))
 }
 
 export interface ExpandedScopeState {
@@ -128,13 +165,15 @@ export function reconcileExpandedScope(
 export const ARCHIVED_PAGE = 50
 
 /** 已归档的先列前 limit 个；当前打开的那个在后面也列出来 */
-export function visibleArchived<T extends Pick<Session, 'id'>>(
+export function visibleArchived<T extends { id: string; childSessions?: { id: string }[] }>(
   archived: readonly T[],
   limit: number,
   selected: string | null,
 ): { shown: T[]; hidden: number } {
   if (archived.length <= limit) return { shown: [...archived], hidden: 0 }
-  const shown = archived.filter((s, i) => i < limit || s.id === selected)
+  const shown = archived.filter(
+    (s, i) => i < limit || s.id === selected || s.childSessions?.some(child => child.id === selected),
+  )
   return { shown, hidden: archived.length - shown.length }
 }
 
@@ -157,7 +196,7 @@ export type FoldEntry<T> =
  * 「先列 5 个」只算项目自己的对话（visibleSessions），频道行不占名额。
  * hidden / own 是项目自己的对话收起了几个、一共几个；channelOf 返回 null 的会话照常列
  */
-export function foldChannels<T extends Pick<Session, 'id' | 'status'>>(
+export function foldChannels<T extends Pick<Session, 'id' | 'status'> & Partial<Pick<Session, 'childSessions'>>>(
   sessions: readonly T[],
   options: {
     channelOf: (id: string) => string | null

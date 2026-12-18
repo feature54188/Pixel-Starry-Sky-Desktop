@@ -8,6 +8,7 @@ import type {
   TeamInfo,
   TeamsConnection,
 } from '../../../shared/types/channels'
+import type { SessionState } from '@pixelsky/protocol'
 
 export type SessionStatus = 'idle' | 'running' | 'unread'
 
@@ -21,6 +22,12 @@ export interface Session {
   status: SessionStatus
   /** 右侧时间，例如「刚刚」「3天」 */
   time?: string
+  /** 原始引擎状态，区分空闲和启动中 / 运行中 / 等待确认 */
+  taskState?: SessionState
+  /** 调度子会话的父级；仅在父会话位于同一侧栏列表时折入 childSessions */
+  delegationParentId?: string
+  /** 此父会话同一侧栏列表中的调度子会话 */
+  childSessions?: Session[]
   /** 侧栏分支或调度子会话的显示层级和标签 */
   branch?: { depth: number; tag: 'copy' | 'shared' | 'merged' | 'delegation' }
 }

@@ -344,7 +344,7 @@ describe('侧栏调度子会话', () => {
       state: 'idle',
     }) as SessionSummary
 
-  it('新旧子任务紧跟主会话，保留同级顺序和最近记录的时间顺序', () => {
+  it('同一列表中的新旧子任务折入主会话，保留子任务顺序和最近记录顺序', () => {
     const sessions = [
       rec('new', 9, { delegationParentId: 'main', delegationPermission: 'inherit' }),
       rec('other', 8),
@@ -354,16 +354,65 @@ describe('侧栏调度子会话', () => {
     ]
     const data = sidebarData(projects, sessions, {}, String)
     const rows = data.projects[0].sessions
-    expect(rows.map(r => [r.id, r.branch?.depth ?? null, r.branch?.tag ?? null])).toEqual([
-      ['other', null, null],
-      ['main', null, null],
-      ['new', 1, 'delegation'],
-      ['old', 1, 'delegation'],
-      ['manual', 1, 'delegation'],
+    expect(rows.map(r => r.id)).toEqual(['other', 'main'])
+    expect(rows[1].childSessions?.map(r => [r.id, r.branch?.depth ?? null, r.branch?.tag ?? null])).toEqual([
+      ['new', 0, 'delegation'],
+      ['old', 0, 'delegation'],
+      ['manual', 0, 'delegation'],
     ])
-    expect(data.recent.map(r => r.id)).toEqual(['new', 'other', 'old', 'main', 'manual'])
+    expect(data.recent.map(r => r.id)).toEqual(['other', 'main'])
     expect(sessions[0].record.branch).toBeUndefined()
     expect(sessions[0].record.forkedFrom).toBeUndefined()
+  })
+
+  it('同组父会话只输出一次，子任务保留 waiting / starting 状态', () => {
+    const sessions = [
+      { ...rec('waiting', 9, { delegationParentId: 'main' }), state: 'waiting' },
+      { ...rec('ended', 8, { delegationParentId: 'main' }), state: 'idle' },
+      { ...rec('main', 7), state: 'idle' },
+      { ...rec('starting', 6, { delegationParentId: 'main' }), state: 'starting' },
+    ] as SessionSummary[]
+    const rows = sidebarData(projects, sessions, {}, String).projects[0].sessions
+    expect(rows.map(row => row.id)).toEqual(['main'])
+    expect(rows[0].childSessions?.map(child => [child.id, child.taskState])).toEqual([
+      ['waiting', 'waiting'],
+      ['ended', 'idle'],
+      ['starting', 'starting'],
+    ])
+  })
+
+  it('最近任务省略项目、聊天或置顶中可见父会话的同项目子项，保留孤儿和不可见父项的子项', () => {
+    const sessions = [
+      rec('child-project', 140, { delegationParentId: 'parent-project' }),
+      rec('child-chat', 139, { projectId: 'chat', delegationParentId: 'parent-chat' }),
+      rec('child-pinned', 138, { delegationParentId: 'parent-pinned' }),
+      rec('orphan', 137, { delegationParentId: 'removed' }),
+      rec('child-archived-parent', 136, { delegationParentId: 'parent-archived' }),
+      rec('child-cross-project', 135, { delegationParentId: 'parent-cross' }),
+      rec('child-hidden-parent', 134, { projectId: 'missing-project', delegationParentId: 'parent-hidden' }),
+      rec('child-removed-parent', 133, { delegationParentId: 'parent-removed' }),
+      rec('parent-project', 30),
+      rec('parent-chat', 29, { projectId: 'chat' }),
+      rec('parent-pinned', 28, { pinnedAt: 1 }),
+      rec('parent-archived', 27, { archivedAt: 1 }),
+      rec('parent-cross', 26, { projectId: 'q' }),
+      rec('parent-hidden', 25, { projectId: 'missing-project' }),
+    ]
+    const data = sidebarData(projects, sessions, {}, String)
+
+    expect(data.projects[0].sessions.map(row => row.id)).toContain('parent-project')
+    expect(data.chats.map(row => row.id)).toContain('parent-chat')
+    expect(data.pinned.map(row => row.id)).toContain('parent-pinned')
+    expect(data.recent.map(row => row.id)).toEqual([
+      'orphan',
+      'child-archived-parent',
+      'child-cross-project',
+      'child-hidden-parent',
+      'child-removed-parent',
+      'parent-project',
+      'parent-chat',
+      'parent-pinned',
+    ])
   })
 
   it('真实分支和子任务可以按实际父子关系混排', () => {
@@ -390,9 +439,9 @@ describe('侧栏调度子会话', () => {
       ['other', null, null],
       ['main', null, null],
       ['branch', 1, 'shared'],
-      ['worker', 2, 'delegation'],
       ['nested', 3, 'shared'],
     ])
+    expect(rows.find(r => r.id === 'branch')?.childSessions?.map(r => r.id)).toEqual(['worker'])
   })
 
   it('上级归档、置顶或移除时独立显示，同组归档后重新嵌套', () => {
@@ -410,9 +459,9 @@ describe('侧栏调度子会话', () => {
       ['missing', 0, 'delegation'],
       ['separate', 0, 'delegation'],
     ])
-    expect(data.projects[0].archived?.map(r => [r.id, r.branch?.depth ?? null])).toEqual([
-      ['archived', null],
-      ['archivedChild', 1],
+    expect(data.projects[0].archived?.map(r => r.id)).toEqual(['archived'])
+    expect(data.projects[0].archived?.[0].childSessions?.map(r => [r.id, r.branch?.depth ?? null])).toEqual([
+      ['archivedChild', 0],
     ])
     expect(data.pinned.map(r => r.id)).toEqual(['pin'])
   })
@@ -425,30 +474,27 @@ describe('侧栏调度子会话', () => {
       rec('parentP', 6, { title: '主会话' }),
     ]
     const data = sidebarData(projects, sessions, {}, String)
-    expect(data.projects[0].sessions.map(r => [r.id, r.branch?.depth ?? null])).toEqual([
-      ['parentP', null],
-      ['childP', 1],
-    ])
+    expect(data.projects[0].sessions.map(r => [r.id, r.branch?.depth ?? null])).toEqual([['parentP', null]])
+    expect(data.projects[0].sessions[0].childSessions?.map(r => r.id)).toEqual(['childP'])
     expect(data.projects[1].sessions.map(r => [r.id, r.branch?.depth ?? null])).toEqual([
       ['childQ', 0],
       ['parentQ', null],
     ])
   })
 
-  it('置顶列表只嵌套同项目的父子，保留项目信息且不重复列入项目', () => {
+  it('置顶列表只折入同项目的父子，保留孤儿和项目信息且不重复列入项目', () => {
     const sessions = [
       rec('worker', 9, { pinnedAt: 3, delegationParentId: 'main' }),
       rec('foreign', 8, { projectId: 'q', pinnedAt: 2, delegationParentId: 'main' }),
       rec('main', 7, { pinnedAt: 1 }),
     ]
     const data = sidebarData(projects, sessions, {}, String)
-    const ids = data.pinned.map(r => r.id)
-    expect(ids).toHaveLength(3)
-    expect(ids.indexOf('worker')).toBe(ids.indexOf('main') + 1)
-    expect(data.pinned.find(r => r.id === 'worker')).toMatchObject({
+    expect(data.pinned.map(r => r.id)).toEqual(['foreign', 'main'])
+    expect(data.pinned.find(r => r.id === 'main')?.childSessions?.map(r => r.id)).toEqual(['worker'])
+    expect(data.pinned.find(r => r.id === 'main')?.childSessions?.[0]).toMatchObject({
       projectId: 'p',
       project: '项目',
-      branch: { depth: 1, tag: 'delegation' },
+      branch: { depth: 0, tag: 'delegation' },
     })
     expect(data.pinned.find(r => r.id === 'foreign')).toMatchObject({
       projectId: 'q',
@@ -470,12 +516,12 @@ describe('侧栏调度子会话', () => {
     expect(data.chats.map(r => [r.id, r.branch?.depth ?? null, r.branch?.tag ?? null])).toEqual([
       ['other', null, null],
       ['main', null, null],
-      ['worker', 1, 'delegation'],
       ['orphan', 0, 'delegation'],
     ])
-    expect(data.chatsArchived.map(r => [r.id, r.branch?.depth ?? null])).toEqual([
-      ['archived', null],
-      ['archivedChild', 1],
+    expect(data.chats.find(r => r.id === 'main')?.childSessions?.map(r => r.id)).toEqual(['worker'])
+    expect(data.chatsArchived.map(r => [r.id, r.branch?.depth ?? null])).toEqual([['archived', null]])
+    expect(data.chatsArchived[0].childSessions?.map(r => [r.id, r.branch?.depth ?? null])).toEqual([
+      ['archivedChild', 0],
     ])
   })
 
@@ -491,6 +537,7 @@ describe('侧栏调度子会话', () => {
       ['main', 7],
     ])
     const data = sidebarData(projects, sessions, {}, String, frozen)
-    expect(data.projects[0].sessions.map(r => r.id)).toEqual(['main', 'second', 'first'])
+    expect(data.projects[0].sessions.map(r => r.id)).toEqual(['main'])
+    expect(data.projects[0].sessions[0].childSessions?.map(r => r.id)).toEqual(['second', 'first'])
   })
 })

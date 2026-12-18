@@ -131,6 +131,38 @@ describe('engine store 快照释放', () => {
     expect(store.getEngineState().unread.a).toBe(true)
   })
 
+  it('子会话快照仍在时，turn_completed 清除已有未读', async () => {
+    const store = await setup()
+    onEvent(
+      listEvent(
+        IDS.map(id =>
+          summary(id, id === 'a' ? { record: { ...summary(id).record, delegationParentId: 'parent' } } : {}),
+        ),
+      ),
+    )
+    await store.openSession('a')
+    store.markSessionUnread('a', true)
+    onEvent(ev('a', 1, { type: 'turn_completed' }))
+    expect(store.getEngineState().unread.a).toBeUndefined()
+  })
+
+  it('子会话快照释放后，turn_completed 仍清除已有未读', async () => {
+    const store = await setup()
+    await openAndRelease(store, IDS)
+    vi.advanceTimersByTime(3000)
+    onEvent(
+      listEvent(
+        IDS.map(id =>
+          summary(id, id === 'a' ? { record: { ...summary(id).record, delegationParentId: 'parent' } } : {}),
+        ),
+      ),
+    )
+    store.markSessionUnread('a', true)
+    onEvent(ev('a', 1, { type: 'turn_completed' }))
+    expect(store.getEngineState().snapshots.a).toBeUndefined()
+    expect(store.getEngineState().unread.a).toBeUndefined()
+  })
+
   it('标签里报过的会话也标；两者都不是的不标；正在看的不标', async () => {
     const store = await setup()
     store.noteTabSessions(['b'])

@@ -3,10 +3,12 @@ import type { SessionLane } from '@/features/board/sessionLanes'
 import {
   ARCHIVED_PAGE,
   extraConversations,
+  flattenSessions,
   foldChannels,
   nextBatchCount,
   projectCounts,
   projectFolders,
+  reconcileSubsessionOpen,
   reconcileExpandedScope,
   sessionOwnerScope,
   visibleArchived,
@@ -33,6 +35,26 @@ describe('项目标题的状态数', () => {
     ]
     expect(projectCounts(sessions, lanes)).toEqual({ running: 2, waiting: 2 })
   })
+
+  it('折入父会话的活动子项仍计入项目标题状态', () => {
+    expect(projectCounts([{ ...session('parent'), childSessions: [session('child', 'running')] }], new Map())).toEqual({
+      running: 1,
+      waiting: 0,
+    })
+  })
+})
+
+describe('调度子任务折叠状态', () => {
+  it('新活动子任务自动展开，最后一个结束时收起', () => {
+    expect(reconcileSubsessionOpen(false, ['a'], ['a', 'b'])).toBe(true)
+    expect(reconcileSubsessionOpen(true, ['a'], [])).toBe(false)
+  })
+
+  it('非最后一个子任务结束或没有状态变化时保留手动折叠', () => {
+    expect(reconcileSubsessionOpen(false, ['a', 'b'], ['b'])).toBe(false)
+    expect(reconcileSubsessionOpen(false, ['a'], ['a'])).toBe(false)
+    expect(reconcileSubsessionOpen(true, [], [])).toBe(true)
+  })
 })
 
 describe('先列哪几个对话', () => {
@@ -52,6 +74,15 @@ describe('先列哪几个对话', () => {
     const { shown, hidden } = visibleSessions(list, { all: false, selected: 's8', lanes })
     expect(shown.map(s => s.id)).toEqual(['s0', 's1', 's2', 's3', 's4', 's6', 's7', 's8'])
     expect(hidden).toBe(1)
+  })
+
+  it('父会话在前五项外时，活动或选中的子会话仍能带出父组', () => {
+    const list = [...sessions.slice(0, 8), { ...session('parent'), childSessions: [session('worker', 'running')] }]
+    const { shown } = visibleSessions(list, { all: false, selected: null, lanes: none })
+    expect(shown.map(s => s.id)).toContain('parent')
+    expect(visibleSessions(list, { all: false, selected: 'worker', lanes: none }).shown.map(s => s.id)).toContain(
+      'parent',
+    )
   })
 
   it('点了「还有 N 个」全部列出', () => {
@@ -89,6 +120,16 @@ describe('先列哪几个对话', () => {
     const all = visibleSessions(many, { all: false, additional: extraConversations(Infinity), selected: 's35', lanes })
     expect(all.shown).toHaveLength(40)
     expect(all.hidden).toBe(0)
+  })
+})
+
+describe('折入父行的子会话计数', () => {
+  it('可在项目和归档总数或批量操作时恢复扁平会话集合', () => {
+    const parent = {
+      ...session('parent'),
+      childSessions: [{ ...session('worker'), childSessions: [session('nested')] }],
+    }
+    expect(flattenSessions([parent]).map(s => s.id)).toEqual(['parent', 'worker', 'nested'])
   })
 })
 
@@ -195,6 +236,12 @@ describe('已归档先列几个', () => {
     const { shown, hidden } = visibleArchived(archived, ARCHIVED_PAGE, 'a99')
     expect(shown.at(-1)?.id).toBe('a99')
     expect(hidden).toBe(120 - ARCHIVED_PAGE - 1)
+  })
+  it('当前打开的已归档子会话会带出其父行', () => {
+    const list = [...archived.slice(0, 51), { id: 'parent', childSessions: [{ id: 'child' }] }]
+    const { shown, hidden } = visibleArchived(list, ARCHIVED_PAGE, 'child')
+    expect(shown.at(-1)?.id).toBe('parent')
+    expect(hidden).toBe(1)
   })
 })
 

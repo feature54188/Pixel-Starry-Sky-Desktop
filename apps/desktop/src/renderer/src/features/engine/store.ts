@@ -165,22 +165,38 @@ function pickProject(projects: ProjectRecord[], sessions: SessionSummary[], curr
 
 function applySessionEvent(e: HostEvent & { kind: 'session' }): void {
   const id = e.sessionId
+  const snap = state.snapshots[id]
+  const isDelegatedChild =
+    e.event.type === 'turn_completed' &&
+    (!!state.sessions.find(s => s.record.id === id)?.record.delegationParentId || !!snap?.record.delegationParentId)
+  const clearChildUnread = (): void => {
+    if (!isDelegatedChild || !state.unread[id]) return
+    const unread = { ...state.unread }
+    delete unread[id]
+    set({ unread })
+  }
   if (opening[id]) {
+    clearChildUnread()
     opening[id].push({ seq: e.seq, event: e })
     return
   }
-  const snap = state.snapshots[id]
   if (!snap) {
     // 快照被释放（或标签启动时没挂载）的会话：事件丢掉，但跑完了照样标「有新回复」
-    if (e.event.type === 'turn_completed' && everOpened.has(id) && !viewing.has(id) && !state.unread[id])
+    if (isDelegatedChild) clearChildUnread()
+    else if (e.event.type === 'turn_completed' && everOpened.has(id) && !viewing.has(id) && !state.unread[id])
       set({ unread: { ...state.unread, [id]: true } })
     return
   }
   if (e.seq <= (seqs[id] ?? 0)) return
   seqs[id] = e.seq
   const next = reduce(snap, e.event)
-  const unread =
-    e.event.type === 'turn_completed' && !viewing.has(id) ? { ...state.unread, [id]: true as const } : state.unread
+  let unread = state.unread
+  if (isDelegatedChild) {
+    if (unread[id]) {
+      unread = { ...unread }
+      delete unread[id]
+    }
+  } else if (e.event.type === 'turn_completed' && !viewing.has(id)) unread = { ...unread, [id]: true }
   // 流式增量合并通知，其余事件（开始 / 完成 / 状态 / 审批…）照旧立刻通知
   set({ snapshots: { ...state.snapshots, [id]: next }, unread }, e.event.type !== 'item_delta')
 }

@@ -9,6 +9,7 @@ import { LANE_LABEL, LANE_TONE } from './RunStatusPill'
 import type { Session } from '@/data'
 import { SessionRow } from './SessionRow'
 import { useSessionChannel } from '@/features/channels/store'
+import { SubsessionGroup } from './SubsessionGroup'
 
 /**
  * 项目下面的对话（docs/ui/sidebar-styles.md「大文件夹」版）：标题和项目名对齐，状态挂在项目文件夹图标正下方，
@@ -17,6 +18,7 @@ import { useSessionChannel } from '@/features/channels/store'
  */
 export function SessionItem({
   session,
+  selectedSessionId,
   selected,
   onSelect,
   lane,
@@ -24,8 +26,11 @@ export function SessionItem({
   reason,
   flipKey,
   inChannel,
+  lanes,
+  cards,
 }: {
   session: Session
+  selectedSessionId: string | null
   selected: boolean
   onSelect: (id: string) => void
   /** 看板 / 胶囊里的分类，决定标题左边的状态 */
@@ -38,80 +43,107 @@ export function SessionItem({
   flipKey?: string
   /** 在频道收成的那一行下面（docs/ui/sidebar-channel-fold.md）：多缩进一级，不再写 # 频道名 */
   inChannel?: boolean
+  /** 分类与状态卡片从列表层一次计算，供折入子任务行复用 */
+  lanes?: ReadonlyMap<string, SessionLane>
+  cards?: ReadonlyMap<string, SessionCard>
 }) {
   useI18n()
+  const itemLane = lane ?? lanes?.get(session.id)
+  const itemCard = card ?? cards?.get(session.id)
   const running = session.status === 'running'
   const unread = session.status === 'unread'
-  const fresh = unread || lane === 'unread'
+  const fresh = unread || itemLane === 'unread'
   // 协作频道派活开出来的会话（docs/ui/channels-phase-b.md §2.4）
   const named = useSessionChannel(session.id)
   const channel = inChannel ? null : named
-  const status = useRowStatus(session.id, { card, running, unread })
+  const status = useRowStatus(session.id, { card: itemCard, running, unread })
   const ring = ringOf(selected)
   return (
-    <SessionRow
-      target={{
-        id: session.id,
-        title: session.title,
-        bottomed: !!session.bottomedAt,
-        pinned: !!session.pinnedAt,
-        archived: !!session.archivedAt,
-        running,
-      }}
-      selected={selected}
-      onSelect={onSelect}
-      flipKey={flipKey}
-      className={session.branch?.depth ? undefined : inChannel ? '[&>button]:pl-[44px]' : '[&>button]:pl-[28px]'}
-      indent={session.branch?.depth ? 28 + Math.min(session.branch.depth, 3) * 14 : undefined}
-      trailing={
-        reason && lane ? (
-          <span className={cn('shrink-0 text-meta', LANE_TONE[lane])}>{tr(LANE_LABEL[lane])}</span>
-        ) : status.label ? (
-          <StatusLabel status={status} ring={ring} />
-        ) : (
-          <SessionMarks running={running} unread={unread} time={session.time} status={status} ring={ring} />
-        )
-      }
-    >
-      {/* 左边那一格；悬停卡挂在整行上（没有图标、PR 图标藏了也能弹） */}
-      <StatusHover
-        sessionId={session.id}
-        title={session.title}
-        status={status}
-        card={card}
-        className="absolute left-[5px] flex w-3.5 items-center justify-center"
+    <div data-session-item={session.id} className="flex min-w-0 flex-col gap-px">
+      <SessionRow
+        target={{
+          id: session.id,
+          title: session.title,
+          bottomed: !!session.bottomedAt,
+          pinned: !!session.pinnedAt,
+          archived: !!session.archivedAt,
+          running,
+        }}
+        selected={selected}
+        onSelect={onSelect}
+        flipKey={flipKey}
+        className={session.branch?.depth ? undefined : inChannel ? '[&>button]:pl-[44px]' : '[&>button]:pl-[28px]'}
+        indent={session.branch?.depth ? 28 + Math.min(session.branch.depth, 3) * 14 : undefined}
+        trailing={
+          reason && itemLane ? (
+            <span className={cn('shrink-0 text-meta', LANE_TONE[itemLane])}>{tr(LANE_LABEL[itemLane])}</span>
+          ) : status.label ? (
+            <StatusLabel status={status} ring={ring} />
+          ) : (
+            <SessionMarks running={running} unread={unread} time={session.time} status={status} ring={ring} />
+          )
+        }
       >
-        {status.mark && <SessionStatusMark status={status} ring={ring} />}
-      </StatusHover>
-      {!!session.branch?.depth && (
-        <span
-          aria-hidden
-          className="-mt-2.5 -mr-1 h-3 w-2.5 shrink-0 rounded-bl-md border-b border-l border-fg-faint/70"
-        />
-      )}
-      <span
-        className={cn(
-          'min-w-0 truncate',
-          !channel && !session.branch && 'flex-1',
-          fresh && 'font-semibold text-accent-fg',
+        {/* 左边那一格；悬停卡挂在整行上（没有图标、PR 图标藏了也能弹） */}
+        <StatusHover
+          sessionId={session.id}
+          title={session.title}
+          status={status}
+          card={itemCard}
+          className="absolute left-[5px] flex w-3.5 items-center justify-center"
+        >
+          {status.mark && <SessionStatusMark status={status} ring={ring} />}
+        </StatusHover>
+        {!!session.branch?.depth && (
+          <span
+            aria-hidden
+            className="-mt-2.5 -mr-1 h-3 w-2.5 shrink-0 rounded-bl-md border-b border-l border-fg-faint/70"
+          />
         )}
-      >
-        {session.title}
-      </span>
-      {session.branch && (
         <span
-          data-branch-tag={session.branch.tag}
           className={cn(
-            'mr-auto inline-flex h-[18px] shrink-0 items-center rounded-full px-1.5 text-[10.5px] font-medium',
-            session.branch.tag === 'copy' || session.branch.tag === 'delegation'
-              ? 'bg-accent-soft text-accent-fg'
-              : 'bg-subtle text-fg-muted',
+            'min-w-0 truncate',
+            !channel && !session.branch && 'flex-1',
+            fresh && 'font-semibold text-accent-fg',
           )}
         >
-          {tr(`branch.tag.${session.branch.tag}`)}
+          {session.title}
         </span>
+        {session.branch && (
+          <span
+            data-branch-tag={session.branch.tag}
+            className={cn(
+              'mr-auto inline-flex h-[18px] shrink-0 items-center rounded-full px-1.5 text-[10.5px] font-medium',
+              session.branch.tag === 'copy' || session.branch.tag === 'delegation'
+                ? 'bg-accent-soft text-accent-fg'
+                : 'bg-subtle text-fg-muted',
+            )}
+          >
+            {tr(`branch.tag.${session.branch.tag}`)}
+          </span>
+        )}
+        {channel && <span className="max-w-[45%] shrink-0 truncate text-meta text-fg-faint"># {channel}</span>}
+      </SessionRow>
+      {!!session.childSessions?.length && (
+        <SubsessionGroup
+          parentId={session.id}
+          sessions={session.childSessions}
+          renderSession={child => (
+            <SessionItem
+              session={child}
+              selectedSessionId={selectedSessionId}
+              selected={child.id === selectedSessionId}
+              onSelect={onSelect}
+              lane={lanes?.get(child.id)}
+              card={cards?.get(child.id)}
+              reason={reason}
+              lanes={lanes}
+              cards={cards}
+              flipKey={flipKey ? `${flipKey}/${child.id}` : child.id}
+            />
+          )}
+        />
       )}
-      {channel && <span className="max-w-[45%] shrink-0 truncate text-meta text-fg-faint"># {channel}</span>}
-    </SessionRow>
+    </div>
   )
 }
