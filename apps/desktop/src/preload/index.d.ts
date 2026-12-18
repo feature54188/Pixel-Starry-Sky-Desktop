@@ -60,6 +60,8 @@ export interface PixelskyBridge {
   subagents: import('../shared/types/subagents').SubagentsBridge
   /** 账号额度（docs/ui/account-quota.md） */
   quota: import('../shared/types/quota').QuotaBridge
+  /** 本机三级记忆提案审批 */
+  memory: import('../shared/types/memory-proposals').MemoryBridge
   /** AI 写提交信息（docs/ui/ai-commit-codex-warnings-history.md §2） */
   ai: import('./ai').AiBridge
   /** AI 审查结果（主进程存，docs/mobile-app.md §15.5） */

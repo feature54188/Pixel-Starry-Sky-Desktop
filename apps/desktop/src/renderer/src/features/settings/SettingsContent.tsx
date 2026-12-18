@@ -78,6 +78,7 @@ import { AssistSection } from './AssistSection'
 import { ProjectsSection } from './projects/ProjectsSection'
 import { StorageSection } from '../storage/StorageSection'
 import { DataLocationRow } from '../storage/DataLocationRow'
+import { MemoryProposalsSection } from './MemoryProposalsSection'
 import { SubagentsSection } from './SubagentsSection'
 import { AgentsSection } from './AgentsSection'
 import { leaveSettings, UnsavedLeaveDialog } from './unsavedEdits'
@@ -800,6 +801,9 @@ export function SettingsContent({
                     <SettingGroup className="mt-5">
                       <DataLocationRow />
                     </SettingGroup>
+                    <div className="mt-5">
+                      <MemoryProposalsSection />
+                    </div>
                   </>
                 ) : section === 'general' ? (
                   <GeneralSection />

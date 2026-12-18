@@ -73,4 +73,29 @@ describe('扩展准备', () => {
     expect(packServers).toHaveProperty('mine')
     expect(launch.strictMcp).toBeUndefined()
   })
+
+  it('本机普通会话挂载三级记忆 MCP，隔离会话不挂载', async () => {
+    const memory = { entry: async () => entry('memory') }
+    const ctx = {
+      channelTools: {
+        forSession: async () => ({ tools: null, entry: entry('ch'), isolated: false }),
+      },
+      extPacks: { readyWithin: async () => {}, mcpLaunch: () => ({ key: '', servers: {} }), skillLaunch: () => null },
+    }
+    const ext = new Extensions(ctx as never, null, null, null, null, null, memory as never)
+    ;(ext as unknown as { service: unknown }).service = {
+      launch: (...args: unknown[]) => ({ key: 'base', pluginDirs: [], pathDirs: [], servers: args[3] }),
+    }
+    const plain = await ext.prepare(record)
+    expect(plain.allowTools).toContain('mcp__pixelsky_memory')
+    const isolatedCtx = {
+      ...ctx,
+      channelTools: { forSession: async () => ({ tools: null, entry: null, isolated: true }) },
+    }
+    const isolated = new Extensions(isolatedCtx as never, null, null, null, null, null, memory as never)
+    ;(isolated as unknown as { service: unknown }).service = {
+      launch: (...args: unknown[]) => ({ key: 'base', pluginDirs: [], pathDirs: [], servers: args[3] }),
+    }
+    expect((await isolated.prepare(record)).allowTools).toBeUndefined()
+  })
 })

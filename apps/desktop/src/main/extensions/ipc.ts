@@ -17,6 +17,7 @@ import { THREADS_SERVER_NAME, type ThreadsServer } from '../engine/threads-mcp'
 import { DELEGATION_SERVER_NAME, delegationParent, type DelegationServer } from '../engine/delegation-mcp'
 import { AUDIO_SERVER_NAME, audioCandidate, type AudioServer } from '../engine/audio-mcp'
 import { QUOTA_SERVER_NAME, type QuotaServer } from '../engine/quota-mcp'
+import { MEMORY_SERVER_NAME, type MemoryServer } from '../engine/memory-mcp'
 import type { LocalMcpEntry } from '../engine/local-mcp'
 import { CHANNEL_SERVER_NAME } from '../channels/channel-mcp'
 
@@ -48,6 +49,7 @@ export class Extensions {
     private readonly delegation: DelegationServer | null = null,
     private readonly audio: AudioServer | null = null,
     private readonly quota: QuotaServer | null = null,
+    private readonly memory: MemoryServer | null = null,
   ) {}
 
   private env(engine: EngineId = 'claude'): Record<string, string> | undefined {
@@ -79,6 +81,7 @@ export class Extensions {
           [HISTORY_SERVER_NAME, await this.history?.entry(record)],
           [THREADS_SERVER_NAME, await this.threads?.entry(record)],
           [CHANNEL_SERVER_NAME, channel?.entry],
+          [MEMORY_SERVER_NAME, await this.memory?.entry(record)],
         ]
     const servers = Object.fromEntries(
       own.flatMap(([name, entry]) =>

@@ -8,6 +8,7 @@ import { basename, dirname, join, parse, relative, resolve, isAbsolute } from 'n
 /** 跟着数据位置走的条目（相对数据位置）；其余（设置、凭证、Chromium 数据）留在 userData */
 export const DATA_ENTRIES = [
   'engine',
+  'memory',
   'channels',
   'attachments',
   'project-tools',
@@ -307,7 +308,9 @@ export async function finishMove(to: string): Promise<void> {
 export function hasDataAt(root: string): boolean {
   // 只认像素星空自己写的文件：随便一个叫 engine 的文件夹不算（接回后「删除旧数据」会删到它）
   const engine = join(root, 'engine')
-  const own = ['projects.json', 'engine-settings.json', 'sessions'].some(name => existsSync(join(engine, name)))
+  const own =
+    existsSync(join(root, 'memory')) ||
+    ['projects.json', 'engine-settings.json', 'sessions'].some(name => existsSync(join(engine, name)))
   return own && !existsSync(join(root, MOVING_MARK))
 }
 

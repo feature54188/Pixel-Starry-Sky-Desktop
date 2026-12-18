@@ -860,6 +860,16 @@ contextBridge.exposeInMainWorld('pixelsky', {
       return () => ipcRenderer.removeListener('quota:changed', listener)
     },
   } satisfies import('../shared/types/quota').QuotaBridge,
+  memory: {
+    pending: () => call('memory:proposals'),
+    approve: proposalId => call('memory:approve', proposalId),
+    reject: proposalId => call('memory:reject', proposalId),
+    onChange: callback => {
+      const listener = (): void => callback()
+      on('memory:changed', listener)
+      return () => ipcRenderer.removeListener('memory:changed', listener)
+    },
+  } satisfies import('../shared/types/memory-proposals').MemoryBridge,
   ai: {
     commitMessage: request => call('ai:commitMessage', request),
     optimizePrompt: request => call('ai:optimizePrompt', request),

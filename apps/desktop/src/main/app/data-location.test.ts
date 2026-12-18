@@ -177,11 +177,21 @@ describe('moveData：旧位置不在、上次没搬完', () => {
 })
 
 describe('第二轮复审的修复', () => {
-  it('hasDataAt 只认像素星空自己的文件：随便一个 engine 文件夹不算', () => {
+  it('hasDataAt 只认像素星空自己的文件：随便一个 engine 文件夹不算', async () => {
     write(join(root, 'a', 'engine', 'random.txt'))
     expect(hasDataAt(join(root, 'a'))).toBe(false)
     write(join(root, 'b', 'engine', 'projects.json'), '{}')
     expect(hasDataAt(join(root, 'b'))).toBe(true)
+
+    mkdirSync(join(root, 'memory-only', 'memory'), { recursive: true })
+    expect(hasDataAt(join(root, 'memory-only'))).toBe(true)
+    await expect(
+      checkTarget(join(root, 'memory-only'), {
+        current: join(root, 'current'),
+        installDir: join(root, 'app'),
+        need: 0,
+      }),
+    ).resolves.toBe('hasData')
   })
 
   it('搬回以前用过的位置：Claude 记录用这次的，上次的旧记录改名留着', async () => {
