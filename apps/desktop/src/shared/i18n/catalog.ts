@@ -821,6 +821,26 @@ export const catalog = {
     zh: '剩余 {p0} Token',
     en: '{p0} tokens remaining',
   },
+  'session.ContextWindowButton.cacheReadShare': {
+    zh: '{read} Token · 占已用 {percent}%',
+    en: '{read} tokens · {percent}% of used context',
+  },
+  'session.ContextWindowButton.cacheReadDetails': {
+    zh: '{read} Token / 已用 {total} Token（{percent}%）',
+    en: '{read} tokens out of {total} tokens used ({percent}%)',
+  },
+  'session.ContextWindowButton.inputCacheHitRate': {
+    zh: '输入缓存命中率',
+    en: 'Input cache hit rate',
+  },
+  'session.ContextWindowButton.cacheHitRatio': {
+    zh: '{read} / {total}（{percent}%）',
+    en: '{read} / {total} ({percent}%)',
+  },
+  'session.ContextWindowButton.cacheHitDetails': {
+    zh: '缓存读取 {read} Token / 总输入 {total} Token（{percent}%）',
+    en: '{read} tokens read from cache out of {total} input tokens ({percent}%)',
+  },
   'session.ContextWindowButton.compactingCallsModelAnd': {
     zh: '压缩会调用模型，可能产生费用',
     en: 'Compacting calls the model and may incur charges',
@@ -965,9 +985,9 @@ export const catalog = {
     zh: '内容分类尚未获取；可在会话空闲后刷新引擎诊断。',
     en: 'Content categories are not available yet. Refresh engine diagnostics when the conversation is idle.',
   },
-  'session.ContextWindowButton.latestOutputExcludedFrom': {
-    zh: '最近请求输出（不计入占用）',
-    en: 'Latest output (excluded from usage)',
+  'session.ContextWindowButton.latestRequestOutput': {
+    zh: '最近请求输出',
+    en: 'Latest request output',
   },
   'session.ContextWindowButton.diagnosticsEstimateNewlyAdded': {
     zh: '引擎诊断包含新增消息的估算，可能高于最近请求占用。',
@@ -977,9 +997,13 @@ export const catalog = {
     zh: '快速估算按最近一次请求的计数和本地估算分类，不调接口；点「刷新明细」用 Token 计数接口逐类统计。',
     en: "The quick estimate splits the latest request's count with local estimates and calls no API; Refresh details counts each category with the token counting API.",
   },
-  'session.ContextWindowButton.usageIsSumOf': {
-    zh: '占用为最近一次主请求的三种输入总和，缓存已包含在输入内。',
-    en: 'Usage is the sum of three input categories from the latest main request, including cached input.',
+  'session.ContextWindowButton.cacheUsageNote': {
+    zh: '已用量由引擎上报。缓存读取占比按已用量计算，命中率按总输入计算。总输入包括普通输入、缓存读取和缓存写入。',
+    en: 'Cache share is based on engine-reported usage. Hit rate is based on total input, including uncached input, cache reads and cache writes.',
+  },
+  'session.ContextWindowButton.engineUsageNote': {
+    zh: '已用量由引擎上报。总输入包括普通输入、缓存读取和缓存写入。',
+    en: 'The engine reports context usage. Total input includes uncached input, cache reads and cache writes.',
   },
   'session.ContextWindowButton.modelNotReportedYet': {
     zh: '模型尚未报告',

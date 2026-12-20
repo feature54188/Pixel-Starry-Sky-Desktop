@@ -1,3 +1,4 @@
+import { cacheHitRate, contextCount } from '@pixelsky/protocol'
 import { tr } from '../../i18n/core'
 import type { ContextDiagnostic, ContextWindow, SessionSnapshot } from '@pixelsky/protocol'
 
@@ -44,6 +45,41 @@ export function contextPercentage(context: ContextWindow | null | undefined): nu
     return null
   return (context.used / context.window) * 100
 }
+
+/** 最近有效请求的缓存读取占上下文比例，以及缓存读占全部输入的命中率。 */
+export function contextCacheUsage(context: ContextWindow | null | undefined): {
+  read: number
+  used: number
+  usedPercent: number
+  inputTotal: number | null
+  hitPercent: number | null
+} | null {
+  if (
+    !context ||
+    context.stale ||
+    context.compacting ||
+    context.source !== 'request' ||
+    !contextCount(context.used) ||
+    context.used === 0 ||
+    !contextCount(context.cacheRead) ||
+    context.cacheRead > context.used
+  )
+    return null
+
+  const { used, cacheRead: read, input, cacheWrite } = context
+  let inputTotal: number | null = null
+  let hitPercent: number | null = null
+  if (contextCount(input) && contextCount(cacheWrite)) {
+    const total = input + read + cacheWrite
+    if (contextCount(total) && total > 0) {
+      inputTotal = total
+      const hitRate = cacheHitRate({ input, cacheRead: read, cacheWrite })
+      hitPercent = hitRate === null ? null : hitRate * 100
+    }
+  }
+  return { read, used, usedPercent: (read / used) * 100, inputTotal, hitPercent }
+}
+
 export function contextNumber(value: number | null | undefined): string {
   if (value === null || value === undefined) return '—'
   if (value >= 1000000) return `${Number((value / 1000000).toFixed(2))}M`

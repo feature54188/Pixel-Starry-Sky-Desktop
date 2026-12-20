@@ -16,6 +16,7 @@ import { onContextDetails } from './contextFocus'
 import {
   changedRows,
   compactBlock,
+  contextCacheUsage,
   contextLabel,
   contextNumber,
   contextPercentage,
@@ -72,6 +73,7 @@ export function ContextWindowButton({ sessionId, engine }: { sessionId: string |
     [busy, setBusy] = useState<'inspect' | 'compact' | null>(null),
     [confirm, setConfirm] = useState(false),
     [error, setError] = useState('')
+  const cacheUsage = open ? contextCacheUsage(context) : null
   const trigger = useRef<HTMLButtonElement>(null),
     popup = useRef<HTMLDivElement>(null)
   // 引擎支持 get_context_usage 时运行中也能取明细；否则只能在空闲、没有排队时发 /context
@@ -387,6 +389,7 @@ export function ContextWindowButton({ sessionId, engine }: { sessionId: string |
                 {tr('session.ContextWindowButton.compactConversation')}
               </button>
             </div>
+            <ContextCacheRow usage={cacheUsage} />
             {compactLimit !== null && (
               <p className="mt-2 text-label text-fg-muted">
                 {tr('session.ContextWindowButton.engineReserve')} {contextNumber(diagnostic!.window - compactLimit)}
@@ -543,8 +546,9 @@ export function ContextWindowButton({ sessionId, engine }: { sessionId: string |
                     </>
                   )}
                   <div className="mt-3 border-t border-line pt-2">
+                    <ContextCacheRow usage={cacheUsage} detail />
                     <NumberRow
-                      name={tr('session.ContextWindowButton.latestOutputExcludedFrom')}
+                      name={tr('session.ContextWindowButton.latestRequestOutput')}
                       value={context?.output ?? null}
                     />
                   </div>
@@ -557,7 +561,11 @@ export function ContextWindowButton({ sessionId, engine }: { sessionId: string |
                               ? 'session.ContextWindowButton.summaryEstimateNote'
                               : 'session.ContextWindowButton.diagnosticsEstimateNewlyAdded',
                         )
-                      : tr('session.ContextWindowButton.usageIsSumOf')}
+                      : tr(
+                          cacheUsage && cacheUsage.hitPercent !== null
+                            ? 'session.ContextWindowButton.cacheUsageNote'
+                            : 'session.ContextWindowButton.engineUsageNote',
+                        )}
                   </p>
                 </div>
               </div>
@@ -591,6 +599,46 @@ export function ContextWindowButton({ sessionId, engine }: { sessionId: string |
     </span>
   )
 }
+
+export function ContextCacheRow({
+  usage,
+  detail = false,
+}: {
+  usage: ReturnType<typeof contextCacheUsage>
+  detail?: boolean
+}) {
+  const { locale } = useI18n()
+  if (!usage) return null
+  const total = detail ? usage.inputTotal : usage.used
+  const percent = detail ? usage.hitPercent : usage.usedPercent
+  if (total === null || percent === null) return null
+
+  const rounded = Number(percent.toFixed(1))
+  const title = tr(
+    detail ? 'session.ContextWindowButton.cacheHitDetails' : 'session.ContextWindowButton.cacheReadDetails',
+    { read: usage.read.toLocaleString(locale), total: total.toLocaleString(locale), percent: rounded },
+  )
+  return (
+    <div
+      className={cn('relative flex flex-wrap items-center gap-x-3 gap-y-1 text-meta', detail ? 'py-1' : 'mt-2')}
+      title={title}
+    >
+      <span className="inline-flex items-center gap-1.5 text-fg-secondary">
+        {!detail && <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-chart-cache" />}
+        {tr(detail ? 'session.ContextWindowButton.inputCacheHitRate' : 'session.contextData.cacheRead')}
+      </span>
+      <span className="sr-only">{title}</span>
+      <span aria-hidden="true" className="ml-auto min-w-0 text-right tabular-nums break-words">
+        {tr(detail ? 'session.ContextWindowButton.cacheHitRatio' : 'session.ContextWindowButton.cacheReadShare', {
+          read: contextNumber(usage.read),
+          total: contextNumber(total),
+          percent: rounded,
+        })}
+      </span>
+    </div>
+  )
+}
+
 function NumberRow({
   name,
   value,
