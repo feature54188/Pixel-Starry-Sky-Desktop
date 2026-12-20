@@ -3,8 +3,10 @@ import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, rmSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import {
+  backgroundAgents,
   CHAT_PROJECT_ID,
   cutItem,
+  delegationFamilies,
   EFFORT_PANEL_KEYS,
   emptySnapshot,
   normalizeSessionTitle,
@@ -44,6 +46,7 @@ function enqueueChildPermissionUpdate(session: EngineSession, update: () => Prom
 }
 
 type ChildMode = Exclude<SessionSettings['permissionMode'], 'plan'>
+type SessionPosition = Pick<SessionRecord, 'pinnedAt' | 'bottomedAt' | 'archivedAt'>
 
 function isChildMode(mode: unknown): mode is ChildMode {
   return mode === 'ask' || mode === 'edits' || mode === 'full' || mode === 'auto'
@@ -192,8 +195,8 @@ export class HostSessions {
       updatedAt: now,
       lastOutcome: null,
       archivedAt: null,
-      bottomedAt: null,
-      pinnedAt: null,
+      bottomedAt: parent?.bottomedAt ?? null,
+      pinnedAt: parent?.pinnedAt ?? null,
       titleEdited: false,
       ...(typeof opts.scheduleTaskId === 'string' ? { scheduleTaskId: opts.scheduleTaskId } : {}),
     }
@@ -957,75 +960,170 @@ export class HostSessions {
     if (ctx.store.hasItems(id)) ctx.store.appendItem(id, item)
   }
 
-  setSessionBottom(id: string, bottomed: boolean): SessionRecord {
-    if (this.ctx.changingSessions.has(id)) throw new Error('正在处理这个会话，请稍后重试')
-    const current = this.stored(id)
-    if (Boolean(current.bottomedAt) === bottomed) return current
-    const stamp = bottomed
-      ? [...this.ctx.records.values()].reduce(
-          (latest, record) => Math.max(latest, (record.bottomedAt ?? 0) + 1),
-          Date.now(),
-        )
-      : null
-    // 置底和置顶互斥：置底时取消置顶
-    const patch = { bottomedAt: stamp, ...(bottomed ? { pinnedAt: null } : {}) }
-    const record = this.ctx.m.events.patchRecord(id, patch)
+  /** 只向下联动。旧库中间层被单独操作时，按索引的父先子后顺序筛出它自己的后代。 */
+  private positionGroup(id: string): readonly string[] {
+    const { ctx } = this
+    this.stored(id)
+    const { rootById, membersByRoot } = delegationFamilies(ctx.records.values())
+    const root = rootById.get(id) ?? id
+    let members = membersByRoot.get(root) ?? [id]
+    if (root !== id) {
+      const subtree = new Set([id])
+      for (const member of members) {
+        const parent = this.stored(member).delegationParentId
+        if (parent && subtree.has(parent)) subtree.add(member)
+      }
+      members = [...subtree]
+    }
+    if (members.some(member => ctx.changingSessions.has(member))) throw new Error('正在处理这个会话，请稍后重试')
+    return members
+  }
+
+  private patchPosition(id: string, patch: SessionPosition): void {
     const rt = this.ctx.runtimes.get(id)
     if (rt?.execution) rt.execution = { ...rt.execution, ...patch }
-    return record
+    this.ctx.m.events.patchRecord(id, patch)
+  }
+
+  /** 只写不同的字段，不动活动时间。记录逐份原子替换，写失败时连可能已更新快照的当前项一起回退。 */
+  private updatePosition(members: readonly string[], patch: SessionPosition): void {
+    const keys = Object.keys(patch) as (keyof SessionPosition)[]
+    const changed = members.filter(id => keys.some(key => this.stored(id)[key] !== patch[key]))
+    if (!changed.length) return
+    const apply = () => {
+      const previous = new Map<string, SessionPosition>()
+      try {
+        for (const id of changed) {
+          const { pinnedAt, bottomedAt, archivedAt } = this.stored(id)
+          previous.set(id, { pinnedAt, bottomedAt, archivedAt })
+          this.patchPosition(id, patch)
+        }
+      } catch (error) {
+        for (const [id, before] of previous) {
+          try {
+            this.patchPosition(id, before)
+          } catch (rollbackError) {
+            log.error('回退会话位置失败', { id, error: String(rollbackError) })
+          }
+        }
+        throw error
+      }
+    }
+    if (changed.length > 1) this.ctx.m.events.batchSessionsSync(apply)
+    else apply()
+  }
+
+  private setPosition(id: string, key: 'bottomedAt' | 'pinnedAt', enabled: boolean): SessionRecord {
+    const members = this.positionGroup(id)
+    const current = this.stored(id)
+    let stamp = enabled ? current[key] : null
+    // 重复设置时沿用原时间戳，仍然修正位置不一致的子项。新时间戳只增不减。
+    if (enabled && !stamp) {
+      stamp = Date.now()
+      for (const record of this.ctx.records.values()) stamp = Math.max(stamp, (record[key] ?? 0) + 1)
+    }
+    this.updatePosition(members, {
+      pinnedAt: key === 'pinnedAt' ? stamp : enabled ? null : current.pinnedAt,
+      bottomedAt: key === 'bottomedAt' ? stamp : enabled ? null : current.bottomedAt,
+    })
+    return this.stored(id)
+  }
+
+  setSessionBottom(id: string, bottomed: boolean): SessionRecord {
+    return this.setPosition(id, 'bottomedAt', bottomed)
   }
 
   setSessionPinned(id: string, pinned: boolean): SessionRecord {
-    if (this.ctx.changingSessions.has(id)) throw new Error('正在处理这个会话，请稍后重试')
-    const current = this.stored(id)
-    if (Boolean(current.pinnedAt) === pinned) return current
-    // 时间戳只增不减，同一毫秒里连着置顶几个也分得出先后
-    const stamp = pinned
-      ? [...this.ctx.records.values()].reduce(
-          (latest, record) => Math.max(latest, (record.pinnedAt ?? 0) + 1),
-          Date.now(),
-        )
-      : null
-    const patch = { pinnedAt: stamp, ...(pinned ? { bottomedAt: null } : {}) }
-    const record = this.ctx.m.events.patchRecord(id, patch)
-    const rt = this.ctx.runtimes.get(id)
-    if (rt?.execution) rt.execution = { ...rt.execution, ...patch }
-    return record
+    return this.setPosition(id, 'pinnedAt', pinned)
+  }
+
+  /** 仅用于已归档的会话。先检查整组是否可用，队列落盘后再取消归档。 */
+  prepareQueueRestore(record: SessionRecord): () => void {
+    const members = this.positionGroup(record.id)
+    return () =>
+      this.updatePosition(members, {
+        pinnedAt: record.pinnedAt,
+        bottomedAt: record.bottomedAt,
+        archivedAt: null,
+      })
+  }
+
+  private async stopForArchive(id: string, rt: Runtime): Promise<void> {
+    const { m } = this.ctx
+    // 等着的 / 派发中的自动重连一起结算成发送失败，不然会话归档了还在后台重连。
+    m.queue.stopReconnect(id)
+    await m.turn.interrupt(id)
+    const old = rt.session
+    rt.session = null
+    await old?.close()
+    // Claude 等会在进程退出时自行结算。对关闭后没有回报的适配器，只补齐残留的后台状态，保留已结束的历史。
+    const { tasks, subagents, background } = rt.snapshot
+    if (tasks.length) m.events.apply(id, { type: 'tasks', tasks: [] })
+    if (subagents.some(a => a.background && a.status === 'running'))
+      m.events.apply(id, {
+        type: 'subagents',
+        subagents: subagents.map(a => (a.background && a.status === 'running' ? { ...a, status: 'stopped' } : a)),
+      })
+    if (background) m.events.apply(id, { type: 'background', count: 0 })
+    if (rt.snapshot.turnId)
+      m.events.onEngineEvent(id, {
+        type: 'turn_completed',
+        turnId: rt.snapshot.turnId,
+        outcome: 'interrupted',
+        error: null,
+      })
   }
 
   async archiveSession(id: string, archived: boolean, stopRunning = false): Promise<void> {
     const { ctx } = this
-    const m = ctx.m
-    if (ctx.changingSessions.has(id)) throw new Error('正在处理这个会话，请稍后重试')
-    if (Boolean(this.stored(id).archivedAt) === archived) return
-    const rt = ctx.runtimes.get(id)
-    // 没载入的会话没有进程和任务可停：只改记录
-    if (!rt) {
-      m.events.patchRecord(id, { archivedAt: archived ? Date.now() : null })
-      return
-    }
-    if (archived && (rt.snapshot.state !== 'idle' || rt.pumping || rt.stopping) && !stopRunning)
-      throw new Error('SESSION_RUNNING')
-    ctx.changingSessions.add(id)
-    try {
-      if (archived) {
-        // 归档会停掉当前任务：等着的 / 派发中的自动重连一起结算成发送失败，不然会话归档了还在后台重连
-        m.queue.stopReconnect(id)
-        await m.turn.interrupt(id)
-        const old = rt.session
-        rt.session = null
-        await old?.close()
-        if (rt.snapshot.turnId)
-          m.events.onEngineEvent(id, {
-            type: 'turn_completed',
-            turnId: rt.snapshot.turnId,
-            outcome: 'interrupted',
-            error: null,
-          })
+    const members = this.positionGroup(id)
+    const current = this.stored(id)
+    const active = new Map<string, Runtime>()
+    if (archived) {
+      for (const member of members) {
+        const rt = ctx.runtimes.get(member)
+        if (!rt || rt.snapshot.record.archivedAt) continue
+        // 前台一轮结束后仍可能有后台命令、编排或子智能体。和空闲释放一样，三种实时信号都要检查。
+        const { state, background, tasks, subagents } = rt.snapshot
+        if (
+          !stopRunning &&
+          (state !== 'idle' ||
+            rt.pumping ||
+            rt.stopping ||
+            (background ?? 0) > 0 ||
+            tasks.length > 0 ||
+            backgroundAgents(subagents, tasks).length > 0)
+        )
+          throw new Error('SESSION_RUNNING')
+        active.set(member, rt)
       }
-      m.events.patchRecord(id, { archivedAt: archived ? Date.now() : null })
+    }
+    const save = () =>
+      this.updatePosition(members, {
+        pinnedAt: current.pinnedAt,
+        bottomedAt: current.bottomedAt,
+        archivedAt: archived ? current.archivedAt || Date.now() : null,
+      })
+    // 整组预检完成后同时占住，父项不能再创建子项，队列也不能在中断期间重启。
+    for (const member of members) ctx.changingSessions.add(member)
+    try {
+      if (!active.size) save()
+      else if (members.length === 1) {
+        await this.stopForArchive(id, active.get(id)!)
+        save()
+      } else {
+        await ctx.m.events.batchSessions(async () => {
+          // 同步发起全部中断。即便一个失败，也等其他项处理完才解锁，全部成功才写归档标记。
+          const results = await Promise.allSettled(
+            Array.from(active, ([member, rt]) => this.stopForArchive(member, rt)),
+          )
+          const failed = results.find(result => result.status === 'rejected')
+          if (failed) throw failed.reason
+          save()
+        })
+      }
     } finally {
-      ctx.changingSessions.delete(id)
+      for (const member of members) ctx.changingSessions.delete(member)
     }
   }
 

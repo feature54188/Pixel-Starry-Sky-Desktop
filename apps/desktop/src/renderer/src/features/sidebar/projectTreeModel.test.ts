@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import type { Session } from '@/data'
 import type { SessionLane } from '@/features/board/sessionLanes'
 import {
   ARCHIVED_PAGE,
@@ -11,6 +12,7 @@ import {
   reconcileSubsessionOpen,
   reconcileExpandedScope,
   sessionOwnerScope,
+  sessionTreeCount,
   visibleArchived,
   visibleSessions,
 } from './projectTreeModel'
@@ -48,6 +50,12 @@ describe('调度子任务折叠状态', () => {
   it('新活动子任务自动展开，最后一个结束时收起', () => {
     expect(reconcileSubsessionOpen(false, ['a'], ['a', 'b'])).toBe(true)
     expect(reconcileSubsessionOpen(true, ['a'], [])).toBe(false)
+  })
+
+  it('批量活动项只重排时保留手动折叠，同样数量换入新任务时展开', () => {
+    const ids = Array.from({ length: 12000 }, (_, i) => String(i))
+    expect(reconcileSubsessionOpen(false, ids, [...ids].reverse())).toBe(false)
+    expect(reconcileSubsessionOpen(false, ids, [...ids.slice(1), 'new'])).toBe(true)
   })
 
   it('非最后一个子任务结束或没有状态变化时保留手动折叠', () => {
@@ -130,6 +138,97 @@ describe('折入父行的子会话计数', () => {
       childSessions: [{ ...session('worker'), childSessions: [session('nested')] }],
     }
     expect(flattenSessions([parent]).map(s => s.id)).toEqual(['parent', 'worker', 'nested'])
+  })
+})
+
+describe('多层委派树', () => {
+  const group = (id: string, leaf: Session): Session => ({
+    ...session(id),
+    childSessions: [{ ...session(id + '-middle'), childSessions: [leaf] }],
+  })
+
+  it('按父行、各自后代、后续兄弟的顺序展开，计数不重复', () => {
+    const left = group('left', session('leaf', 'running'))
+    const right = session('right', 'running')
+    const rows = [{ ...session('root'), childSessions: [left, right] }, session('last')]
+    const flat = flattenSessions(rows)
+    expect(flat.map(row => row.id)).toEqual(['root', 'left', 'left-middle', 'leaf', 'right', 'last'])
+    expect(flat[1]).toBe(left)
+    expect(sessionTreeCount(rows)).toBe(6)
+    expect(projectCounts(rows, new Map([['leaf', 'waiting']]))).toEqual({ running: 1, waiting: 1 })
+  })
+
+  it('12000 层委派仍能计数、扁平化、定位会话和分页', () => {
+    const depth = 12000
+    let root: Session = session(String(depth - 1), 'running')
+    for (let i = depth - 2; i >= 0; i--) root = { ...session(String(i)), childSessions: [root] }
+    const rows = [root]
+    const leafId = String(depth - 1)
+    expect(projectCounts(rows, new Map([['1', 'failed']]))).toEqual({ running: 1, waiting: 1 })
+    expect(sessionTreeCount(rows)).toBe(depth)
+    const flat = flattenSessions(rows)
+    expect(flat).toHaveLength(depth)
+    expect(flat.every((s, i) => s.id === String(i))).toBe(true)
+    expect(sessionOwnerScope(leafId, [], [], [{ id: 'project', sessions: rows }])).toBe('project')
+    expect(sessionOwnerScope('absent', rows, [], [])).toBeNull()
+    const list = [...Array.from({ length: 6 }, (_, i) => session('s' + i)), root]
+    expect(visibleSessions(list, { all: false, selected: null, lanes: new Map() }).shown.at(-1)).toBe(root)
+    expect(visibleArchived(list, 5, null).shown.at(-1)).toBe(root)
+  })
+
+  it('无项目对话和归档对话的子项、孙项都属于 chat，项目归档后代仍属于项目', () => {
+    const chats = [group('chat', session('leaf'))]
+    const archived = [group('old', session('history'))]
+    for (const id of ['chat-middle', 'leaf', 'old-middle', 'history']) {
+      const activeScope = sessionOwnerScope(id, chats, archived, [])
+      expect(activeScope).toBe('chat')
+      const expanded = { scope: 'chat', pages: 1 }
+      expect(
+        reconcileExpandedScope(expanded, {
+          selectedSessionId: id,
+          prevSelectedSessionId: 'chat',
+          activeScope,
+          collapsedIds: new Set(),
+        }),
+      ).toBe(expanded)
+    }
+    expect(sessionOwnerScope('history', [], [], [{ id: 'p', sessions: [], archived }])).toBe('p')
+  })
+
+  it('活动、选中、有新回复或看板状态的孙项额外带出父组，不占展开名额', () => {
+    const first = Array.from({ length: 5 }, (_, i) => session('s' + i))
+    const list = [
+      ...first,
+      group('selected', session('pick')),
+      group('running', session('active', 'running')),
+      group('waiting', { ...session('ask'), taskState: 'waiting' }),
+      group('marked', session('card')),
+      group('unread', session('new', 'unread')),
+      session('extra'),
+      group('hidden', session('idle')),
+    ]
+    const { shown, hidden } = visibleSessions(list, {
+      all: false,
+      selected: 'pick',
+      additional: 1,
+      lanes: new Map([['card', 'paused']]),
+    })
+    expect(shown.slice(5).map(s => s.id)).toEqual(['selected', 'running', 'waiting', 'marked', 'unread', 'extra'])
+    expect(hidden).toBe(1)
+  })
+
+  it('归档分页保留选中或有活动的孙项所在根，只有 id 的普通后代不影响分页', () => {
+    const list = [
+      session('first'),
+      group('idle', session('idleLeaf')),
+      { id: 'minimal', childSessions: [{ id: 'onlyId' }] },
+      group('selected', session('pick')),
+      group('running', session('active', 'running')),
+      group('starting', { ...session('new'), taskState: 'starting' }),
+    ]
+    const { shown, hidden } = visibleArchived(list, 1, 'pick')
+    expect(shown.map(row => row.id)).toEqual(['first', 'selected', 'running', 'starting'])
+    expect(hidden).toBe(2)
   })
 })
 

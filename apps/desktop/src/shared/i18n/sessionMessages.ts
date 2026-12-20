@@ -63,6 +63,19 @@ export const sessionMessages = {
   'session.archivedCount': { zh: '已归档 {count} 个', en: 'Archived ({count})' },
   'session.deleteTitle': { zh: '删除「{title}」？', en: 'Delete “{title}”?' },
   'session.archiveTitle': { zh: '归档「{title}」？', en: 'Archive “{title}”?' },
+  'session.positionManaged': {
+    zh: '子任务的位置由父会话管理',
+    en: 'Subtask placement is managed by its parent session',
+  },
+  'session.archiveFamilyTitle': { zh: '归档「{title}」及其子任务？', en: 'Archive “{title}” and its subtasks?' },
+  'session.archiveFamilyDescription': {
+    zh: '这个会话和它的委派子任务会一起归档。对话记录会保留，可从侧栏的已归档列表重新打开。',
+    en: 'This session and its delegated subtasks will be archived together. Conversation history will be kept and can be reopened from the archived list in the sidebar.',
+  },
+  'session.stopFamilyDescription': {
+    zh: '其中正在运行的任务会先停止。未发送的排队消息会保留并暂停。',
+    en: 'Any running tasks in this group will be stopped first. Unsent queued messages will be kept and paused.',
+  },
   'session.deleteDescription': {
     zh: '对话记录会从本机删除，不能恢复。项目文件和 Claude Code 自己的会话记录会保留。',
     en: 'This app’s conversation history will be permanently removed from this computer. Project files and Claude Code’s own session records will be kept.',

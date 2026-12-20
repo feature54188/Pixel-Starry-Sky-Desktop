@@ -5,6 +5,7 @@ import {
   ArchiveRestore,
   ArrowDownToLine,
   ArrowUpFromLine,
+  ChevronRight,
   Circle,
   CircleDot,
   Columns2,
@@ -26,6 +27,7 @@ import { isLive, useEngineState } from '@/features/engine'
 import { markSessionUnread } from '@/features/engine/store'
 import { paneActions } from '@/features/panes/store'
 import { useSessionActions, type SessionTarget } from './SessionActions'
+import type { SubsessionToggle } from './SubsessionGroup'
 import { channelActions, channelsLive, useChannels, useSessionBindings } from '@/features/channels/store'
 import { translateMessage } from '@/i18n/core'
 import { isChatProject } from '@pixelsky/protocol'
@@ -49,9 +51,11 @@ export function SessionRow({
   className,
   flipKey,
   indent,
+  subsessionToggle,
 }: {
-  /** 按钮左边距（px）：开分支的子会话按层缩进；不传用 className 里的 */
+  /** 主按钮内容左边距（px）：频道和分支按层缩进 */
   indent?: number
+  subsessionToggle?: SubsessionToggle
   target: SessionTarget
   selected: boolean
   onSelect: (id: string) => void
@@ -68,6 +72,7 @@ export function SessionRow({
     menu = useRef<HTMLDivElement>(null)
   const [position, setPosition] = useState<{ x: number; y: number } | null>(null),
     [coords, setCoords] = useState<{ x: number; y: number } | null>(null)
+  const toggleIndent = indent ?? 28
   const close = (restore = true): void => {
     setPosition(null)
     setCoords(null)
@@ -158,11 +163,30 @@ export function SessionRow({
         type="button"
         title={target.title}
         onClick={() => onSelect(target.id)}
-        style={indent ? { paddingLeft: indent } : undefined}
+        style={{ paddingLeft: subsessionToggle ? toggleIndent : indent }}
         className="flex h-full min-w-0 flex-1 items-center gap-2.5 overflow-hidden rounded-md pl-2.5 text-left outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent"
       >
         {children}
       </button>
+      {/* 主按钮必须排第一，供 SessionActions 恢复焦点。箭头占用标题前的留白。 */}
+      {subsessionToggle && (
+        <button
+          type="button"
+          data-subsession-toggle
+          title={subsessionToggle.label}
+          aria-label={subsessionToggle.label}
+          aria-expanded={subsessionToggle.open}
+          onClick={subsessionToggle.onToggle}
+          style={{ left: toggleIndent - 24 }}
+          className="absolute flex h-6 w-5 items-center justify-center rounded-md text-fg-muted hover:bg-selected hover:text-fg focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent"
+        >
+          <ChevronRight
+            size={12}
+            strokeWidth={1.75}
+            className={cn('transition-transform duration-150', subsessionToggle.open && 'rotate-90')}
+          />
+        </button>
+      )}
       {/* 悬停按钮浮在右边：悬停 / 菜单打开时让出两个按钮的宽度，标题省略而不是被按钮压住 */}
       <div
         className={cn(
@@ -199,22 +223,24 @@ export function SessionRow({
               icon: target.archived ? ArchiveRestore : Archive,
               run: () => actions.request(target.archived ? 'restore' : 'archive', target),
             },
-          ].map(({ key, label, icon: Icon, run }) => (
-            <button
-              key={key}
-              type="button"
-              disabled={actions.busy}
-              aria-label={label}
-              title={label}
-              onClick={event => {
-                event.stopPropagation()
-                run()
-              }}
-              className="flex size-6 items-center justify-center rounded-md text-fg-muted hover:bg-selected hover:text-fg focus-visible:ring-2 focus-visible:ring-accent disabled:opacity-40"
-            >
-              <Icon size={15} strokeWidth={1.5} />
-            </button>
-          ))}
+          ]
+            .filter(({ key }) => key !== 'pin' || !target.positionManaged)
+            .map(({ key, label, icon: Icon, run }) => (
+              <button
+                key={key}
+                type="button"
+                disabled={actions.busy}
+                aria-label={label}
+                title={label}
+                onClick={event => {
+                  event.stopPropagation()
+                  run()
+                }}
+                className="flex size-6 items-center justify-center rounded-md text-fg-muted hover:bg-selected hover:text-fg focus-visible:ring-2 focus-visible:ring-accent disabled:opacity-40"
+              >
+                <Icon size={15} strokeWidth={1.5} />
+              </button>
+            ))}
         </div>
       </div>
       {position &&
@@ -258,18 +284,22 @@ export function SessionRow({
               <div className="truncate text-meta font-semibold text-fg">{target.title}</div>
               <div className="truncate text-label text-fg-faint">{meta}</div>
             </div>
-            <MenuItem
-              icon={target.pinned ? PinOff : Pin}
-              label={t(target.pinned ? 'session.unpin' : 'session.pin')}
-              disabled={actions.busy}
-              onClick={() => run(() => actions.request('pin', target))}
-            />
-            <MenuItem
-              icon={target.bottomed ? ArrowUpFromLine : ArrowDownToLine}
-              label={t(target.bottomed ? 'session.unbottom' : 'session.bottom')}
-              disabled={actions.busy}
-              onClick={() => run(() => actions.request('bottom', target))}
-            />
+            {!target.positionManaged && (
+              <>
+                <MenuItem
+                  icon={target.pinned ? PinOff : Pin}
+                  label={t(target.pinned ? 'session.unpin' : 'session.pin')}
+                  disabled={actions.busy}
+                  onClick={() => run(() => actions.request('pin', target))}
+                />
+                <MenuItem
+                  icon={target.bottomed ? ArrowUpFromLine : ArrowDownToLine}
+                  label={t(target.bottomed ? 'session.unbottom' : 'session.bottom')}
+                  disabled={actions.busy}
+                  onClick={() => run(() => actions.request('bottom', target))}
+                />
+              </>
+            )}
             <MenuItem
               icon={unread ? Circle : CircleDot}
               label={t(unread ? 'session.markRead' : 'session.markUnread')}

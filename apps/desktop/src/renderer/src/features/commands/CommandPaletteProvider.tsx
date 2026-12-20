@@ -81,7 +81,7 @@ import { requestGitAction } from '@/features/panel/git/GitPanel'
 import { focusedTab, isFileTab, isNewTab, findLeaf } from '@/features/panes/tree'
 import { useTheme } from '@/features/appearance/ThemeProvider'
 import { allMessages, getLocale, tr, translateMessage, type TranslationKey } from '@/i18n/core'
-import { useSessionActions, type SessionTarget } from '@/features/sidebar/SessionActions'
+import { sessionPositionManaged, useSessionActions, type SessionTarget } from '@/features/sidebar/SessionActions'
 import { getEngineState } from '@/features/engine/store'
 import { getPanelLayout, getPanelScope, openRightTab } from '@/features/panel/workspaceStore'
 import { getFiles, saveFile, showFiles } from '@/features/files/store'
@@ -525,8 +525,8 @@ export function CommandPaletteProvider({ children }: { children: ReactNode }) {
       File,
       () => sessions.requestResult('bottom', sessionTarget(target!.id)!),
       undefined,
-      hasSession,
-      t('palette.noSession'),
+      () => hasSession() && !sessionPositionManaged(target!.id),
+      hasSession() ? t('session.positionManaged') : t('palette.noSession'),
     )
     add(
       'session.archive',

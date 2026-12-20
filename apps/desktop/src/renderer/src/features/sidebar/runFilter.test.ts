@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import type { Project } from '@/data'
+import type { Project, Session } from '@/data'
 import type { SessionLane } from '@/features/board/sessionLanes'
 import { filterProjects, filterSessions, laneMatches } from './runFilter'
 
@@ -59,5 +59,54 @@ describe('侧栏按状态筛选', () => {
     expect(filterSessions([parent], lanes, 'waiting')).toEqual([
       { ...parent, childSessions: [parent.childSessions[1]] },
     ])
+  })
+
+  it('多级筛选保留全部命中路径和兄弟顺序，命中根也要剪掉未命中后代，不改输入', () => {
+    const root = {
+      id: 'root',
+      pinnedAt: 1,
+      childSessions: [
+        { id: 'skip', childSessions: [{ id: 'none' }] },
+        { id: 'left', title: '左', childSessions: [{ id: 'ask' }, { id: 'run' }] },
+        { id: 'right', childSessions: [{ id: 'err' }, { id: 'idle' }, { id: 'new' }] },
+      ],
+    }
+    const rows = [root, { id: 'missing' }, { id: 'second' }]
+    const before = structuredClone(rows)
+    const withRoots = new Map(lanes).set('root', 'running').set('second', 'running')
+    expect(filterSessions(rows, withRoots, 'running')).toEqual([
+      { id: 'root', pinnedAt: 1, childSessions: [{ id: 'left', title: '左', childSessions: [{ id: 'run' }] }] },
+      { id: 'second' },
+    ])
+    expect(filterSessions(rows, withRoots, 'waiting')).toEqual([
+      {
+        id: 'root',
+        pinnedAt: 1,
+        childSessions: [
+          { id: 'left', title: '左', childSessions: [{ id: 'ask' }] },
+          { id: 'right', childSessions: [{ id: 'err' }, { id: 'new' }] },
+        ],
+      },
+    ])
+    expect(rows).toEqual(before)
+  })
+
+  it('12000 层只命中最深节点时保留完整路径，未命中时整组排除', () => {
+    const depth = 12000
+    let root: Session = { id: 'run', title: 'leaf', status: 'running' }
+    for (let i = depth - 2; i >= 0; i--)
+      root = { id: String(i), title: 'parent', status: 'idle', childSessions: [root] }
+    const projects = [{ ...project('p', []), sessions: [root] }]
+    const out = filterProjects(projects, lanes, 'running')
+    expect(out).toHaveLength(1)
+    let path = out[0].sessions
+    let count = 0
+    while (path.length === 1 && count < depth - 1 && path[0].id === String(count)) {
+      path = path[0].childSessions ?? []
+      count++
+    }
+    expect(count).toBe(depth - 1)
+    expect(path.map(s => s.id)).toEqual(['run'])
+    expect(filterProjects(projects, lanes, 'waiting')).toEqual([])
   })
 })

@@ -1,10 +1,11 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { EngineInfo, SessionSettings } from '@pixelsky/protocol'
 import type { EngineAdapter, EngineSession, SessionContext } from '../src/adapter'
 import { EngineHost } from '../src/host'
 import { ENGINES } from '../src/registry'
+import { Store } from '../src/store'
 import { makeTmp, removeTmp } from './helpers/tmp'
 let root: string, hosts: EngineHost[]
 beforeEach(() => {
@@ -84,7 +85,248 @@ function setup() {
   const record = host.createSession({ projectId: host.addProject(root).id })
   return { host, adapter, record, dataDir }
 }
+
+function family() {
+  const fixture = setup()
+  const { host, record } = fixture
+  const createChild = () =>
+    host.createSession({
+      projectId: record.projectId,
+      delegationParentId: record.id,
+      engine: 'claude',
+      model: 'chosen',
+    })
+  return { ...fixture, createChild, child: createChild() }
+}
+
 describe('归档与删除生命周期', () => {
+  it.each(['仅后台计数', '仅后台命令', '仅后台子智能体'])('%s 仍需整组确认，关闭后不再显示活动', async source => {
+    const { host, adapter, record, child, createChild } = family()
+    const sibling = createChild()
+    await host.send(record.id, '父任务')
+    await until(() => !!adapter.sessions[0]?.active)
+    adapter.sessions[0].finish()
+    await host.send(child.id, '子任务')
+    await until(() => !!adapter.sessions[1]?.active)
+    const [parentSession, childSession] = adapter.sessions
+    const { ctx } = childSession
+    if (source === '仅后台计数') ctx.emit({ type: 'background', count: 1 })
+    if (source === '仅后台命令')
+      ctx.emit({ type: 'tasks', tasks: [{ id: 'shell', kind: 'local_bash', description: '构建', message: null }] })
+    if (source === '仅后台子智能体')
+      ctx.emit({
+        type: 'subagents',
+        subagents: [{ id: 'agent', label: '检查', background: true, status: 'running', message: null }],
+      })
+    childSession.finish()
+    const before = host.open(child.id)
+    const parentBefore = host.open(record.id)
+    expect(before.state).toBe('idle')
+    await expect(host.archiveSession(record.id, true)).rejects.toThrow('SESSION_RUNNING')
+    expect(host.open(child.id)).toBe(before)
+    expect(host.open(record.id)).toBe(parentBefore)
+    expect(parentSession.closed || childSession.closed).toBe(false)
+    expect(host.record(sibling.id)?.archivedAt).toBeNull()
+    await host.archiveSession(record.id, true, true)
+    expect(parentSession.closed && childSession.closed).toBe(true)
+    for (const { id } of [record, child, sibling]) expect(host.record(id)?.archivedAt).toBeGreaterThan(0)
+    const after = host.open(child.id)
+    expect(after.background ?? 0).toBe(0)
+    expect(after.tasks).toEqual([])
+    if (source === '仅后台子智能体') expect(after.subagents).toMatchObject([{ id: 'agent', status: 'stopped' }])
+    await host.archiveSession(record.id, false)
+    expect(host.open(child.id)).toMatchObject({ state: 'idle', queuePaused: true, record: { archivedAt: null } })
+    expect(host.loaded(sibling.id)).toBeNull()
+    await host.archiveSession(record.id, true)
+    expect(adapter.sessions).toHaveLength(2)
+  })
+
+  it('后台活动已结束时保留子智能体历史，归档无须确认', async () => {
+    const { host, adapter, record, child } = family()
+    await host.send(child.id, '已完成')
+    await until(() => !!adapter.sessions[0]?.active)
+    const session = adapter.sessions[0]
+    const subagents = ['completed', 'stopped', 'failed'].map(status => ({
+      id: status,
+      label: status,
+      status,
+      message: null,
+      background: true,
+    }))
+    session.ctx.emit({ type: 'background', count: 1 })
+    session.finish()
+    session.ctx.emit({ type: 'subagents', subagents })
+    session.ctx.emit({ type: 'background', count: 0 })
+    await host.archiveSession(record.id, true)
+    expect(host.open(child.id).subagents).toEqual(subagents)
+    expect(host.record(child.id)?.archivedAt).toBeGreaterThan(0)
+  })
+
+  it('父空闲、子运行时先整组确认，停止期间锁定全组，确认后保留排队和置顶，重开再恢复', async () => {
+    const { host, adapter, record, createChild, child, dataDir } = family()
+    const sibling = createChild()
+    const pinnedAt = host.setSessionPinned(record.id, true).pinnedAt
+    await host.send(record.id, '父任务')
+    await until(() => !!adapter.sessions[0]?.active)
+    adapter.sessions[0].finish()
+    await host.send(child.id, '子任务')
+    await until(() => !!adapter.sessions[1]?.active)
+    await host.send(child.id, '稍后')
+    const [idle, running] = adapter.sessions
+    await expect(host.archiveSession(record.id, true)).rejects.toThrow('SESSION_RUNNING')
+    expect(idle.closed).toBe(false)
+    expect(host.open(record.id).queuePaused).toBe(false)
+    expect(running.active).toBeTruthy()
+    expect(host.open(child.id).queuePaused).toBe(false)
+    let release!: () => void
+    running.stopping = () =>
+      new Promise<void>(resolve => {
+        release = resolve
+      })
+    const archiving = host.archiveSession(record.id, true, true)
+    await until(() => !!release)
+    expect(() => createChild()).toThrow('父会话')
+    await expect(host.archiveSession(record.id, true, true)).rejects.toThrow('正在处理')
+    for (const { id } of [record, child, sibling]) {
+      expect(host.record(id)?.archivedAt).toBeNull()
+      expect(() => host.setSessionBottom(id, true)).toThrow('正在处理')
+      await expect(host.send(id, '迟到')).rejects.toThrow('正在处理')
+    }
+    running.stopping = null
+    release()
+    await archiving
+    expect(idle.closed && running.closed).toBe(true)
+    expect(host.loaded(sibling.id)).toBeNull()
+    const archivedAt = host.record(record.id)?.archivedAt
+    expect(archivedAt).toBeGreaterThan(0)
+    const reopened = new EngineHost({ dataDir, adapters: { claude: new Adapter() }, emit: () => {} })
+    hosts.push(reopened)
+    for (const { id } of [record, child, sibling]) expect(reopened.record(id)).toMatchObject({ archivedAt, pinnedAt })
+    await reopened.archiveSession(record.id, false)
+    for (const { id } of [record, child, sibling]) {
+      expect(reopened.record(id)).toMatchObject({ archivedAt: null, pinnedAt })
+      expect(reopened.loaded(id)).toBeNull()
+    }
+    expect(reopened.open(child.id)).toMatchObject({ state: 'idle', queuePaused: true, queue: [{ text: '稍后' }] })
+  })
+
+  it('子项单独处理中拒绝父项操作；中断失败不写任何归档标记，释放保护后能重试', async () => {
+    const { host, adapter, record, child, createChild } = family()
+    const sibling = createChild()
+    await host.send(child.id, '工作')
+    await until(() => !!adapter.sessions[0]?.active)
+    const session = adapter.sessions[0]
+    let reject!: (reason: Error) => void
+    session.stopping = () =>
+      new Promise<void>((_, fail) => {
+        reject = fail
+      })
+    const archiving = host.archiveSession(child.id, true, true)
+    await until(() => !!reject)
+    await expect(host.archiveSession(record.id, true, true)).rejects.toThrow('正在处理')
+    expect(() => host.setSessionPinned(record.id, true)).toThrow('正在处理')
+    reject(new Error('单项中断失败'))
+    await expect(archiving).rejects.toThrow('单项中断失败')
+    session.stopping = async () => {
+      throw new Error('整组中断失败')
+    }
+    await expect(host.archiveSession(record.id, true, true)).rejects.toThrow('整组中断失败')
+    for (const { id } of [record, child, sibling])
+      expect(host.record(id)).toMatchObject({ archivedAt: null, pinnedAt: null })
+    session.stopping = null
+    await host.archiveSession(record.id, true, true)
+    for (const { id } of [record, child, sibling]) expect(host.record(id)?.archivedAt).toBeGreaterThan(0)
+  })
+
+  it('子任务插队在等待中断时归档父任务，迟到的插队请求不能恢复或执行', async () => {
+    const { host, adapter, record, child } = family()
+    await host.send(child.id, '当前')
+    await until(() => !!adapter.sessions[0]?.active)
+    const { queueId } = await host.send(child.id, '插队')
+    let release!: () => void
+    const session = adapter.sessions[0]
+    session.stopping = () =>
+      new Promise<void>(resolve => {
+        session.stopping = null
+        release = resolve
+      })
+    const pending = host.runQueuedNow(child.id, queueId)
+    await until(() => !!release)
+    await host.archiveSession(record.id, true, true)
+    release()
+    await expect(pending).rejects.toThrow('正在处理')
+    for (const { id } of [record, child]) expect(host.record(id)?.archivedAt).toBeGreaterThan(0)
+    expect(host.open(child.id)).toMatchObject({ queuePaused: true, queue: [{ text: '插队' }] })
+    expect(adapter.sessions).toHaveLength(1)
+  })
+
+  it('等待重连的子项在另一个子项运行时保持原样，确认后结算重连', async () => {
+    const { host, adapter, record, child, createChild } = family()
+    const sibling = createChild()
+    await host.send(child.id, '断线')
+    await until(() => !!adapter.sessions[0]?.active)
+    const [session] = adapter.sessions
+    session.ctx.emit({
+      type: 'turn_completed',
+      turnId: session.active!,
+      outcome: 'failed',
+      error: 'stream disconnected before completion: error sending request',
+    })
+    session.active = null
+    await host.send(sibling.id, '运行')
+    await until(() => !!adapter.sessions[1]?.active)
+    await expect(host.archiveSession(record.id, true)).rejects.toThrow('SESSION_RUNNING')
+    expect(host.open(child.id).queue[0]?.reconnect?.attempt).toBe(1)
+    await host.archiveSession(record.id, true, true)
+    expect(host.open(child.id)).toMatchObject({
+      queuePaused: true,
+      queue: [{ status: 'failed', reconnected: 0, reconnect: undefined }],
+    })
+  })
+
+  it('发送取消归档时子项落盘失败，退回未接收的消息，原消息 ID 可以重试', async () => {
+    const { host, adapter, record, child, dataDir } = family()
+    await host.archiveSession(record.id, true)
+    const input = { text: '只执行一次', clientMessageId: 'retry' }
+    const original = Store.prototype.saveRecord
+    const write = vi.spyOn(Store.prototype, 'saveRecord').mockImplementation(function (this: Store, value) {
+      if (value.id === child.id && !value.archivedAt) throw new Error('恢复失败')
+      original.call(this, value)
+    })
+    try {
+      await expect(host.send(record.id, input)).rejects.toThrow('恢复失败')
+    } finally {
+      write.mockRestore()
+    }
+    expect(host.open(record.id).queue).toEqual([])
+    expect(JSON.parse(readFileSync(join(dataDir, 'sessions', record.id, 'queue.json'), 'utf8')).items).toEqual([])
+    for (const { id } of [record, child]) expect(host.record(id)?.archivedAt).toBeGreaterThan(0)
+    await host.send(record.id, input)
+    await until(() => !!adapter.sessions[0]?.active)
+    expect(adapter.sessions[0].inputs).toEqual(['只执行一次'])
+    for (const { id } of [record, child]) expect(host.record(id)?.archivedAt).toBeNull()
+  })
+
+  it.each(['send', 'resumeQueue', 'runQueuedNow'])('%s 自动恢复父和委派后代，保留未选中子项的队列', async action => {
+    const { host, adapter, record, child, createChild } = family()
+    const cold = createChild()
+    await host.send(record.id, '开始')
+    await until(() => !!adapter.sessions[0]?.active)
+    const { queueId } = await host.send(record.id, '待执行')
+    await host.send(child.id, '子任务')
+    await until(() => !!adapter.sessions[1]?.active)
+    await host.send(child.id, '子任务等待')
+    await host.archiveSession(record.id, true, true)
+    if (action === 'send') await host.send(record.id, '新的')
+    else if (action === 'resumeQueue') host.resumeQueue(record.id)
+    else await host.runQueuedNow(record.id, queueId)
+    await until(() => !!adapter.sessions[2]?.active)
+    expect(adapter.sessions[2].inputs).toEqual([action === 'send' ? '新的' : '待执行'])
+    for (const { id } of [record, child, cold]) expect(host.record(id)?.archivedAt).toBeNull()
+    expect(host.loaded(cold.id)).toBeNull()
+    expect(host.open(child.id)).toMatchObject({ state: 'idle', queuePaused: true, queue: [{ text: '子任务等待' }] })
+  })
+
   it('子任务覆盖即时进入网关执行记录并持久化，不重启主会话或修改新会话默认值', async () => {
     const { host, adapter, record, dataDir } = setup()
     await host.send(record.id, '开始工作')

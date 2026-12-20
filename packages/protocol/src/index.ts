@@ -328,6 +328,7 @@ export {
   sessionTitle as normalizeSessionTitle,
   bottomOrder,
   pinnedOrder,
+  delegationFamilies,
   CHAT_PROJECT_ID,
   isChatProject,
   PROJECT_NAME_LIMIT,

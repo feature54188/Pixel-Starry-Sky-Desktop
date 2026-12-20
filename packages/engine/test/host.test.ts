@@ -1688,6 +1688,34 @@ describe('停止时连同后台子智能体', () => {
   let hostRef: EngineHost
   const host0 = (id: string) => hostRef.open(id)
 
+  it('委派子项前台正常完成后仍有后台工作，父项归档先确认，恢复不重启后台', async () => {
+    const host = makeHost()
+    const { record } = setup(host)
+    const child = host.createSession({
+      projectId: record.projectId,
+      delegationParentId: record.id,
+      engine: 'claude',
+      model: 'claude-sonnet-5-5',
+    })
+    await host.send(child.id, '并行跑')
+    await waitFor(() => turnsDone(child.id) === 1)
+    const before = host.open(child.id)
+    expect(before).toMatchObject({ state: 'idle', background: 3, record: { lastOutcome: 'completed' } })
+    expect(before.tasks).toHaveLength(4)
+    await expect(host.archiveSession(record.id, true)).rejects.toThrow('SESSION_RUNNING')
+    expect(host.record(record.id)?.archivedAt).toBeNull()
+    expect(host.open(child.id)).toBe(before)
+    expect(await host.taskOutput(child.id, 'bg1')).toMatchObject({ output: 'listening on 3000\n' })
+    await host.archiveSession(record.id, true, true)
+    expect(host.open(child.id)).toMatchObject({ background: 0, tasks: [], queuePaused: true })
+    expect(host.open(child.id).subagents.map(a => a.status)).toEqual(['stopped', 'stopped'])
+    expect(host.record(child.id)?.archivedAt).toBeGreaterThan(0)
+    await host.archiveSession(record.id, false)
+    expect(host.open(child.id)).toMatchObject({ state: 'idle', background: 0, tasks: [], record: { archivedAt: null } })
+    expect(spawnArgs()).toHaveLength(1)
+    await host.archiveSession(record.id, true)
+  }, 15_000)
+
   it('background: true：后台子智能体和编排都停，后台命令留着；只有一条汇总提示', async () => {
     const host = (hostRef = makeHost())
     const record = await start(host)

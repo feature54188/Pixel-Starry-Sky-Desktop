@@ -2,6 +2,8 @@ import { createContext, useContext, useEffect, useRef, useState, type ReactNode 
 import { X } from 'lucide-react'
 import { isLive } from '@/features/engine'
 import { bridge, getEngineState } from '@/features/engine/store'
+import { hasVisibleDelegationParent, sidebarSource } from '../engine/sidebarData'
+import { getDotEligible } from '@/features/dot/store'
 import { paneActions } from '@/features/panes/store'
 import { SESSION_REMOVED_EVENT } from '@/features/engine/sessionLifecycle'
 import { ConfirmDialog } from '@/ui/ConfirmDialog'
@@ -10,7 +12,7 @@ import { useI18n } from '@/i18n/I18nProvider'
 import { translateMessage } from '@/i18n/core'
 import { retainSessionFiles } from '@/features/files/store'
 import { RenameSessionDialog } from './RenameSessionDialog'
-import { isChatProject, normalizeSessionTitle } from '@pixelsky/protocol'
+import { delegationFamilies, isChatProject, normalizeSessionTitle } from '@pixelsky/protocol'
 import { demo, demoSessionChanges } from '@/data/demo'
 import { machineOf } from '@/features/machines/store'
 import { sessionRecord } from '@/features/session/branch/store'
@@ -22,6 +24,23 @@ export interface SessionTarget {
   running: boolean
   bottomed?: boolean
   pinned?: boolean
+  /** 嵌套委派子项的位置由父会话管理，归档和删除仍操作自身。 */
+  positionManaged?: boolean
+}
+/** 只在发起位置操作或打开命令面板时查询，行渲染直接使用嵌套关系。 */
+export function sessionPositionManaged(id: string): boolean {
+  if (!isLive) return false
+  const { projects, sessions } = getEngineState()
+  const source = sidebarSource(projects, sessions, machineOf(id), getDotEligible(), machineOf)
+  return hasVisibleDelegationParent(id, source.projects, source.sessions)
+}
+
+function hasDelegatedSessions(id: string): boolean {
+  if (!isLive) return false
+  const records = getEngineState().sessions.map(s => s.record)
+  const { rootById } = delegationFamilies(records)
+  const root = rootById.get(id)
+  return root !== undefined && records.some(r => r.delegationParentId === id && rootById.get(r.id) === root)
 }
 type Action = 'archive' | 'restore' | 'delete' | 'rename' | 'bottom' | 'pin'
 interface Context {
@@ -40,6 +59,7 @@ export function useSessionActions(): Context {
 interface Request {
   action: 'archive' | 'delete'
   target: SessionTarget
+  withSubsessions?: boolean
 }
 type ToastKind =
   | 'archive'
@@ -82,6 +102,9 @@ export function SessionActionsProvider({ children }: { children: ReactNode }) {
   const [chat, setChat] = useState<{ id: string; note?: ChatDeleteNote } | null>(null)
   const returnFocus = useRef<HTMLElement | null>(null)
   const pendingResult = useRef<((ok: boolean) => void) | null>(null)
+  const confirmArchive = (target: SessionTarget): void => {
+    setConfirm({ action: 'archive', target, withSubsessions: hasDelegatedSessions(target.id) })
+  }
   const resolveResult = (ok: boolean): void => {
     pendingResult.current?.(ok)
     pendingResult.current = null
@@ -122,6 +145,7 @@ export function SessionActionsProvider({ children }: { children: ReactNode }) {
       record = snapshot?.record ?? summary?.record
     return record
       ? {
+          ...target,
           id: record.id,
           title: record.title,
           bottomed: !!record.bottomedAt,
@@ -190,7 +214,7 @@ export function SessionActionsProvider({ children }: { children: ReactNode }) {
       resolveResult(true)
     } catch (error) {
       if (action === 'archive' && (error as Error).message.includes('SESSION_RUNNING'))
-        setConfirm({ action, target: { ...fresh(target), running: true } })
+        confirmArchive({ ...fresh(target), running: true })
       else {
         const message = translateMessage((error as Error).message) || t('session.retry')
         if (confirm) setError(message)
@@ -233,6 +257,13 @@ export function SessionActionsProvider({ children }: { children: ReactNode }) {
   }
   const request = (action: Action, target: SessionTarget): void => {
     if (working.current) return
+    if (
+      (action === 'bottom' || action === 'pin') &&
+      (isLive ? sessionPositionManaged(target.id) : target.positionManaged)
+    ) {
+      resolveResult(false)
+      return
+    }
     const current = fresh(target)
     setError(null)
     returnFocus.current =
@@ -253,7 +284,7 @@ export function SessionActionsProvider({ children }: { children: ReactNode }) {
         },
         () => {},
       )
-    } else if (action === 'archive' && current.running) setConfirm({ action, target: current })
+    } else if (action === 'archive' && current.running) confirmArchive(current)
     else void apply(action, current, false)
   }
   const copyId = (target: SessionTarget): void => {
@@ -295,15 +326,24 @@ export function SessionActionsProvider({ children }: { children: ReactNode }) {
       )}
       {confirm && selected && (
         <ConfirmDialog
-          title={t(confirm.action === 'delete' ? 'session.deleteTitle' : 'session.archiveTitle', {
-            title: selected.title,
-          })}
+          title={t(
+            confirm.action === 'delete'
+              ? 'session.deleteTitle'
+              : confirm.withSubsessions
+                ? 'session.archiveFamilyTitle'
+                : 'session.archiveTitle',
+            {
+              title: selected.title,
+            },
+          )}
           description={
             <>
               <p>
                 {t(
                   confirm.action !== 'delete'
-                    ? 'session.archiveDescription'
+                    ? confirm.withSubsessions
+                      ? 'session.archiveFamilyDescription'
+                      : 'session.archiveDescription'
                     : chatNote
                       ? 'session.deleteChatDescription'
                       : 'session.deleteDescription',
@@ -324,7 +364,9 @@ export function SessionActionsProvider({ children }: { children: ReactNode }) {
                 </p>
               )}
               {(selected.running || confirm.target.running) && (
-                <p className="mt-2 text-warn">{t('session.stopDescription')}</p>
+                <p className="mt-2 text-warn">
+                  {t(confirm.withSubsessions ? 'session.stopFamilyDescription' : 'session.stopDescription')}
+                </p>
               )}
             </>
           }

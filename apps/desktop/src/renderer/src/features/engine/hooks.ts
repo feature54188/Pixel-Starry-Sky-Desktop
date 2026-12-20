@@ -51,7 +51,7 @@ import { enableSessionChecks } from '@/features/checks/sessionChecks'
 import { fastBlockedText, fastHintText, relativeTime, selfModelOptions } from './labels'
 import { resumeModel } from '@/features/resume/model'
 import { effortDefaultsFor } from './effortDefaults'
-import { sidebarData, demoSidebarData, type PinnedSession } from './sidebarData'
+import { sidebarData, sidebarSource, demoSidebarData, type PinnedSession } from './sidebarData'
 import { useTuiBusy } from '@/features/terminal/useTuiBusy'
 import { useSidebarFreeze } from './sidebarFreeze'
 import { useAccount } from '@/features/account/useAccount'
@@ -93,7 +93,6 @@ import { demo, useDemoSessionChanges } from '@/data/demo'
 import { stopTargets } from '@/features/session/live/subagentStop'
 import { getStopBackgroundAgents } from '@/features/settings/stopBackgroundAgents'
 import { useDots } from '@/features/dot/store'
-import { listedSessions } from '@/features/dot/visibility'
 
 /** 是否连接了真实引擎（演示模式下为 false） */
 export const isLive = !!bridge
@@ -168,16 +167,8 @@ export function useSidebarData(): SidebarData {
         ? demoSidebarData(own, [], demoChanges, unread)
         : demoSidebarData(demoProjects, demoRecent, demoChanges, unread)
     }
-    return sidebarData(
-      projects.filter(p => machineOf(p.id) === machines.currentId),
-      listedSessions(
-        sessions.filter(s => machineOf(s.record.id) === machines.currentId),
-        dotVisible,
-      ),
-      unread,
-      stamp => relativeTime(stamp, now),
-      frozen,
-    )
+    const source = sidebarSource(projects, sessions, machines.currentId, dotVisible, machineOf)
+    return sidebarData(source.projects, source.sessions, unread, stamp => relativeTime(stamp, now), frozen)
   }, [projects, sessions, unread, now, locale, demoChanges, machines.currentId, frozen, tuiBusy, dotVisible])
 }
 

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { HostEvent } from '@pixelsky/protocol'
+import { SESSION_REMOVED_EVENT } from './sessionLifecycle'
 
 // 快照的引用计数与释放（docs/ui/renderer-memory.md §3.4）
 vi.mock('@/data', () => ({ isDemo: false }))
@@ -107,6 +108,31 @@ describe('engine store 快照释放', () => {
       listEvent(IDS.map(id => summary(id, id === 'a' ? { record: { ...summary(id).record, archivedAt: 1 } } : {}))),
     )
     expect(keys(store)).toEqual(['b'])
+  })
+
+  it('同次清单只通知移除和新归档的父子项，已有归档项不重复通知，仍挂载的快照不释放', async () => {
+    const store = await setup()
+    const family = (id: string, archivedAt?: number) =>
+      summary(id, {
+        record: { ...summary(id).record, delegationParentId: id === 'a' ? undefined : 'a', archivedAt },
+      })
+    onEvent(listEvent(IDS.map(id => family(id, id === 'd' ? 1 : undefined))))
+    await openAndRelease(store, ['a', 'b', 'e'])
+    store.retainSession('c')
+    await store.openSession('c')
+    const dispatch = vi.spyOn(window, 'dispatchEvent')
+    const next = listEvent(['a', 'b', 'c', 'd'].map(id => family(id, 2)))
+    onEvent(next)
+    expect(dispatch).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        type: SESSION_REMOVED_EVENT,
+        detail: { ids: ['e', 'a', 'b', 'c'] },
+      }),
+    )
+    expect(keys(store)).toEqual(['c'])
+    onEvent(next)
+    expect(dispatch).toHaveBeenCalledOnce()
+    store.releaseSession('c')
   })
 
   it('释放后事件不会重建快照，再打开序号衔接', async () => {

@@ -16,6 +16,7 @@ const fields = new Set([
   'serviceId',
   'copyId',
   'parentId',
+  'delegationParentId',
   'expectedTurnId',
   'fromItemId',
   'userItemId',

@@ -22,6 +22,8 @@ let started = false
 let accountKey = ''
 const publish = (): void => listeners.forEach(fn => fn())
 
+export const getDotEligible = (): boolean => state.eligible
+
 export function refreshDots(): Promise<void> {
   if (pending) return pending
   const api = window.pixelsky?.dotChat

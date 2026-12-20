@@ -9,6 +9,15 @@ export interface ArchivedItem {
   time?: string
 }
 
+/** 归档树也会带出尚未归档的子项。仅演示列表的根允许缺少归档时间戳。 */
+export function archivedItems<T extends ArchivedItem & { archivedAt?: number | null }>(
+  sessions: readonly T[],
+  demoRoots: readonly ArchivedItem[] = [],
+): T[] {
+  const legacy = new Set(demoRoots.map(s => s.id))
+  return sessions.filter(s => !!s.archivedAt || (s.archivedAt === undefined && legacy.has(s.id)))
+}
+
 /**
  * 这次还要删的：打开确认框时记下的这批里，没删成功过、现在仍是归档的（期间被恢复或已经没了的跳过）。
  * archivedNow 返回 null = 会话已经不在了

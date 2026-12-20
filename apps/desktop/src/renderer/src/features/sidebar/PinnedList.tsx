@@ -9,7 +9,7 @@ import type { PinnedSession } from '@/features/engine/sidebarData'
 import { SessionRow } from './SessionRow'
 import type { SessionCard, SessionLane } from '@/features/board/sessionLanes'
 import { LANE_LABEL, LANE_TONE } from './RunStatusPill'
-import { SubsessionGroup } from './SubsessionGroup'
+import { SubsessionGroup, useSubsessionGroup } from './SubsessionGroup'
 
 /** 侧栏「置顶」分组：置顶的会话（会话菜单里「置顶」，取消也在同一个菜单里；任务看板入口在 SidebarNav） */
 export function PinnedList({
@@ -60,6 +60,7 @@ function PinnedRow({
   card,
   lanes,
   cards,
+  positionManaged,
 }: {
   session: PinnedSession
   selectedSessionId: string | null
@@ -69,11 +70,13 @@ function PinnedRow({
   card: SessionCard | undefined
   lanes?: ReadonlyMap<string, SessionLane>
   cards?: ReadonlyMap<string, SessionCard>
+  positionManaged?: boolean
 }) {
   const running = session.status === 'running'
   const unread = session.status === 'unread'
   const status = useRowStatus(session.id, { card, running, unread })
   const ring = ringOf(selected)
+  const group = useSubsessionGroup(session.childSessions)
   const content = (
     <>
       <Pin size={16} strokeWidth={1.5} className="shrink-0 text-fg-muted" />
@@ -88,9 +91,18 @@ function PinnedRow({
   return (
     <div data-session-item={session.id} className="flex min-w-0 flex-col gap-px">
       <SessionRow
-        target={{ id: session.id, title: session.title, pinned: true, archived: false, running }}
+        target={{
+          id: session.id,
+          title: session.title,
+          pinned: !!session.pinnedAt,
+          bottomed: !!session.bottomedAt,
+          archived: !!session.archivedAt,
+          running,
+          positionManaged,
+        }}
         selected={selected}
         onSelect={onSelect}
+        subsessionToggle={group?.toggle}
         trailing={
           lane ? (
             <span className={cn('shrink-0 text-meta', LANE_TONE[lane])}>{tr(LANE_LABEL[lane])}</span>
@@ -118,12 +130,14 @@ function PinnedRow({
           {content}
         </StatusHover>
       </SessionRow>
-      {!!session.childSessions?.length && (
+      {group && (
         <SubsessionGroup
           parentId={session.id}
-          sessions={session.childSessions}
+          group={group}
           renderSession={child => (
             <PinnedRow
+              key={child.id}
+              positionManaged
               session={child}
               selectedSessionId={selectedSessionId}
               selected={child.id === selectedSessionId}

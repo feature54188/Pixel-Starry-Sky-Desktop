@@ -75,6 +75,106 @@ afterEach(async () => {
 })
 
 describe('独立委派会话', () => {
+  it('手动分叉的位置独立，子会话的分叉保留权限限制，普通分叉可以带自己的委派子项', async () => {
+    const parent = host.createSession({ projectId: host.addProject(root).id, permissionMode: 'full' })
+    const child = host.createSession({ ...target(parent), permissionMode: 'ask' })
+    const { record: copy } = await host.forkSession(child.id, null)
+    const { record: fork } = await host.forkSession(parent.id, null)
+    const own = host.createSession(target(fork))
+    const identity = {
+      delegationParentId: parent.id,
+      delegationPermission: 'custom',
+      permissionMode: 'ask',
+      forkedFrom: { sessionId: child.id, title: child.title },
+    }
+    expect(copy).toMatchObject(identity)
+    expect(() => host.createSession(target(copy))).toThrow('子会话不能再创建子会话')
+    const { bottomedAt } = host.setSessionBottom(copy.id, true)
+    const { pinnedAt } = host.setSessionPinned(parent.id, true)
+    expect(host.record(child.id)?.pinnedAt).toBe(pinnedAt)
+    expect(host.record(copy.id)).toMatchObject({ ...identity, pinnedAt: null, bottomedAt })
+    await host.archiveSession(parent.id, true)
+    expect(host.record(child.id)?.archivedAt).toBeGreaterThan(0)
+    expect(host.record(copy.id)).toMatchObject({ ...identity, archivedAt: null, bottomedAt })
+    await expect(host.send(copy.id, '不能绕过父会话归档')).rejects.toThrow('父会话')
+    for (const { id } of [fork, own]) expect(host.record(id)).toMatchObject({ archivedAt: null, pinnedAt: null })
+    const stamp = host.setSessionPinned(fork.id, true).pinnedAt
+    await host.archiveSession(fork.id, true)
+    await host.archiveSession(parent.id, false)
+    expect(host.record(child.id)?.archivedAt).toBeNull()
+    for (const { id } of [fork, own]) {
+      expect(host.record(id)?.pinnedAt).toBe(stamp)
+      expect(host.record(id)?.archivedAt).toBeGreaterThan(0)
+    }
+    expect(host.record(copy.id)).toMatchObject({ ...identity, archivedAt: null, pinnedAt: null, bottomedAt })
+  })
+
+  it('置顶和置底在创建时继承，两种权限来源和执行记录都跟随，子项操作不改父项或旁支', async () => {
+    const projectId = host.addProject(root).id
+    const parent = host.createSession({ projectId, permissionMode: 'full' })
+    const other = host.createSession({ projectId })
+    const pinnedAt = host.setSessionPinned(parent.id, true).pinnedAt
+    const inherited = host.createSession(target(parent))
+    const custom = host.createSession({ ...target(parent), permissionMode: 'ask' })
+    expect(inherited).toMatchObject({ pinnedAt, delegationPermission: 'inherit' })
+    expect(custom).toMatchObject({ pinnedAt, delegationPermission: 'custom' })
+    await host.send(custom.id, '独立运行')
+    await vi.waitFor(() => expect(runtime.sessions).toHaveLength(1))
+    const updatedAt = runtime.sessions[0].record().updatedAt
+    const storedAt = host.loaded(custom.id)!.record.updatedAt
+    host.setSessionPinned(inherited.id, false)
+    expect(host.record(parent.id)?.pinnedAt).toBe(pinnedAt)
+    expect(host.record(custom.id)?.pinnedAt).toBe(pinnedAt)
+    expect(host.setSessionPinned(parent.id, true).pinnedAt).toBe(pinnedAt)
+    expect(host.record(inherited.id)?.pinnedAt).toBe(pinnedAt)
+    const bottomedAt = host.setSessionBottom(parent.id, true).bottomedAt
+    const late = host.createSession(target(parent))
+    expect(bottomedAt).toBeGreaterThan(0)
+    for (const { id } of [parent, inherited, custom, late])
+      expect(host.record(id)).toMatchObject({ bottomedAt, pinnedAt: null })
+    expect(runtime.sessions[0].record()).toMatchObject({ updatedAt, bottomedAt, pinnedAt: null })
+    host.setSessionBottom(parent.id, false)
+    for (const { id } of [parent, inherited, custom, late]) expect(host.record(id)?.bottomedAt).toBeNull()
+    host.setSessionBottom(inherited.id, true)
+    const again = host.setSessionPinned(parent.id, true).pinnedAt
+    for (const { id } of [parent, inherited, custom, late])
+      expect(host.record(id)).toMatchObject({ bottomedAt: null, pinnedAt: again })
+    expect(runtime.sessions[0].record()).toMatchObject({ updatedAt, pinnedAt: again, permissionMode: 'ask' })
+    expect(host.loaded(custom.id)?.record).toMatchObject({ updatedAt: storedAt, pinnedAt: again, bottomedAt: null })
+    host.setSessionPinned(parent.id, false)
+    for (const { id } of [parent, inherited, custom, late]) expect(host.record(id)?.pinnedAt).toBeNull()
+    expect(host.loaded(inherited.id)).toBeNull()
+    expect(host.record(other.id)).toEqual(other)
+    expect(runtime.interrupt).not.toHaveBeenCalled()
+  })
+
+  it('单独归档和发送只影响子项，父归档后拒绝发送与继续，不会借子项恢复父项', async () => {
+    const parent = host.createSession({ projectId: host.addProject(root).id })
+    const child = host.createSession(target(parent))
+    const sibling = host.createSession(target(parent))
+    await host.archiveSession(child.id, true)
+    expect(host.record(parent.id)?.archivedAt).toBeNull()
+    expect(host.record(sibling.id)?.archivedAt).toBeNull()
+    await host.send(child.id, '继续')
+    await vi.waitFor(() => expect(runtime.sessions).toHaveLength(1))
+    expect(host.record(child.id)?.archivedAt).toBeNull()
+    const queued = await host.send(child.id, '保留')
+    await host.archiveSession(parent.id, true, true)
+    const archivedAt = host.record(parent.id)?.archivedAt
+    expect(archivedAt).toBeGreaterThan(0)
+    await expect(host.send(child.id, '拒绝')).rejects.toThrow('父会话')
+    expect(() => host.resumeQueue(child.id)).toThrow('父会话')
+    await expect(host.runQueuedNow(child.id, queued.queueId)).rejects.toThrow('父会话')
+    await expect(host.send(parent.id, '  ')).rejects.toThrow()
+    expect(host.open(child.id)).toMatchObject({ queuePaused: true, queue: [{ text: '保留' }] })
+    for (const { id } of [parent, child, sibling]) expect(host.record(id)?.archivedAt).toBe(archivedAt)
+    expect(runtime.sessions).toHaveLength(1)
+    await host.deleteSession(parent.id)
+    expect(host.record(parent.id)).toBeNull()
+    expect(host.record(child.id)?.archivedAt).toBe(archivedAt)
+    expect(host.record(sibling.id)?.archivedAt).toBe(archivedAt)
+  })
+
   it('新建委派子会话默认继承权限，auto 无显式目标可用且 OMP 降为 ask', async () => {
     const projectId = host.addProject(root).id
     const parent = host.createSession({ projectId, engine: 'codex', permissionMode: 'auto' })

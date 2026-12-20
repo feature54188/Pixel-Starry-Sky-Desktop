@@ -9,7 +9,7 @@ import { LANE_LABEL, LANE_TONE } from './RunStatusPill'
 import type { Session } from '@/data'
 import { SessionRow } from './SessionRow'
 import { useSessionChannel } from '@/features/channels/store'
-import { SubsessionGroup } from './SubsessionGroup'
+import { SubsessionGroup, useSubsessionGroup } from './SubsessionGroup'
 
 /**
  * 项目下面的对话（docs/ui/sidebar-styles.md「大文件夹」版）：标题和项目名对齐，状态挂在项目文件夹图标正下方，
@@ -28,6 +28,7 @@ export function SessionItem({
   inChannel,
   lanes,
   cards,
+  positionManaged,
 }: {
   session: Session
   selectedSessionId: string | null
@@ -46,6 +47,8 @@ export function SessionItem({
   /** 分类与状态卡片从列表层一次计算，供折入子任务行复用 */
   lanes?: ReadonlyMap<string, SessionLane>
   cards?: ReadonlyMap<string, SessionCard>
+  /** 仅由有效的 childSessions 嵌套传入，不按分支标签推断。 */
+  positionManaged?: boolean
 }) {
   useI18n()
   const itemLane = lane ?? lanes?.get(session.id)
@@ -58,6 +61,8 @@ export function SessionItem({
   const channel = inChannel ? null : named
   const status = useRowStatus(session.id, { card: itemCard, running, unread })
   const ring = ringOf(selected)
+  const group = useSubsessionGroup(session.childSessions)
+  const indent = session.branch?.depth ? 28 + Math.min(session.branch.depth, 3) * 14 : inChannel ? 44 : 28
   return (
     <div data-session-item={session.id} className="flex min-w-0 flex-col gap-px">
       <SessionRow
@@ -68,12 +73,13 @@ export function SessionItem({
           pinned: !!session.pinnedAt,
           archived: !!session.archivedAt,
           running,
+          positionManaged,
         }}
         selected={selected}
         onSelect={onSelect}
         flipKey={flipKey}
-        className={session.branch?.depth ? undefined : inChannel ? '[&>button]:pl-[44px]' : '[&>button]:pl-[28px]'}
-        indent={session.branch?.depth ? 28 + Math.min(session.branch.depth, 3) * 14 : undefined}
+        indent={group && status.mark ? Math.max(indent, 46) : indent}
+        subsessionToggle={group?.toggle}
         trailing={
           reason && itemLane ? (
             <span className={cn('shrink-0 text-meta', LANE_TONE[itemLane])}>{tr(LANE_LABEL[itemLane])}</span>
@@ -124,12 +130,14 @@ export function SessionItem({
         )}
         {channel && <span className="max-w-[45%] shrink-0 truncate text-meta text-fg-faint"># {channel}</span>}
       </SessionRow>
-      {!!session.childSessions?.length && (
+      {group && (
         <SubsessionGroup
           parentId={session.id}
-          sessions={session.childSessions}
+          group={group}
           renderSession={child => (
             <SessionItem
+              key={child.id}
+              positionManaged
               session={child}
               selectedSessionId={selectedSessionId}
               selected={child.id === selectedSessionId}

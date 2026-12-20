@@ -194,13 +194,25 @@ export class HostEvents {
     try {
       return await run()
     } finally {
-      this.sessionBatchDepth--
-      if (!this.sessionBatchDepth) {
-        if (this.sessionBroadcastTimer) clearTimeout(this.sessionBroadcastTimer)
-        this.sessionBroadcastTimer = null
-        this.broadcastSessions()
-      }
+      this.endSessionBatch()
     }
+  }
+
+  /** 同步改一组会话的位置：返回给调用方前就要发出合并后的清单。 */
+  batchSessionsSync<T>(run: () => T): T {
+    this.sessionBatchDepth++
+    try {
+      return run()
+    } finally {
+      this.endSessionBatch()
+    }
+  }
+
+  private endSessionBatch(): void {
+    if (--this.sessionBatchDepth) return
+    if (this.sessionBroadcastTimer) clearTimeout(this.sessionBroadcastTimer)
+    this.sessionBroadcastTimer = null
+    this.broadcastSessions()
   }
 
   /**

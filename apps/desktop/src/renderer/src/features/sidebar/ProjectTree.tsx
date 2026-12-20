@@ -19,7 +19,7 @@ import {
 } from 'lucide-react'
 import { Dot, Spinner, cn } from '@/ui'
 import { ActionMenu } from '@/ui/ActionMenu'
-import type { Project, Session } from '@/data'
+import { isDemo, type Project, type Session } from '@/data'
 import { useSessionCards } from '@/features/board/useSessionCards'
 import {
   setProjectArrangement,
@@ -35,7 +35,7 @@ import { ProjectRow } from './ProjectRow'
 import { GroupNameDialog } from './GroupNameDialog'
 import { useSettings } from '@/features/settings/SettingsProvider'
 import { machineOf } from '@/features/machines/store'
-import type { ArchivedScope } from './archivedDelete'
+import { archivedItems, type ArchivedScope } from './archivedDelete'
 import { openArchivedDelete } from './archivedDeleteData'
 import {
   ARCHIVED_PAGE,
@@ -788,10 +788,10 @@ export function ArchivedRows({
   const settings = useSettings()
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null)
   if (!archived.length) return null
-  const allArchived = flattenSessions(archived)
+  const allArchived = archivedItems(flattenSessions(archived), isDemo ? archived : [])
   const { shown, hidden: more } = open ? visibleArchived(archived, limit, selectedSessionId) : { shown: [], hidden: 0 }
   // 设置 › 存储 只管本机的会话：远端机器上的不给「在设置里挑着删」
-  const local = machineOf(allArchived[0].id) === 'local'
+  const local = machineOf(archived[0].id) === 'local'
   return (
     <>
       <div
@@ -839,7 +839,7 @@ export function ArchivedRows({
               label: tr('archivedDelete.menu'),
               icon: Trash2,
               danger: true,
-              hint: tr('archivedDelete.menuCount', { count: archived.length }),
+              hint: tr('archivedDelete.menuCount', { count: allArchived.length }),
               run: () =>
                 openArchivedDelete({
                   scope,

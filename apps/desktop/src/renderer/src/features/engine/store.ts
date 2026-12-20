@@ -208,14 +208,13 @@ function onHostEvent(e: HostEvent): void {
       return
     case 'sessions': {
       listPushes++
-      const ids = new Set(e.sessions.map(s => s.record.id)),
-        archived = new Set(
-          e.sessions
-            .filter(
-              s => s.record.archivedAt && !state.sessions.find(old => old.record.id === s.record.id)?.record.archivedAt,
-            )
-            .map(s => s.record.id),
-        )
+      const previouslyArchived = new Set(state.sessions.filter(s => s.record.archivedAt).map(s => s.record.id))
+      const ids = new Set<string>()
+      const archived = new Set<string>()
+      for (const { record } of e.sessions) {
+        ids.add(record.id)
+        if (record.archivedAt && !previouslyArchived.has(record.id)) archived.add(record.id)
+      }
       const removed = state.sessions.filter(s => !ids.has(s.record.id)).map(s => s.record.id),
         snapshots = { ...state.snapshots },
         unread = { ...state.unread }

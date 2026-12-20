@@ -1,3 +1,5 @@
+import type { SessionRecord } from './types/session'
+
 export const SESSION_TITLE_LIMIT = 200
 
 export function sessionTitle(value: unknown): string {
@@ -19,6 +21,41 @@ export function bottomOrder(a: { bottomedAt?: number | null }, b: { bottomedAt?:
 /** 置顶分组的顺序：后置顶的在上面 */
 export function pinnedOrder(a: { pinnedAt?: number | null }, b: { pinnedAt?: number | null }): number {
   return (b.pinnedAt ?? 0) - (a.pinnedAt ?? 0)
+}
+
+type DelegationRecord = Pick<SessionRecord, 'id' | 'projectId' | 'delegationParentId' | 'forkedFrom'>
+
+/** 只用于会话列表和位置联动，不决定委派权限。没有有效根的记录由调用方按单项处理。 */
+export function delegationFamilies(records: Iterable<DelegationRecord>): {
+  rootById: ReadonlyMap<string, string>
+  membersByRoot: ReadonlyMap<string, readonly string[]>
+} {
+  const byId = new Map<string, DelegationRecord>()
+  for (const record of records) byId.set(record.id, record)
+  const children = new Map<string, string[]>()
+  const hasParent = new Set<string>()
+  for (const { id, projectId, delegationParentId: parent, forkedFrom } of byId.values()) {
+    // 手动分叉会复制来源的委派身份来约束权限，位置独立，仍可作为其他委派记录的根。
+    if (forkedFrom != null || !parent || !projectId || byId.get(parent)?.projectId !== projectId) continue
+    hasParent.add(id)
+    const group = children.get(parent)
+    if (group) group.push(id)
+    else children.set(parent, [id])
+  }
+
+  const rootById = new Map<string, string>()
+  const membersByRoot = new Map<string, string[]>()
+  // 只从没有上级的根出发。每个节点至多一个上级，因此环、自指及指向它们的记录都不会被误收。
+  for (const root of children.keys()) {
+    if (hasParent.has(root)) continue
+    const members = [root]
+    for (const id of members) {
+      rootById.set(id, root)
+      for (const child of children.get(id) ?? []) members.push(child)
+    }
+    membersByRoot.set(root, members)
+  }
+  return { rootById, membersByRoot }
 }
 
 /**

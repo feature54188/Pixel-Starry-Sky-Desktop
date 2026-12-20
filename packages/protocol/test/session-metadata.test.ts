@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { delegationFamilies } from '../src'
 import {
   bottomOrder,
   projectName,
@@ -6,6 +7,63 @@ import {
   sessionTitle,
   SESSION_TITLE_LIMIT,
 } from '../src/session-metadata'
+
+describe('delegationFamilies', () => {
+  const row = (id: string, delegationParentId?: string, projectId = 'p') => ({ id, projectId, delegationParentId })
+
+  it('从乱序的单次迭代器找同项目委派根，根排第一，普通分叉、跨项目和孤儿不跟随', () => {
+    const records = [
+      row('leaf', 'child'),
+      row('child', 'root'),
+      row('other', 'root'),
+      row('cross', 'root', 'q'),
+      row('missing', 'absent'),
+      { ...row('fork'), forkedFrom: { sessionId: 'root', title: '父会话' } },
+      row('root'),
+    ]
+    const { rootById, membersByRoot } = delegationFamilies(records.values())
+    expect(membersByRoot.get('root')).toEqual(['root', 'child', 'other', 'leaf'])
+    for (const id of ['root', 'child', 'other', 'leaf']) expect(rootById.get(id)).toBe('root')
+    for (const id of ['cross', 'missing', 'fork']) expect(rootById.get(id) ?? id).toBe(id)
+  })
+
+  it('手动分叉即便复制了委派身份也独立分组，仍可作为其他委派记录的根', () => {
+    const records = [
+      row('grandchild', 'fork'),
+      { ...row('fork', 'root'), forkedFrom: { sessionId: 'child', title: '子会话' } },
+      { ...row('child', 'root'), forkedFrom: null },
+      row('root'),
+    ]
+    const { rootById, membersByRoot } = delegationFamilies(records)
+    expect(membersByRoot.get('root')).toEqual(['root', 'child'])
+    expect(membersByRoot.get('fork')).toEqual(['fork', 'grandchild'])
+    expect(rootById.get('fork')).toBe('fork')
+    expect(rootById.get('grandchild')).toBe('fork')
+  })
+
+  it('环、自指和通往环的记录各自独立，不影响有效的组', () => {
+    const { rootById, membersByRoot } = delegationFamilies([
+      row('a', 'b'),
+      row('b', 'a'),
+      row('c', 'a'),
+      row('self', 'self'),
+      row('parent', 'missing'),
+      row('child', 'parent'),
+    ])
+    for (const id of ['a', 'b', 'c', 'self']) {
+      expect(rootById.get(id) ?? id).toBe(id)
+      expect(membersByRoot.get(id) ?? [id]).toEqual([id])
+    }
+    expect(membersByRoot.get('parent')).toEqual(['parent', 'child'])
+  })
+
+  it('很深的旧委派链不递归，不重复收录', () => {
+    const records = Array.from({ length: 20_000 }, (_, i) => row(String(i), i ? String(i - 1) : undefined))
+    const { rootById, membersByRoot } = delegationFamilies([...records.reverse(), row('0')])
+    expect(rootById.get('19999')).toBe('0')
+    expect(membersByRoot.get('0')).toHaveLength(20_000)
+  })
+})
 
 describe('sessionTitle', () => {
   it('去掉首尾空白后返回', () => {

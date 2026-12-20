@@ -1,19 +1,35 @@
+import { useState, type ReactNode } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { I18nProvider } from '@/i18n/I18nProvider'
 import type { Session } from '@/data'
-import { SubsessionGroup } from './SubsessionGroup'
+import { PinnedList } from './PinnedList'
+import { SessionItem } from './SessionItem'
+import { statusOf } from './sessionStatusModel'
+import { useSubsessionGroup } from './SubsessionGroup'
+import { SessionRow } from './SessionRow'
+import { setCurrentLocale } from '@/i18n/core'
 
-const html = (sessions: Session[]): string =>
-  renderToStaticMarkup(
-    <I18nProvider>
-      <SubsessionGroup
-        parentId="parent"
-        sessions={sessions}
-        renderSession={session => <div key={session.id} data-child-session={session.id} />}
-      />
-    </I18nProvider>,
-  )
+vi.mock('@/features/engine', () => ({ isLive: false, useEngineState: () => false }))
+vi.mock('@/features/engine/store', () => ({}))
+vi.mock('@/features/panes/store', () => ({}))
+vi.mock('@/features/machines/store', () => ({ machineOf: () => 'local' }))
+vi.mock('@/features/channels/store', () => ({
+  useSessionBindings: () => [],
+  useChannels: () => [],
+  useSessionChannel: () => null,
+}))
+const actions = vi.hoisted(() => ({ request: vi.fn() }))
+vi.mock('./SessionActions', () => ({ useSessionActions: () => ({ busy: false, request: actions.request }) }))
+beforeEach(() => actions.request.mockClear())
+vi.mock('./SessionStatusCard', () => ({
+  StatusHover: ({ children, className }: { children: ReactNode; className: string }) => (
+    <span className={className}>{children}</span>
+  ),
+}))
+vi.mock('./useRowStatus', () => ({
+  useRowStatus: (_id: string, input: Parameters<typeof statusOf>[0]) => statusOf(input),
+}))
 
 const child = (id: string, taskState: Session['taskState']): Session => ({
   id,
@@ -22,21 +38,243 @@ const child = (id: string, taskState: Session['taskState']): Session => ({
   taskState,
 })
 
-describe('子任务折叠组', () => {
-  it('活动子项默认展开，结束子项留在默认收起的历史区', () => {
-    const out = html([child('waiting', 'waiting'), child('starting', 'starting'), child('ended', 'idle')])
-    expect(out).toContain('data-subsession-toggle')
-    expect(out).toContain('aria-expanded="true"')
-    expect(out).toContain('data-child-session="waiting"')
-    expect(out).toContain('data-child-session="starting"')
-    expect(out).not.toContain('data-child-session="ended"')
-    expect(out).toContain('data-subsession-ended-toggle')
-    expect(out).not.toContain('data-subsession-ended-list')
+const html = (childSessions: Session[], pinned = false, extra: Partial<Session> = {}, inChannel = false): string => {
+  const session = { ...child('parent', 'idle'), pinnedAt: pinned ? 1 : null, childSessions, ...extra }
+  return renderToStaticMarkup(
+    <I18nProvider>
+      {pinned ? (
+        <PinnedList sessions={[session]} selectedSessionId={null} onSelectSession={vi.fn()} />
+      ) : (
+        <SessionItem
+          session={session}
+          selectedSessionId={null}
+          selected={false}
+          onSelect={vi.fn()}
+          inChannel={inChannel}
+        />
+      )}
+    </I18nProvider>,
+  )
+}
+
+const ended = [child('done', 'idle'), child('old', undefined)]
+
+describe('父行子任务折叠', () => {
+  it.each([false, true])('后台仍运行的 idle 或未知前台状态子项保留在活动区（置顶 %s）', pinned => {
+    for (const taskState of ['idle', undefined] as const) {
+      const background: Session = { ...child('background', taskState), status: 'running' }
+      const out = html([background, ...ended], pinned)
+      expect(out).toMatch(/data-subsession-toggle[^>]*aria-expanded="true"/)
+      expect(out).toContain('title="子任务 · 运行中 1 · 已结束 2"')
+      expect(out).toMatch(/data-subsession-group="parent"[^>]*><div data-session-item="background"/)
+      expect(out).toMatch(/data-subsession-ended-toggle[^>]*aria-expanded="false"/)
+      expect(out).not.toContain('data-subsession-ended-list')
+      expect(out).not.toContain('data-session-row="done"')
+    }
   })
 
-  it('全结束时父组默认收起', () => {
-    const out = html([child('ended', 'idle')])
+  it('只有未读标记的 idle 子项仍视为已结束，父组默认合上', () => {
+    const out = html([{ ...child('unread', 'idle'), status: 'unread' }])
+    expect(out).toContain('title="子任务 · 运行中 0 · 已结束 1"')
+    expect(out).toMatch(/data-subsession-toggle[^>]*aria-expanded="false"/)
+    expect(out).not.toContain('data-subsession-group')
+  })
+
+  it('无子项时没有箭头、边线或列表', () => {
+    const out = html([])
+    expect(out).toContain('data-session-row="parent"')
+    expect(out).not.toContain('data-subsession-')
+  })
+
+  it.each([false, true])('全结束只显示父行，主选择按钮在箭头之前且互为同级（置顶 %s）', pinned => {
+    const out = html(ended, pinned)
+    expect(out).toMatch(
+      /data-session-row="parent"[^>]*><button [^>]*title="parent"[^>]*>[^]*?<\/button><button type="button" data-subsession-toggle/,
+    )
+    expect(out).toContain('title="子任务 · 运行中 0 · 已结束 2"')
+    expect(out).toContain('aria-label="子任务 · 运行中 0 · 已结束 2"')
     expect(out).toContain('aria-expanded="false"')
-    expect(out).not.toContain('data-child-session="ended"')
+    expect(out).not.toContain('data-subsession-group')
+    expect(out).not.toContain('data-subsession-ended-toggle')
+    expect(out).not.toContain('>子任务<')
+    if (pinned) expect(out).toContain('lucide-pin ')
+  })
+
+  it.each(['waiting', 'starting', 'running'] as const)('%s 直接列在父行下，结束历史仍单独收起', taskState => {
+    const out = html([child('active', taskState), ...ended])
+    expect(out).toMatch(/data-subsession-toggle[^>]*aria-expanded="true"/)
+    expect(out).toContain('title="子任务 · 运行中 1 · 已结束 2"')
+    expect(out).toMatch(/data-subsession-group="parent"[^>]*><div data-session-item="active"/)
+    expect(out).toMatch(/data-subsession-ended-toggle[^>]*aria-expanded="false"/)
+    expect(out).toContain('>已结束 2<')
+    expect(out).not.toContain('data-subsession-ended-list')
+    expect(out).not.toContain('data-session-row="done"')
+    expect(out).not.toContain('>子任务<')
+  })
+
+  it('活动子项还可独立折叠自己的子任务，保留状态和分支信息', () => {
+    const nested = { ...child('nested', 'running'), childSessions: ended }
+    const out = html([nested], false, { status: 'running', branch: { depth: 1, tag: 'delegation' } })
+    expect(out.match(/data-subsession-toggle/g)).toHaveLength(2)
+    expect(out).toContain('data-session-mark="running"')
+    expect(out).toContain('data-branch-tag="delegation"')
+    expect(out).toMatch(/data-session-row="nested".*?data-subsession-toggle[^>]*aria-expanded="false"/)
+    expect(out).not.toContain('data-subsession-group="nested"')
+  })
+})
+
+describe('委派子行的位置与归档操作', () => {
+  it.each([false, true])('嵌套子行隐藏置顶入口，根行仍有入口（置顶 %s）', pinned => {
+    const out = html([child('nested', 'running')], pinned)
+    expect(out.match(/aria-label="(?:取消置顶|置顶)"/g)).toHaveLength(1)
+    expect(out.match(/aria-label="归档"/g)).toHaveLength(2)
+    expect(out).toContain('data-session-row="nested"')
+  })
+
+  it.each([false, true])('已归档子行显示恢复，父行仍显示归档（置顶 %s）', pinned => {
+    const out = html([{ ...child('nested', 'running'), archivedAt: 123 }], pinned)
+    expect(out).toMatch(/data-session-row="nested"[^>]*data-archived="true"/)
+    expect(out.match(/aria-label="取消归档"/g)).toHaveLength(1)
+    expect(out.match(/aria-label="归档"/g)).toHaveLength(1)
+  })
+
+  it('缺失上级和普通分支没有被嵌套时仍可独立置顶', () => {
+    const orphan = html([], false, { delegationParentId: 'missing' })
+    const branch = html([], false, { branch: { depth: 1, tag: 'copy' } })
+    expect(orphan).toContain('aria-label="置顶"')
+    expect(branch).toContain('aria-label="置顶"')
+  })
+})
+
+describe('父行箭头位置与数量提示', () => {
+  it.each([
+    { status: 'idle' as const, depth: 0, indent: 28, left: 4 },
+    { status: 'running' as const, depth: 0, indent: 46, left: 22 },
+    { status: 'idle' as const, depth: 1, indent: 42, left: 18 },
+    { status: 'running' as const, depth: 1, indent: 46, left: 22 },
+    { status: 'running' as const, depth: 3, indent: 70, left: 46 },
+  ])('$status / 分支层级 $depth 保留状态格并给箭头独立位置', ({ status, depth, indent, left }) => {
+    const out = html(ended, false, {
+      status,
+      branch: depth ? { depth, tag: 'delegation' } : undefined,
+    })
+    expect(out).toContain('style="padding-left:' + indent + 'px"')
+    expect(out).toMatch(new RegExp('data-subsession-toggle[^>]*style="left:' + left + 'px"'))
+    expect(out).not.toContain('[&gt;button]')
+    if (status === 'running') expect(out).toContain('absolute left-[5px] flex w-3.5')
+  })
+
+  it.each([
+    { status: 'idle' as const, indent: 44, left: 20 },
+    { status: 'running' as const, indent: 46, left: 22 },
+  ])('频道内 $status 行的箭头与状态格分别占位', ({ status, indent, left }) => {
+    const out = html(ended, false, { status }, true)
+    expect(out).toContain('style="padding-left:' + indent + 'px"')
+    expect(out).toMatch(new RegExp('data-subsession-toggle[^>]*style="left:' + left + 'px"'))
+    if (status === 'running') expect(out).toContain('data-session-mark="running"')
+  })
+
+  it('复用英文词条提供活动和历史数量提示', () => {
+    function Probe() {
+      const group = useSubsessionGroup([child('active', 'running'), ...ended])
+      return <span>{group?.toggle.label}</span>
+    }
+    try {
+      setCurrentLocale('en-US')
+      expect(renderToStaticMarkup(<Probe />)).toBe('<span>Subtasks · 1 active · 2 ended</span>')
+    } finally {
+      setCurrentLocale('zh-CN')
+    }
+  })
+})
+
+describe('子任务状态与交互回调', () => {
+  it('前台结束但后台继续时保留展开和手动折叠，新增后台自动展开，全部结束才收起', () => {
+    const foreground = child('worker', 'running')
+    const background: Session = { ...child('worker', 'idle'), status: 'running' }
+    const newBackground: Session = { ...child('new-worker', 'idle'), status: 'running' }
+    const done = child('worker', 'idle')
+    const newDone = child('new-worker', 'idle')
+    const steps = [
+      { sessions: [foreground], open: true, count: 1 },
+      { sessions: [background], open: true, count: 1, toggle: true },
+      { sessions: [background], open: false, count: 1 },
+      { sessions: [background, newBackground], open: true, count: 2 },
+      { sessions: [done, newBackground], open: true, count: 1 },
+      { sessions: [done, newDone], open: false, count: 0 },
+      { sessions: [background, newDone], open: true, count: 1 },
+    ]
+    let checks = 0
+    function Probe() {
+      const [step, setStep] = useState(0)
+      const [settled, setSettled] = useState(-1)
+      const current = steps[step]
+      const group = useSubsessionGroup(current.sessions)
+      if (settled !== step) {
+        setSettled(step)
+        return null
+      }
+      expect(group?.toggle.open).toBe(current.open)
+      expect(group?.activeSessions).toHaveLength(current.count)
+      expect(group?.endedSessions).toHaveLength(current.sessions.length - current.count)
+      checks++
+      if (current.toggle) group!.toggle.onToggle()
+      if (step < steps.length - 1) setStep(step + 1)
+      return null
+    }
+    renderToStaticMarkup(<Probe />)
+    expect(checks).toBe(steps.length)
+  })
+
+  it('手动折叠保留，新增活动自动展开，最后任务结束自动收起，全结束仍能手动展开', () => {
+    const a = child('a', 'running')
+    const b = child('b', 'waiting')
+    const c = child('c', 'starting')
+    const steps = [
+      { sessions: [a, b], open: true, toggle: true },
+      { sessions: [{ ...a, taskState: 'waiting' as const }, b], open: false },
+      { sessions: [a, ...ended], open: false },
+      { sessions: [a, c, ...ended], open: true },
+      { sessions: ended, open: false, toggle: true },
+      { sessions: ended, open: true, toggle: true },
+      { sessions: ended, open: false },
+    ]
+    let checks = 0
+    function Probe() {
+      const [step, setStep] = useState(0)
+      const [settled, setSettled] = useState(-1)
+      const current = steps[step]
+      const group = useSubsessionGroup(current.sessions)
+      // 每步先让 React 完成活动 ID 的状态协调，再验证稳定结果。
+      if (settled !== step) {
+        setSettled(step)
+        return null
+      }
+      expect(group?.toggle.open).toBe(current.open)
+      checks++
+      if (current.toggle) group!.toggle.onToggle()
+      if (step < steps.length - 1) setStep(step + 1)
+      return null
+    }
+    renderToStaticMarkup(<Probe />)
+    expect(checks).toBe(steps.length)
+  })
+
+  it('主选择按钮与原生展开按钮互为同级，展开按钮保留键盘焦点样式', () => {
+    const out = renderToStaticMarkup(
+      <I18nProvider>
+        <SessionRow
+          target={{ id: 'parent', title: 'parent', pinned: false, archived: false, running: false }}
+          selected={false}
+          onSelect={vi.fn()}
+          trailing={null}
+          subsessionToggle={{ open: false, label: '子任务 · 运行中 0 · 已结束 2', onToggle: vi.fn() }}
+        >
+          parent
+        </SessionRow>
+      </I18nProvider>,
+    )
+    expect(out).toMatch(/<button[^>]*title="parent"[^>]*>parent<\/button><button type="button" data-subsession-toggle/)
+    expect(out).toMatch(/data-subsession-toggle[^>]*focus-visible:ring-2/)
   })
 })

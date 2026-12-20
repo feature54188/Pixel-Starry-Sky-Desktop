@@ -2,10 +2,11 @@
 // 记录照样落盘、广播；已载入的照旧发会话事件
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ApprovalRequest, EngineEvent, EngineId, HostEvent, Item, SessionRecord } from '@pixelsky/protocol'
 import type { EngineAdapter } from '../src/adapter'
 import { EngineHost } from '../src/host'
+import { Store } from '../src/store'
 import { makeTmp, removeTmp } from './helpers/tmp'
 
 let root: string
@@ -58,6 +59,85 @@ async function sessions(...specs: { items?: Item[]; patch?: Partial<SessionRecor
 }
 
 describe('没载入的会话：只改记录', () => {
+  it('旧记录只沿同项目委派边联动，多层链不反向改父项，修正位置不一致时只广播一次', async () => {
+    const [parent, child, sibling, leaf, fork, cross, orphan, a, b] = await sessions(
+      { patch: { pinnedAt: 41, archivedAt: 53 } },
+      { patch: { bottomedAt: 38 } },
+      { patch: { pinnedAt: 50, archivedAt: 2 } },
+      { items: [reply('keep')] },
+      {},
+      {},
+      {},
+      {},
+      {},
+    )
+    const patch = (record: SessionRecord, fields: Partial<SessionRecord>) =>
+      writeFileSync(join(sessionDir(record.id), 'record.json'), JSON.stringify({ ...record, ...fields }))
+    await host.shutdown()
+    patch(child, { delegationParentId: parent.id })
+    patch(sibling, { delegationParentId: parent.id })
+    patch(leaf, { delegationParentId: child.id })
+    patch(fork, { forkedFrom: { sessionId: parent.id, title: parent.title } })
+    patch(cross, { projectId: 'other', delegationParentId: parent.id })
+    patch(orphan, { delegationParentId: 'missing' })
+    patch(a, { delegationParentId: b.id })
+    patch(b, { delegationParentId: a.id })
+    host = make()
+    events = []
+    const group = [parent, child, sibling, leaf]
+    await host.archiveSession(parent.id, true)
+    expect(events.map(e => e.kind)).toEqual(['sessions'])
+    for (const { id, updatedAt } of group)
+      expect(saved(id)).toMatchObject({ pinnedAt: 41, bottomedAt: null, archivedAt: 53, updatedAt })
+    await host.archiveSession(child.id, false)
+    expect(saved(parent.id).archivedAt).toBe(53)
+    expect(saved(sibling.id).archivedAt).toBe(53)
+    for (const { id } of [child, leaf]) expect(saved(id).archivedAt).toBeNull()
+    events = []
+    const { bottomedAt } = host.setSessionBottom(parent.id, true)
+    expect(events.map(e => e.kind)).toEqual(['sessions'])
+    for (const { id } of group) expect(saved(id)).toMatchObject({ pinnedAt: null, bottomedAt })
+    await host.archiveSession(parent.id, false)
+    host.setSessionPinned(parent.id, true)
+    await host.shutdown()
+    host = make()
+    const pinnedAt = host.record(parent.id)?.pinnedAt
+    expect(pinnedAt).toBeGreaterThan(0)
+    for (const { id, updatedAt } of group)
+      expect(host.record(id)).toMatchObject({ pinnedAt, bottomedAt: null, archivedAt: null, updatedAt })
+    for (const { id } of [fork, cross, orphan, a, b])
+      expect(saved(id)).toMatchObject({ pinnedAt: null, bottomedAt: null, archivedAt: null })
+    host.setSessionPinned(a.id, true)
+    expect(saved(b.id).pinnedAt).toBeNull()
+    expect(runtimes().size).toBe(0)
+    expect(itemIds(leaf.id)).toEqual(['keep'])
+  })
+
+  it('写入子项失败时回退整组位置，内存和磁盘一致，重试可成功', async () => {
+    const projectId = host.addProject(join(root, 'project')).id
+    const parent = host.createSession({ projectId })
+    const child = host.createSession({ projectId, delegationParentId: parent.id, engine: 'claude', model: 'chosen' })
+    host.open(child.id)
+    const save = Store.prototype.saveRecord
+    const write = vi.spyOn(Store.prototype, 'saveRecord').mockImplementation(function (this: Store, record) {
+      if (record.id === child.id && record.archivedAt) throw new Error('模拟写入失败')
+      save.call(this, record)
+    })
+    try {
+      await expect(host.archiveSession(parent.id, true)).rejects.toThrow('模拟写入失败')
+    } finally {
+      write.mockRestore()
+    }
+    for (const { id } of [parent, child]) {
+      expect(saved(id).archivedAt).toBeNull()
+      expect(host.record(id)?.archivedAt).toBeNull()
+    }
+    expect(host.loaded(child.id)?.record.archivedAt).toBeNull()
+    await host.archiveSession(parent.id, true)
+    expect(saved(child.id).archivedAt).toBeGreaterThan(0)
+    expect(saved(parent.id).archivedAt).toBe(saved(child.id).archivedAt)
+  })
+
   it('改名、置顶、置底、归档：不建运行时，记录落盘并广播，不发会话事件', async () => {
     const [r] = await sessions({ items: [reply('a')] })
     expect(host.renameSession(r.id, '新名字').title).toBe('新名字')

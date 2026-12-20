@@ -33,17 +33,34 @@ export function filterProjects(
     .filter(p => p.sessions.length > 0)
 }
 
+interface FilterNode {
+  id: string
+  childSessions?: FilterNode[]
+}
+
+/** 子项处理完再决定是否保留父行，命中的后代只带出自己的祖先。 */
 export function filterSessions<T extends { id: string; childSessions?: { id: string }[] }>(
   sessions: readonly T[],
   lanes: ReadonlyMap<string, SessionLane>,
   filter: RunFilter,
 ): T[] {
   const result: T[] = []
-  for (const session of sessions) {
-    const childSessions = session.childSessions?.filter(child => laneMatches(lanes.get(child.id), filter)) ?? []
-    const matches = laneMatches(lanes.get(session.id), filter)
-    if (matches || childSessions.length) {
-      result.push({ ...session, childSessions: childSessions.length ? childSessions : undefined } as T)
+  const stack: { session: FilterNode; next: number; kept: FilterNode[] }[] = []
+  for (const root of sessions) {
+    stack.push({ session: root, next: 0, kept: [] })
+    while (stack.length) {
+      const frame = stack[stack.length - 1]
+      const child = frame.session.childSessions?.[frame.next++]
+      if (child) {
+        stack.push({ session: child, next: 0, kept: [] })
+        continue
+      }
+      stack.pop()
+      const { session, kept } = frame
+      if (!kept.length && !laneMatches(lanes.get(session.id), filter)) continue
+      const row = { ...session, childSessions: kept.length ? kept : undefined }
+      if (stack.length) stack[stack.length - 1].kept.push(row)
+      else result.push(row as T)
     }
   }
   return result

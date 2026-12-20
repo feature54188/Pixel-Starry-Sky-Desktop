@@ -160,11 +160,11 @@ export class HostQueue {
     if (idle && !queue.some(q => q.status === 'queued' && !q.held)) item.direct = true
     const next = { ...rt.snapshot, queue: [...queue, item], queuePaused: idle ? false : rt.snapshot.queuePaused }
     // 先落盘，再承诺接收；磁盘失败时保持原快照，输入框原文不会被清空。
-    ctx.store.saveQueue(id, { items: next.queue, paused: next.queuePaused, receipts: rt.receipts })
-    rt.snapshot = next
-    if (rt.snapshot.record.archivedAt) m.events.patchRecord(id, { archivedAt: null })
+    const restoring = !!rt.snapshot.record.archivedAt
+    this.acceptQueue(rt, next)
     if (rt.snapshot.suggestion) m.events.apply(id, { type: 'suggestion', text: null })
-    this.publishQueue(id)
+    if (restoring) this.emitQueue(id, rt)
+    else this.publishQueue(id)
     // 有发送失败的消息时直接说了新的：失败那条算关掉（对话里标「未送达」，想带上可以点「重发」）
     if (idle)
       for (const q of rt.snapshot.queue)
@@ -176,10 +176,34 @@ export class HostQueue {
     return { queueId: item.id, status: 'queued' }
   }
 
+  /** 自动恢复仅在队列落盘后生效。恢复失败时撤销这次入队，否则同一消息 ID 的重试会被当作已接收。 */
+  private acceptQueue(rt: Runtime, next: Runtime['snapshot']): void {
+    const { ctx } = this
+    const { record, queue, queuePaused } = rt.snapshot
+    const restore = record.archivedAt ? ctx.m.sessions.prepareQueueRestore(record) : undefined
+    ctx.store.saveQueue(record.id, { items: next.queue, paused: next.queuePaused, receipts: rt.receipts })
+    rt.snapshot = next
+    if (!restore) return
+    try {
+      restore()
+    } catch (error) {
+      rt.snapshot = { ...rt.snapshot, queue, queuePaused }
+      ctx.store.saveQueue(record.id, { items: queue, paused: queuePaused, receipts: rt.receipts })
+      // 回退归档记录时可能已广播过新队列的摘要。
+      ctx.m.events.broadcastSessions()
+      throw error
+    }
+  }
+
   publishQueue(id: string): void {
     const { ctx } = this
     const rt = ctx.m.sessions.runtime(id)
     ctx.store.saveQueue(id, { items: rt.snapshot.queue, paused: rt.snapshot.queuePaused, receipts: rt.receipts })
+    this.emitQueue(id, rt)
+  }
+
+  private emitQueue(id: string, rt: Runtime): void {
+    const { ctx } = this
     ctx.m.events.apply(id, { type: 'queue', items: rt.snapshot.queue, paused: rt.snapshot.queuePaused })
     const limitAt = limitAtOf(rt.snapshot.queue, rt.snapshot.queuePaused)
     const key =
@@ -501,16 +525,24 @@ export class HostQueue {
     const rt = m.sessions.runtime(id)
     if (rt.stopping) throw new Error('正在停止当前任务，请稍后继续')
     // 失败 / 待核对项留给用户处理，继续时只派发排队中的消息。
-    if (rt.snapshot.record.archivedAt) m.events.patchRecord(id, { archivedAt: null })
-    rt.snapshot = {
+    this.checkQueueParent(rt)
+    const next = {
       ...rt.snapshot,
       queuePaused: false,
       queue: rt.snapshot.queue.map(q => (q.held ? { ...q, held: false } : q)),
     }
-    this.publishQueue(id)
+    this.acceptQueue(rt, next)
+    this.emitQueue(id, rt)
     queueMicrotask(() => {
       void m.turn.pump(id)
     })
+  }
+
+  private checkQueueParent(rt: Runtime): void {
+    const { id, projectId, delegationParentId } = rt.snapshot.record
+    if (!delegationParentId || delegationParentId === id) return
+    const parent = this.ctx.records.get(delegationParentId)
+    if (parent?.projectId === projectId && parent.archivedAt) throw new Error('父会话不存在或不可用')
   }
 
   async runQueuedNow(id: string, queueId: string): Promise<void> {
@@ -521,6 +553,8 @@ export class HostQueue {
     if (rt.stopping) throw new Error('正在停止当前任务，请稍后重试')
     const item = rt.snapshot.queue.find(q => q.id === queueId)
     if (!item || ['dispatching', 'running', 'delivering'].includes(item.status)) throw new Error('这条消息已经开始交付')
+    this.checkQueueParent(rt)
+    const archivedAt = rt.snapshot.record.archivedAt
     // 插队执行别的消息：等着的 / 派发中的自动重连（选中的这条除外）先结算成发送失败，
     // 不然它们会在插队的消息跑完后自己发「继续」，或者在派发中被改回排队、卡片还挂在那里
     if (rt.snapshot.queue.some(q => q.id !== queueId && waitingReconnect(q))) {
@@ -529,20 +563,25 @@ export class HostQueue {
       rt.snapshot = { ...rt.snapshot, queue: settleReconnects(rt.snapshot.queue, queueId) }
       this.publishQueue(id)
     }
-    await m.turn.interrupt(id)
+    // 记下本次中断后的代数，等待期间用户再次停止或归档时，不用迟到的插队请求重开会话。
+    const interrupted = m.turn.interrupt(id)
+    const generation = rt.generation
+    await interrupted
     await rt.pumpFinished
     if (ctx.runtimes.get(id) !== rt || ctx.closing) throw new Error('会话已关闭')
+    if (ctx.changingSessions.has(id) || generation !== rt.generation || archivedAt !== rt.snapshot.record.archivedAt)
+      throw new Error('正在处理这个会话，请稍后重试')
     // 中断可能与完成事件竞争，仍使用稳定 ID 领取选中的任务。
     if (!rt.snapshot.queue.some(q => q.id === queueId)) throw new Error('这条消息已经开始处理')
     if (rt.snapshot.state !== 'idle' || rt.pumping) throw new Error('当前任务还没有停止，请稍后重试')
-    if (rt.snapshot.record.archivedAt) m.events.patchRecord(id, { archivedAt: null })
+    this.checkQueueParent(rt)
     // 还在等的自动重连：现在就连，次数照算；失败了再重试的：从头算，又能自动重连满次数
     const reconnect = item.reconnect && item.status === 'queued' ? { ...item.reconnect, at: Date.now() } : undefined
     // 重试出过错的（执行失败、发送失败、交付待核对）：用会话现在的模型、强度和额度来源，不用入队时存的那份——
     // 出错后多半是换了渠道再重试（docs/ui/message-queue.md「可重试、撤回或检查设置」）。没出过错的排队项照旧用固定设置
     const retried = item.error || item.status === 'failed' || item.status === 'uncertain' || item.reconnect
     const settings = retried ? queueSettings(rt.snapshot.record) : item.settings
-    rt.snapshot = {
+    const next: Runtime['snapshot'] = {
       ...rt.snapshot,
       queue: [
         {
@@ -562,7 +601,8 @@ export class HostQueue {
       ],
       queuePaused: false,
     }
-    this.publishQueue(id)
+    this.acceptQueue(rt, next)
+    this.emitQueue(id, rt)
     await m.turn.pump(id)
   }
 

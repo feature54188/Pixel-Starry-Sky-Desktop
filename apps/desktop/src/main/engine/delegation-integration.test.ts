@@ -188,6 +188,46 @@ describe('跨引擎派遣：MCP 回环 → 会话宿主 → CLI 协议 → 任�
     checkLaunch(child)
   })
 
+  it('运行中的子任务跟随父会话置顶，确认归档后停止，恢复后可在原任务继续跟进', async () => {
+    const { host, parent, connect, outcomes, codexInputs } = await configured()
+    const owner = parent('claude')
+    const client = await connect(owner)
+    const { id: taskId, sessionId } = await call(client, 'spawn_subagent', { prompt: '编译检查缓停' })
+    const identity = { id: taskId, sessionId, engine: 'codex' }
+    await vi.waitFor(
+      () => expect(host.open(sessionId).items.some(item => item.kind === 'assistant' && item.text)).toBe(true),
+      { timeout: 5000 },
+    )
+    const { pinnedAt } = host.setSessionPinned(owner.id, true)
+    expect(pinnedAt).toBeGreaterThan(0)
+    expect(host.record(sessionId)).toMatchObject({ delegationParentId: owner.id, pinnedAt })
+
+    await expect(host.archiveSession(owner.id, true)).rejects.toThrow('SESSION_RUNNING')
+    for (const id of [owner.id, sessionId]) expect(host.record(id)).toMatchObject({ pinnedAt, archivedAt: null })
+    expect(host.open(sessionId)).toMatchObject({ state: 'running', queuePaused: false })
+    expect(outcomes(sessionId)).toEqual([])
+    expect(await call(client, 'read_subagent', { taskId })).toMatchObject({ ...identity, status: 'running' })
+
+    await host.archiveSession(owner.id, true, true)
+    const archivedAt = host.record(owner.id)?.archivedAt
+    expect(archivedAt).toBeGreaterThan(0)
+    expect(host.record(sessionId)).toMatchObject({ delegationParentId: owner.id, pinnedAt, archivedAt })
+    expect(host.open(sessionId)).toMatchObject({ state: 'idle', turnId: null, queue: [] })
+    expect(outcomes(sessionId)).toEqual(['interrupted'])
+    expect((await client.callTool({ name: 'read_subagent', arguments: { taskId } })).isError).toBe(true)
+
+    await host.archiveSession(owner.id, false)
+    for (const id of [owner.id, sessionId]) expect(host.record(id)).toMatchObject({ pinnedAt, archivedAt: null })
+    expect(await call(client, 'list_subagents')).toMatchObject([{ ...identity, status: 'stopped' }])
+    expect(host.open(sessionId)).toMatchObject({ state: 'idle', turnId: null, queue: [] })
+    expect(codexInputs()).toHaveLength(1)
+    await call(client, 'send_subagent', { taskId, prompt: '恢复后跟进' })
+    expect(await wait(client, taskId)).toMatchObject({ ...identity, status: 'completed', result: '收到：恢复后跟进' })
+    expect(outcomes(sessionId)).toEqual(['interrupted', 'completed'])
+    expect(codexInputs()).toHaveLength(2)
+    expect(host.sessions()).toHaveLength(2)
+  }, 15000)
+
   it('同目录不同父会话不能互读或操作，停止只中断目标子会话', async () => {
     const { host, parent, connect, outcomes } = await configured()
     const owner = parent('claude')

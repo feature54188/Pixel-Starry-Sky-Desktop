@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { chatFilesSummary, pendingIds } from './archivedDelete'
+import { archivedItems, chatFilesSummary, pendingIds } from './archivedDelete'
 
 describe('pendingIds', () => {
   const batch = [
@@ -37,5 +37,24 @@ describe('chatFilesSummary', () => {
   })
   it('列表截断了带 +', () => {
     expect(chatFilesSummary([f('/a', 200, true), f('/b', 1)], new Set())).toEqual({ folders: 2, items: '201+' })
+  })
+})
+
+describe('归档树的批量删除候选', () => {
+  const rows = [
+    { id: 'parent', title: 'parent', archivedAt: 123 },
+    { id: 'active-child', title: 'active-child', archivedAt: null },
+    { id: 'old-child', title: 'old-child' },
+    { id: 'archived-child', title: 'archived-child', archivedAt: 456 },
+  ]
+  it('只统计和提交真实归档的记录，嵌套子项没有时间戳也不能误删', () => {
+    expect(archivedItems(rows).map(s => s.id)).toEqual(['parent', 'archived-child'])
+  })
+  it('演示模式兼容无归档时间戳的旧数据，但显式恢复的记录仍排除', () => {
+    expect(archivedItems(rows, rows).map(s => s.id)).toEqual(['parent', 'old-child', 'archived-child'])
+    expect(archivedItems(rows, [rows[0]]).map(s => s.id)).toEqual(['parent', 'archived-child'])
+  })
+  it('筛选后仍二次检查当前归档状态，期间恢复的记录不会删除', () => {
+    expect(pendingIds(archivedItems(rows), new Set(), id => id !== 'archived-child')).toEqual(['parent'])
   })
 })

@@ -1,5 +1,15 @@
 import { describe, expect, it } from 'vitest'
-import { DAY_MS, idleLabel, isRunningError, parseDays, planArchive, skipReason, type ArchiveItem } from './archiveOld'
+import type { SessionSummary } from '@pixelsky/protocol'
+import {
+  archiveFamilyItems,
+  DAY_MS,
+  idleLabel,
+  isRunningError,
+  parseDays,
+  planArchive,
+  skipReason,
+  type ArchiveItem,
+} from './archiveOld'
 
 const now = 1_000 * DAY_MS
 const item = (id: string, idle: number, extra: Partial<ArchiveItem> = {}): ArchiveItem => ({
@@ -13,6 +23,100 @@ const item = (id: string, idle: number, extra: Partial<ArchiveItem> = {}): Archi
   open: false,
   channel: false,
   ...extra,
+})
+
+describe('按委派家族归档旧会话', () => {
+  const session = (id: string, days: number, more = {}) =>
+    ({
+      record: { id, title: id, projectId: 'p1', updatedAt: now - days * DAY_MS, ...more },
+      state: 'idle',
+    }) as SessionSummary
+  const options = {
+    names: new Map([
+      ['p1', '项目一'],
+      ['p2', '项目二'],
+    ]),
+    opened: new Set(['open']),
+    running: (s: SessionSummary) => s.state !== 'idle',
+    inChannel: (id: string) => id === 'channel',
+  }
+  const plan = (items: ArchiveItem[]) => planArchive(items, { days: 14, now, projectId: null })
+
+  it('只列根一次，用全组最后活动时间，已归档的中间层也参与判断', () => {
+    const sessions = [
+      session('leaf', 2, { delegationParentId: 'middle' }),
+      session('middle', 20, { delegationParentId: 'root', archivedAt: 1 }),
+      session('root', 50),
+      session('old', 60),
+      session('child', 17, { delegationParentId: 'old' }),
+      session('recentArchived', 1, { delegationParentId: 'other', archivedAt: 1 }),
+      session('other', 40),
+    ]
+    const before = structuredClone(sessions)
+    const items = archiveFamilyItems(sessions, options)
+    expect(items).toEqual([
+      item('root', 2, { projectName: '项目一' }),
+      item('old', 17, { projectName: '项目一' }),
+      item('other', 1, { projectName: '项目一' }),
+    ])
+    expect(plan(items).pick.map(i => i.id)).toEqual(['old'])
+    expect(sessions).toEqual(before)
+  })
+
+  it('任一成员受保护则整组跳过，保留原有优先级', () => {
+    const items = archiveFamilyItems(
+      [
+        session('open', 50, { delegationParentId: 'middle' }),
+        session('middle', 40, { delegationParentId: 'root' }),
+        session('channel', 50, { delegationParentId: 'root' }),
+        { ...session('worker', 25, { delegationParentId: 'root' }), state: 'waiting' },
+        session('pinned', 33, { delegationParentId: 'root', archivedAt: 1, pinnedAt: 3 }),
+        session('root', 55),
+      ],
+      options,
+    )
+    expect(items).toMatchObject([{ id: 'root', open: true, running: true, pinned: true, channel: true }])
+    expect(plan(items).skip.map(s => s.reason)).toEqual(['pinned'])
+    expect(plan(items).pick).toEqual([])
+  })
+
+  it('从子任务手动分叉独立参与批量归档，只汇总自己的委派后代', () => {
+    const fork = { delegationParentId: 'main', forkedFrom: { sessionId: 'child', title: 'child' } }
+    const items = archiveFamilyItems(
+      [
+        session('main', 80, { pinnedAt: 1 }),
+        session('child', 50, { delegationParentId: 'main' }),
+        session('fork', 40, fork),
+        session('worker', 20, { delegationParentId: 'fork' }),
+        session('branch', 30, { ...fork, branch: { copyId: 'c' } }),
+        session('open', 25, { delegationParentId: 'branch' }),
+      ],
+      options,
+    )
+    expect(plan(items).pick).toEqual([item('fork', 20, { projectName: '项目一' })])
+    expect(plan(items).skip.map(({ item, reason }) => [item.id, reason])).toEqual([
+      ['main', 'pinned'],
+      ['branch', 'open'],
+    ])
+  })
+
+  it('已归档根不单选子项，孤儿、跨项目、分支、环和自指各自独立', () => {
+    const items = archiveFamilyItems(
+      [
+        session('hidden', 40, { delegationParentId: 'archived' }),
+        session('archived', 40, { archivedAt: 1 }),
+        session('orphan', 40, { delegationParentId: 'missing' }),
+        session('foreign', 40, { delegationParentId: 'archived', projectId: 'p2' }),
+        session('fork', 40, { forkedFrom: { sessionId: 'archived' }, branch: {} }),
+        session('self', 40, { delegationParentId: 'self' }),
+        session('x', 40, { delegationParentId: 'y' }),
+        session('y', 40, { delegationParentId: 'x' }),
+      ],
+      options,
+    )
+    expect(plan(items).pick.map(i => i.id)).toEqual(['orphan', 'foreign', 'fork', 'self', 'x', 'y'])
+    expect(items[1].projectName).toBe('项目二')
+  })
 })
 
 describe('planArchive', () => {

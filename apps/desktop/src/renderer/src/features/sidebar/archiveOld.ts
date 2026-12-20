@@ -1,5 +1,7 @@
 // 批量归档旧会话的纯逻辑（docs/ui/archive-old-sessions.md）：谁是候选、谁不能归档、时间怎么写。
 
+import { delegationFamilies, type SessionSummary } from '@pixelsky/protocol'
+
 export const DAY_MS = 86_400_000
 export const PRESET_DAYS = [7, 14, 30] as const
 export const DEFAULT_DAYS = 14
@@ -24,6 +26,47 @@ export interface ArchiveItem {
   open: boolean
   /** 加入了频道，或是频道开出来的 */
   channel: boolean
+}
+
+/** 真实会话按根归档。先保留已归档成员参与分组，避免把归档根下的子项误当成孤儿。 */
+export function archiveFamilyItems(
+  sessions: readonly SessionSummary[],
+  options: {
+    names: ReadonlyMap<string, string>
+    opened: ReadonlySet<string>
+    running: (session: SessionSummary) => boolean
+    inChannel: (id: string) => boolean
+  },
+): ArchiveItem[] {
+  const local = sessions.filter(s => options.names.has(s.record.projectId))
+  const { rootById, membersByRoot } = delegationFamilies(local.map(s => s.record))
+  const byId = new Map(local.map(s => [s.record.id, s]))
+  const items: ArchiveItem[] = []
+  for (const { record } of local) {
+    const { id, title, projectId } = record
+    if (record.archivedAt || (rootById.get(id) ?? id) !== id) continue
+    const item: ArchiveItem = {
+      id,
+      title,
+      projectId,
+      projectName: options.names.get(projectId)!,
+      lastActive: record.updatedAt,
+      pinned: false,
+      running: false,
+      open: false,
+      channel: false,
+    }
+    for (const member of membersByRoot.get(id) ?? [id]) {
+      const session = byId.get(member)!
+      item.lastActive = Math.max(item.lastActive, session.record.updatedAt)
+      item.pinned ||= !!session.record.pinnedAt
+      item.running ||= options.running(session)
+      item.open ||= options.opened.has(member)
+      item.channel ||= options.inChannel(member)
+    }
+    items.push(item)
+  }
+  return items
 }
 
 export interface ArchivePlan {

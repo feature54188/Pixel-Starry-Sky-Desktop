@@ -9,7 +9,7 @@ import { getMachines, machineOf } from '@/features/machines/store'
 import { getChannels } from '@/features/channels/store'
 import { getPaneState, paneActions } from '@/features/panes/store'
 import { leaves } from '@/features/panes/tree'
-import { DAY_MS, isRunningError, type ArchiveItem } from './archiveOld'
+import { archiveFamilyItems, DAY_MS, isRunningError, type ArchiveItem } from './archiveOld'
 
 /** 当前机器上的项目（对话框右上的范围下拉用） */
 export function archiveScopes(): Array<{ id: string; name: string }> {
@@ -20,7 +20,7 @@ export function archiveScopes(): Array<{ id: string; name: string }> {
     .map(p => ({ id: p.id, name: p.name }))
 }
 
-/** 当前机器上所有没归档的会话（带不能归档的标记）；不是 hook，订阅由调用方负责 */
+/** 当前机器上没归档的根会话（带全组不能归档的标记）；不是 hook，订阅由调用方负责 */
 export function collectArchiveItems(now = Date.now()): ArchiveItem[] {
   const opened = new Set(leaves(getPaneState().layout.root).flatMap(l => l.tabs))
   const { sessionBindings, sessionChannels } = getChannels()
@@ -47,19 +47,7 @@ export function collectArchiveItems(now = Date.now()): ArchiveItem[] {
   const { projects, sessions } = getEngineState(),
     here = getMachines().currentId,
     names = new Map(projects.filter(p => machineOf(p.id) === here).map(p => [p.id, p.name]))
-  return sessions
-    .filter(s => !s.record.archivedAt && names.has(s.record.projectId))
-    .map(s => ({
-      id: s.record.id,
-      title: s.record.title,
-      projectId: s.record.projectId,
-      projectName: names.get(s.record.projectId)!,
-      lastActive: s.record.updatedAt,
-      pinned: !!s.record.pinnedAt,
-      running: busy(s),
-      open: opened.has(s.record.id),
-      channel: inChannel(s.record.id),
-    }))
+  return archiveFamilyItems(sessions, { names, opened, running: busy, inChannel })
 }
 
 export interface BatchResult {

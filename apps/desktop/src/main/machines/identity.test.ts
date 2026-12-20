@@ -27,6 +27,30 @@ describe('machine resource ownership', () => {
     expect(machineOf(wsl + '~' + id)).toBe(wsl)
     expect(argumentMachine([{ projectId: wsl + '~' + id }])).toBe(wsl)
   })
+  it('委派上级与父记录使用同一机器前缀，输入与内容中的同名字段保持原样', () => {
+    const wsl = 'wsl-33333333-3333-4333-8333-333333333333'
+    const child = '44444444-4444-4444-8444-444444444444'
+    const raw = {
+      parent: { id, projectId: 'chat' },
+      record: { id: child, projectId: 'chat', delegationParentId: id },
+      input: { delegationParentId: id },
+      content: [{ delegationParentId: id }],
+    }
+    for (const [here, other] of [
+      [machine, wsl],
+      [wsl, machine],
+    ]) {
+      const encoded = remoteIds(raw, here, true)
+      expect(encoded.record.delegationParentId).toBe(here + '~' + id)
+      expect(encoded.record.delegationParentId).toBe(encoded.parent.id)
+      expect(encoded.record.delegationParentId).not.toBe(remoteIds(raw, other, true).parent.id)
+      expect(encoded.input).toEqual(raw.input)
+      expect(encoded.content).toEqual(raw.content)
+      expect(remoteIds(encoded, other, false)).toEqual(encoded)
+      expect(remoteIds(encoded, here, false)).toEqual(raw)
+      expect(argumentMachine([{ delegationParentId: encoded.parent.id }])).toBeNull()
+    }
+  })
   it('usage session rows: sessionId gets the machine prefix, key and the session filter stay raw', () => {
     const row = { key: id, sessionId: id, title: 't' }
     expect(remoteIds([row], machine, true)).toEqual([{ key: id, sessionId: machine + '~' + id, title: 't' }])

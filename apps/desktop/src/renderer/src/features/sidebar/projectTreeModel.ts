@@ -8,6 +8,20 @@ export type NeedsYouLane = 'waiting' | 'failed' | 'paused'
 export const needsYou = (lane: SessionLane | undefined): lane is NeedsYouLane =>
   lane === 'waiting' || lane === 'failed' || lane === 'paused'
 
+/** 按侧栏顺序先访问父行，再访问各自的后代。旧记录可能很深，用栈代替递归。 */
+function* sessionTree<T extends { id: string; childSessions?: readonly T[] }>(sessions: readonly T[]): Generator<T> {
+  const stack: T[] = []
+  for (const root of sessions) {
+    stack.push(root)
+    while (stack.length) {
+      const session = stack.pop()!
+      yield session
+      const children = session.childSessions
+      if (children) for (let i = children.length - 1; i >= 0; i--) stack.push(children[i])
+    }
+  }
+}
+
 /** 项目标题上的汇总：在跑几个、等你几个 */
 export function projectCounts(
   sessions: readonly (Pick<Session, 'id' | 'status'> & Partial<Pick<Session, 'childSessions'>>)[],
@@ -15,13 +29,11 @@ export function projectCounts(
 ): { running: number; waiting: number } {
   let running = 0,
     waiting = 0
-  const count = (s: Pick<Session, 'id' | 'status'> & Partial<Pick<Session, 'childSessions'>>): void => {
+  for (const s of sessionTree(sessions)) {
     const lane = lanes.get(s.id)
     if (needsYou(lane)) waiting++
     else if (lane === 'running' || s.status === 'running') running++
-    for (const child of s.childSessions ?? []) count(child)
   }
-  for (const s of sessions) count(s)
   return { running, waiting }
 }
 
@@ -30,10 +42,14 @@ export const SHOWN_SESSIONS = 5
 
 /** 扁平计数或批量操作需要把折入父行的子会话还原为同一层。 */
 export function flattenSessions(sessions: readonly Session[]): Session[] {
-  return sessions.flatMap(session => [session, ...flattenSessions(session.childSessions ?? [])])
+  return [...sessionTree(sessions)]
 }
 
-export const sessionTreeCount = (sessions: readonly Session[]): number => flattenSessions(sessions).length
+export function sessionTreeCount(sessions: readonly Session[]): number {
+  let count = 0
+  for (const _ of sessionTree(sessions)) count++
+  return count
+}
 
 /** 活动子会话变化时只响应新增活动项或活动项清零，保留用户对当前展开状态的手动选择。 */
 export function reconcileSubsessionOpen(
@@ -41,9 +57,10 @@ export function reconcileSubsessionOpen(
   previousActive: readonly string[],
   nextActive: readonly string[],
 ): boolean {
-  if (nextActive.some(id => !previousActive.includes(id))) return true
-  if (previousActive.length > 0 && nextActive.length === 0) return false
-  return open
+  if (!nextActive.length) return !previousActive.length && open
+  if (open || !previousActive.length) return true
+  const previous = new Set(previousActive)
+  return nextActive.some(id => !previous.has(id))
 }
 
 /** 分批展开的步进基数：第 1 次 +10、第 2 次 +20、第 3 次 +30…（总额外数 10、30、60、100、150、210…） */
@@ -63,6 +80,30 @@ export function nextBatchCount(pages: number, hidden: number): number {
   return Math.min(hidden, (n + 1) * PAGE_STEP)
 }
 
+type SessionNode = Pick<Session, 'id' | 'taskState'> & {
+  status?: Session['status']
+  childSessions?: readonly SessionNode[]
+}
+
+/** 普通和归档分页均按根计数。后代被选中或仍有活动时，额外保留整条路径所在的根。 */
+function hasVisibleDescendant(
+  children: readonly SessionNode[] | undefined,
+  selected: string | null,
+  lanes?: ReadonlyMap<string, SessionLane>,
+): boolean {
+  if (!children?.length) return false
+  for (const child of sessionTree(children)) {
+    if (
+      child.id === selected ||
+      (child.status !== undefined && child.status !== 'idle') ||
+      (child.taskState !== undefined && child.taskState !== 'idle') ||
+      lanes?.has(child.id)
+    )
+      return true
+  }
+  return false
+}
+
 /**
  * 先列前 5 个；后面的里头当前打开的、在跑的、等你的、有新回复的也始终列出来，不会被藏进「还有 N 个」。
  * all 为 true（Shift+点击全部展开或按状态筛选时）全部列出；
@@ -80,15 +121,12 @@ export function visibleSessions<T extends Pick<Session, 'id' | 'status'> & Parti
   const shown: T[] = []
   for (let i = 0; i < sessions.length; i++) {
     const s = sessions[i]
-    const childVisible = (s.childSessions ?? []).some(
-      child =>
-        child.id === options.selected ||
-        child.status !== 'idle' ||
-        (child.taskState !== undefined && child.taskState !== 'idle') ||
-        options.lanes.has(child.id),
-    )
     const pinnedVisible =
-      i < SHOWN_SESSIONS || s.id === options.selected || childVisible || s.status !== 'idle' || options.lanes.has(s.id)
+      i < SHOWN_SESSIONS ||
+      s.id === options.selected ||
+      s.status !== 'idle' ||
+      options.lanes.has(s.id) ||
+      hasVisibleDescendant(s.childSessions, options.selected, options.lanes)
     if (pinnedVisible) {
       shown.push(s)
     } else if (budget > 0) {
@@ -111,7 +149,7 @@ export function sessionOwnerScope(
   }[],
 ): string | null {
   if (!selectedSessionId) return null
-  if (chats.some(s => s.id === selectedSessionId) || chatsArchived.some(s => s.id === selectedSessionId)) return 'chat'
+  if (includesSession(chats, selectedSessionId) || includesSession(chatsArchived, selectedSessionId)) return 'chat'
   for (const p of projects) {
     if (
       includesSession(p.sessions, selectedSessionId) ||
@@ -123,11 +161,9 @@ export function sessionOwnerScope(
   return null
 }
 
-function includesSession(
-  sessions: readonly (Pick<Session, 'id'> & Partial<Pick<Session, 'childSessions'>>)[],
-  id: string,
-): boolean {
-  return sessions.some(s => s.id === id || (s.childSessions && includesSession(s.childSessions, id)))
+function includesSession(sessions: readonly SessionNode[], id: string): boolean {
+  for (const session of sessionTree(sessions)) if (session.id === id) return true
+  return false
 }
 
 export interface ExpandedScopeState {
@@ -164,7 +200,7 @@ export function reconcileExpandedScope(
 /** 展开「已归档」后每次多列这么多个：用久了一个项目能归档上千个，一次全画会让侧栏卡住 */
 export const ARCHIVED_PAGE = 50
 
-/** 已归档的先列前 limit 个；当前打开的那个在后面也列出来 */
+/** 已归档的先列前 limit 个；当前选中项和仍有活动后代的组在后面也列出来 */
 export function visibleArchived<T extends { id: string; childSessions?: { id: string }[] }>(
   archived: readonly T[],
   limit: number,
@@ -172,7 +208,7 @@ export function visibleArchived<T extends { id: string; childSessions?: { id: st
 ): { shown: T[]; hidden: number } {
   if (archived.length <= limit) return { shown: [...archived], hidden: 0 }
   const shown = archived.filter(
-    (s, i) => i < limit || s.id === selected || s.childSessions?.some(child => child.id === selected),
+    (s, i) => i < limit || s.id === selected || hasVisibleDescendant(s.childSessions, selected),
   )
   return { shown, hidden: archived.length - shown.length }
 }
