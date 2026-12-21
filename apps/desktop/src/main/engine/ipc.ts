@@ -101,7 +101,7 @@ export async function initEngine(ctx: AppContext): Promise<void> {
     () => ctx.engine?.engineConfig().codex.autoReviewModel ?? null,
     () => codexReviewRoute(ctx.engine?.engineConfig().codex.autoReviewTarget ?? null),
   )
-  // 对话历史 MCP 服务：第一次有换过引擎的对话要派发消息时才启动
+  // 当前对话历史 MCP 服务：首次为支持的本机会话准备入口时启动
   const history = historyServer(ctx)
   app.on('will-quit', () => history.close())
   // 查看本机其他会话的 MCP 服务：设置里开了、有会话要派发消息时才启动（docs/ui/import-collab.md 第 5 项③）

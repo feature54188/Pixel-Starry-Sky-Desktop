@@ -12,6 +12,7 @@ const state = (id: string): EngineSessionState => ({ id, seen: null })
 const record = (id: string, extra: Partial<SessionRecord> = {}): SessionRecord =>
   ({
     id,
+    projectId: 'project',
     engine: 'codex',
     engineSessions: { claude: state('c'), codex: state('x') },
     ...extra,
@@ -99,22 +100,32 @@ function post(url: string, headers: Record<string, string>, body: string): Promi
 const ping = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' })
 
 describe('historyEnabled', () => {
-  it('本机、用过至少两个引擎才开（像素星空也挂：命令行读 HTTP MCP 服务器）', () => {
+  it('本机从首轮就开，单引擎续聊和切换引擎后都可查', () => {
+    expect(historyEnabled(record(ID_A, { engineSessions: undefined }))).toBe(true)
+    expect(historyEnabled(record(ID_A, { engineSessions: {} }))).toBe(true)
+    expect(historyEnabled(record(ID_A, { projectId: 'chat', engineSessions: undefined }))).toBe(true)
+    expect(historyEnabled(record(ID_A, { engineSessions: { codex: state('x') } }))).toBe(true)
+    expect(historyEnabled(record(ID_A, { engine: 'claude', engineSessions: { claude: state('c') } }))).toBe(true)
     expect(historyEnabled(record(ID_A))).toBe(true)
     expect(historyEnabled(record(ID_A, { engine: 'claude' }))).toBe(true)
     expect(historyEnabled(record(ID_A, { engine: 'pixel' }))).toBe(true)
-    expect(historyEnabled(record(ID_A, { engineSessions: { claude: state('c') } }))).toBe(false)
-    expect(historyEnabled(record(ID_A, { engineSessions: undefined }))).toBe(false)
+  })
+
+  it('跨设备的会话、项目、委派关系和 Dot 不开，切过引擎也一样', () => {
     expect(historyEnabled(record(`ssh-abc~${ID_A}`))).toBe(false)
+    expect(historyEnabled(record(ID_A, { projectId: 'wsl-abc~chat' }))).toBe(false)
+    expect(historyEnabled(record(ID_A, { delegationParentId: `ssh-abc~${ID_B}` }))).toBe(false)
+    expect(historyEnabled(record(ID_A, { engine: 'dot' }))).toBe(false)
+    expect(historyEnabled(record(ID_A, { dot: { account: 'a', id: 'd', threadId: 't' } }))).toBe(false)
   })
 })
 
 describe('对话历史 MCP 服务', () => {
   it('不满足条件的对话没有入口；有入口时地址在回环上，同一对话令牌稳定，不同对话令牌不同', async () => {
     const s = start()
-    expect(await s.entry(record(ID_A, { engineSessions: undefined }))).toBeNull()
     expect(await s.entry(record(`ssh-abc~${ID_A}`))).toBeNull()
-    const a = (await s.entry(record(ID_A)))!
+    expect(await s.entry(record(ID_A, { projectId: 'wsl-abc~chat' }))).toBeNull()
+    const a = (await s.entry(record(ID_A, { engineSessions: undefined })))!
     const again = (await s.entry(record(ID_A)))!
     const b = (await s.entry(record(ID_B)))!
     expect(a.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/mcp$/)
@@ -181,6 +192,9 @@ describe('对话历史 MCP 服务', () => {
     expect(textOf(missing)).toContain('缺少参数 turn')
     const range = await client.callTool({ name: 'read', arguments: { turn: 99 } })
     expect(textOf(range)).toContain('没有第 99 轮')
+    const invalid = await client.callTool({ name: 'search', arguments: { query: 1 } })
+    expect(invalid.isError).toBe(true)
+    expect(textOf(invalid)).toContain('缺少参数 query')
   })
 
   it('令牌错误或缺失返回 401', async () => {

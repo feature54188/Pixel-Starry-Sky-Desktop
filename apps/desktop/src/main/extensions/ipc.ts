@@ -69,16 +69,17 @@ export class Extensions {
   async prepare(record: SessionRecord): Promise<ExtensionLaunch> {
     // Dot uses plugins connected in ChatGPT; local CLI extensions cannot be injected.
     if (record.engine === 'dot') return { key: '', pluginDirs: [], pathDirs: [] }
-    // 应用自己的只读 MCP 服务器：换过引擎的对话挂对话历史，新引擎可以按需查更早的部分；
+    // 本机从首轮起挂只读的当前对话历史，频道隔离状态查询失败时跳过历史入口。
     // 设置里开了「查看本机其他会话」时挂 list_threads / read_thread（docs/ui/import-collab.md 第 5 项③）
     // 频道派活的会话挂频道工具，成员设了「只用这些」时只带勾选的扩展（docs/ui/channels-collab-v2.md §1、§5）
     const channel = await this.ctx.channelTools?.forSession(record).catch(() => undefined)
     // 队友派来的活（docs/multica-learn.md §11.4）：应用自己的也不挂（「查看本机其他会话」会读到我别的对话）
     const isolated = !!channel?.isolated
+    const channelKnown = !this.ctx.channelTools || channel !== undefined
     const own: [string, LocalMcpEntry | null | undefined][] = isolated
       ? []
       : [
-          [HISTORY_SERVER_NAME, await this.history?.entry(record)],
+          [HISTORY_SERVER_NAME, channelKnown ? await this.history?.entry(record) : null],
           [THREADS_SERVER_NAME, await this.threads?.entry(record)],
           [CHANNEL_SERVER_NAME, channel?.entry],
           [MEMORY_SERVER_NAME, await this.memory?.entry(record)],
@@ -91,7 +92,6 @@ export class Extensions {
       ),
     )
     const only = channel?.tools ? new Set(channel.tools.ids) : undefined
-    const channelKnown = !this.ctx.channelTools || channel !== undefined
     const localCodex = record.engine === 'codex' && !record.id.includes('~') && !record.projectId.includes('~')
     let codexDelegation: ExtensionLaunch['codexDelegation']
     // 排队项仍按入队时的 Codex 线路接管。nextEngine 或频道权限可以阻止注入，不能恢复原生派发。
