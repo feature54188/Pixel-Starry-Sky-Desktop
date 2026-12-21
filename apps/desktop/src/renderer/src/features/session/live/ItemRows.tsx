@@ -880,9 +880,17 @@ function ToolRowBody({ item }: { item: ItemOf<'command' | 'file_change' | 'tool'
       ? ''
       : withoutShownImagePlaceholders(it.output, images.length)
   const output = textOf(item)
+  const fullCommand = item.kind === 'command' ? item.wrapper?.line || item.command : ''
+  const wrapped = item.kind === 'command' && hasWrapperExtra(item.wrapper)
   const foldable =
-    item.kind === 'file_change' ? item.changes.some(c => c.diff) : !!output || images.length > 0 || !!viewedImage
-  const { open, manual, toggle, expand, fold } = useFold(item.id, foldable, useRowMode().mode === 'detailed')
+    item.kind === 'file_change'
+      ? item.changes.some(c => c.diff)
+      : item.kind === 'command'
+        ? !!(fullCommand.trim() || output.trim())
+        : !!output || images.length > 0 || !!viewedImage
+  // 只有命令也能手动展开；详细模式仍只自动打开有输出或外壳带额外参数的命令。
+  const auto = useRowMode().mode === 'detailed' && (item.kind !== 'command' || !!output || wrapped)
+  const { open, manual, toggle, expand, fold } = useFold(item.id, foldable, auto)
   // 快照里截过的长输出（cutChars）用户自己展开时才取完整的；详细模式自动打开的不取（一屏几十条就是几十次读取）
   const body = useItemBody(item, manual)
   const shown = body === item ? output : textOf(body)
@@ -940,7 +948,7 @@ function ToolRowBody({ item }: { item: ItemOf<'command' | 'file_change' | 'tool'
           icon={SquareTerminal}
           verb={verb}
           status={item.status}
-          expandable={!!item.output || hasWrapperExtra(item.wrapper)}
+          expandable={foldable}
           open={open}
           onToggle={toggle}
           action={
@@ -966,7 +974,7 @@ function ToolRowBody({ item }: { item: ItemOf<'command' | 'file_change' | 'tool'
           trailing={
             <>
               <StatusMark status={item.status} review={item.review} />
-              {hasWrapperExtra(item.wrapper) && (
+              {wrapped && (
                 <span className="shrink-0 rounded-sm bg-warn/12 px-1.5 py-px text-label text-warn">
                   {tr('approvals.wrapped')}
                 </span>
@@ -991,13 +999,13 @@ function ToolRowBody({ item }: { item: ItemOf<'command' | 'file_change' | 'tool'
             <CommandText command={item.command} />
           </code>
         </Row>
-        {open && (item.output || hasWrapperExtra(item.wrapper)) && (
+        {open && foldable && (
           <pre
             className={cn(OUTPUT_BOX, 'p-3 font-mono text-meta leading-[1.6] whitespace-pre-wrap text-fg-secondary')}
           >
-            {item.wrapper && (
-              <span className="mb-1 block break-all select-text">
-                <span className="font-sans text-fg-muted">{tr('approvals.fullCommand')}</span> {item.wrapper.line}
+            {fullCommand && (
+              <span className={cn('block break-all select-text', shown && 'mb-1')}>
+                <span className="font-sans text-fg-muted">{tr('approvals.fullCommand')}</span> {fullCommand}
               </span>
             )}
             {shown && (
