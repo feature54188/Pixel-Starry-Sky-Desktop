@@ -6,6 +6,7 @@ import type { Session } from '@/data'
 import { PinnedList } from './PinnedList'
 import { SessionItem } from './SessionItem'
 import { statusOf } from './sessionStatusModel'
+import { useRowStatus } from './useRowStatus'
 import { useSubsessionGroup } from './SubsessionGroup'
 import { SessionRow } from './SessionRow'
 import { setCurrentLocale } from '@/i18n/core'
@@ -28,7 +29,7 @@ vi.mock('./SessionStatusCard', () => ({
   ),
 }))
 vi.mock('./useRowStatus', () => ({
-  useRowStatus: (_id: string, input: Parameters<typeof statusOf>[0]) => statusOf(input),
+  useRowStatus: vi.fn((_id: string, input: Parameters<typeof statusOf>[0]) => statusOf(input)),
 }))
 
 const child = (id: string, taskState: Session['taskState']): Session => ({
@@ -80,10 +81,13 @@ describe('父行子任务折叠', () => {
     expect(out).not.toContain('data-subsession-group')
   })
 
-  it('无子项时没有箭头、边线或列表', () => {
-    const out = html([])
+  it.each(['idle', 'running', 'unread'] as const)('无子项的 %s 行保留原状态位置，没有箭头、边线或列表', status => {
+    const out = html([], false, { status })
     expect(out).toContain('data-session-row="parent"')
     expect(out).not.toContain('data-subsession-')
+    expect(out).toContain('style="padding-left:28px"')
+    expect(out).toContain('absolute left-[5px] flex w-3.5')
+    if (status !== 'idle') expect(out).toContain('data-session-mark="' + status + '"')
   })
 
   it.each([false, true])('全结束只显示父行，主选择按钮在箭头之前且互为同级（置顶 %s）', pinned => {
@@ -116,7 +120,8 @@ describe('父行子任务折叠', () => {
     const nested = { ...child('nested', 'running'), childSessions: ended }
     const out = html([nested], false, { status: 'running', branch: { depth: 1, tag: 'delegation' } })
     expect(out.match(/data-subsession-toggle/g)).toHaveLength(2)
-    expect(out).toContain('data-session-mark="running"')
+    expect(out.match(/data-subsession-toggle[^>]*style="left:4px"/g)).toHaveLength(2)
+    expect(out.match(/left-\[28px\][^>]*><span data-session-mark="running"/g)).toHaveLength(2)
     expect(out).toContain('data-branch-tag="delegation"')
     expect(out).toMatch(/data-session-row="nested".*?data-subsession-toggle[^>]*aria-expanded="false"/)
     expect(out).not.toContain('data-subsession-group="nested"')
@@ -148,30 +153,45 @@ describe('委派子行的位置与归档操作', () => {
 
 describe('父行箭头位置与数量提示', () => {
   it.each([
-    { status: 'idle' as const, depth: 0, indent: 28, left: 4 },
-    { status: 'running' as const, depth: 0, indent: 46, left: 22 },
-    { status: 'idle' as const, depth: 1, indent: 42, left: 18 },
-    { status: 'running' as const, depth: 1, indent: 46, left: 22 },
-    { status: 'running' as const, depth: 3, indent: 70, left: 46 },
-  ])('$status / 分支层级 $depth 保留状态格并给箭头独立位置', ({ status, depth, indent, left }) => {
-    const out = html(ended, false, {
-      status,
-      branch: depth ? { depth, tag: 'delegation' } : undefined,
-    })
-    expect(out).toContain('style="padding-left:' + indent + 'px"')
-    expect(out).toMatch(new RegExp('data-subsession-toggle[^>]*style="left:' + left + 'px"'))
-    expect(out).not.toContain('[&gt;button]')
-    if (status === 'running') expect(out).toContain('absolute left-[5px] flex w-3.5')
+    { status: 'idle', depth: 0, inChannel: false, indent: 28 },
+    { status: 'running', depth: 0, inChannel: false, indent: 46 },
+    { status: 'unread', depth: 0, inChannel: false, indent: 46 },
+    { status: 'idle', depth: 1, inChannel: false, indent: 42 },
+    { status: 'running', depth: 1, inChannel: false, indent: 46 },
+    { status: 'running', depth: 3, inChannel: false, indent: 70 },
+    { status: 'idle', depth: 0, inChannel: true, indent: 44 },
+    { status: 'running', depth: 0, inChannel: true, indent: 46 },
+  ] as const)(
+    '$status / 分支层级 $depth / 频道 $inChannel 的箭头固定在状态格左侧',
+    ({ status, depth, inChannel, indent }) => {
+      const branch: Session['branch'] = depth ? { depth, tag: 'delegation' } : undefined
+      const out = html(ended, false, { status, branch }, inChannel)
+      expect(out).toContain('style="padding-left:' + indent + 'px"')
+      expect(out).toMatch(/data-subsession-toggle[^>]*style="left:4px"[^>]*absolute flex h-6 w-5/)
+      expect(out).not.toContain('[&gt;button]')
+      if (status === 'idle') expect(out).not.toContain('data-session-mark')
+      else {
+        expect(out).toContain('absolute left-[28px] flex w-3.5')
+        expect(out).toContain('data-session-mark="' + status + '"')
+      }
+    },
+  )
+
+  it('警示图标也在箭头与标题之间，保留右侧提示', () => {
+    vi.mocked(useRowStatus).mockReturnValueOnce(statusOf({ running: false, unread: false, folderMissing: true }))
+    const out = html(ended)
+    expect(out).toMatch(/data-subsession-toggle[^>]*style="left:4px"/)
+    expect(out).toMatch(/padding-left:46px[^>]*><span [^>]*left-\[28px\][^>]*><span data-session-mark="folder"/)
+    expect(out).toContain('font-semibold text-danger')
   })
 
-  it.each([
-    { status: 'idle' as const, indent: 44, left: 20 },
-    { status: 'running' as const, indent: 46, left: 22 },
-  ])('频道内 $status 行的箭头与状态格分别占位', ({ status, indent, left }) => {
-    const out = html(ended, false, { status }, true)
-    expect(out).toContain('style="padding-left:' + indent + 'px"')
-    expect(out).toMatch(new RegExp('data-subsession-toggle[^>]*style="left:' + left + 'px"'))
-    if (status === 'running') expect(out).toContain('data-session-mark="running"')
+  it.each(['idle', 'running'] as const)('置顶 %s 行的箭头同列，图钉和右侧状态保留', status => {
+    const out = html(ended, true, { status })
+    expect(out).toMatch(/data-subsession-toggle[^>]*style="left:4px"/)
+    expect(out).toContain('style="padding-left:28px"')
+    expect(out).toContain('lucide-pin ')
+    expect(out).not.toContain('data-session-mark')
+    if (status === 'running') expect(out).toContain('data-status-dot="running"')
   })
 
   it('复用英文词条提供活动和历史数量提示', () => {

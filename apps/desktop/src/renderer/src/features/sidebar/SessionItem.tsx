@@ -90,13 +90,13 @@ export function SessionItem({
           )
         }
       >
-        {/* 左边那一格；悬停卡挂在整行上（没有图标、PR 图标藏了也能弹） */}
+        {/* 父行的状态格在箭头后，左右至少留 4px。没有图标时也保留整行悬停。 */}
         <StatusHover
           sessionId={session.id}
           title={session.title}
           status={status}
           card={itemCard}
-          className="absolute left-[5px] flex w-3.5 items-center justify-center"
+          className={cn('absolute', group ? 'left-[28px]' : 'left-[5px]', 'flex w-3.5 items-center justify-center')}
         >
           {status.mark && <SessionStatusMark status={status} ring={ring} />}
         </StatusHover>

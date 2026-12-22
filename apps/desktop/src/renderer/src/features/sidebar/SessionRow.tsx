@@ -72,7 +72,6 @@ export function SessionRow({
     menu = useRef<HTMLDivElement>(null)
   const [position, setPosition] = useState<{ x: number; y: number } | null>(null),
     [coords, setCoords] = useState<{ x: number; y: number } | null>(null)
-  const toggleIndent = indent ?? 28
   const close = (restore = true): void => {
     setPosition(null)
     setCoords(null)
@@ -163,12 +162,12 @@ export function SessionRow({
         type="button"
         title={target.title}
         onClick={() => onSelect(target.id)}
-        style={{ paddingLeft: subsessionToggle ? toggleIndent : indent }}
+        style={{ paddingLeft: indent ?? (subsessionToggle ? 28 : undefined) }}
         className="flex h-full min-w-0 flex-1 items-center gap-2.5 overflow-hidden rounded-md pl-2.5 text-left outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent"
       >
         {children}
       </button>
-      {/* 主按钮必须排第一，供 SessionActions 恢复焦点。箭头占用标题前的留白。 */}
+      {/* 主按钮必须排第一，供 SessionActions 恢复焦点。箭头固定在行首，不随标题缩进。 */}
       {subsessionToggle && (
         <button
           type="button"
@@ -177,7 +176,7 @@ export function SessionRow({
           aria-label={subsessionToggle.label}
           aria-expanded={subsessionToggle.open}
           onClick={subsessionToggle.onToggle}
-          style={{ left: toggleIndent - 24 }}
+          style={{ left: 4 }}
           className="absolute flex h-6 w-5 items-center justify-center rounded-md text-fg-muted hover:bg-selected hover:text-fg focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent"
         >
           <ChevronRight
